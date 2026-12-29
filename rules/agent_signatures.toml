@@ -1,0 +1,72 @@
+# NanoWAF External Anti-AI-Agent & Scanner Signature Pack
+# Hot-reloaded from disk without restarting.
+
+[[ua_signatures]]
+pattern = "sqlmap"
+score = 95
+label = "SQLMap automated exploitation scanner"
+
+[[ua_signatures]]
+pattern = "nikto"
+score = 90
+label = "Nikto web vulnerability scanner"
+
+[[ua_signatures]]
+pattern = "nuclei"
+score = 85
+label = "Nuclei automated template scanner"
+
+[[ua_signatures]]
+pattern = "dirsearch"
+score = 85
+label = "Dirsearch directory brute-forcer"
+
+[[ua_signatures]]
+pattern = "ffuf"
+score = 85
+label = "FFUF automated fuzzer"
+
+[[ua_signatures]]
+pattern = "gobuster"
+score = 85
+label = "Gobuster automated scanner"
+
+[[ua_signatures]]
+pattern = "acunetix"
+score = 90
+label = "Acunetix scanner"
+
+[[ua_signatures]]
+pattern = "nessus"
+score = 90
+label = "Nessus scanner"
+
+[[ua_signatures]]
+pattern = "zgrab"
+score = 85
+label = "ZGrab scanner"
+
+[[ua_signatures]]
+pattern = "headlesschrome"
+score = 75
+label = "HeadlessChrome browser automation"
+
+[[ua_signatures]]
+pattern = "playwright"
+score = 75
+label = "Playwright browser automation agent"
+
+[[ua_signatures]]
+pattern = "puppeteer"
+score = 75
+label = "Puppeteer browser automation agent"
+
+[[ua_signatures]]
+pattern = "browser-use"
+score = 80
+label = "Browser-Use AI web agent"
+
+[[ua_signatures]]
+pattern = "stagehand"
+score = 75
+label = "Stagehand AI browser agent"

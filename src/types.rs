@@ -1,0 +1,141 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Allow,
+    Monitor,
+    Challenge,
+    Tarpit,
+    Deceive,
+    Block,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Layer {
+    L0Protocol,
+    L1WebSemantic,
+    L2AntiAgent,
+    L3ResponseGuard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldKind {
+    UriPath,
+    QueryKey,
+    QueryVal,
+    QueryHppMerged,
+    HeaderStandard,
+    HeaderReferer,
+    HeaderCustom,
+    Cookie,
+    FormField,
+    JsonField,
+    XmlBody,
+    MultipartText,
+    MultipartFilename,
+    MultipartPolyglot,
+    RawBody,
+    DecodedNested,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub layer: Layer,
+    pub category: String,
+    pub rule_id: String,
+    pub severity: Severity,
+    pub score: u32,
+    pub location: String,
+    pub matched_sample: String,
+    pub explanation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_trace: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InspectionDecision {
+    pub request_id: String,
+    pub action: Action,
+    pub total_score: u32,
+    pub tarpit_ms: u64,
+    pub status_code: u16,
+    pub reason: String,
+    pub latency_us: u64,
+    pub findings: Vec<Finding>,
+    pub client_id: String,
+    pub agent_risk_score: u32,
+}
+
+impl InspectionDecision {
+    pub fn allow(request_id: String, client_id: String, latency_us: u64) -> Self {
+        Self {
+            request_id,
+            action: Action::Allow,
+            total_score: 0,
+            tarpit_ms: 0,
+            status_code: 200,
+            reason: "clean".to_string(),
+            latency_us,
+            findings: Vec::new(),
+            client_id,
+            agent_risk_score: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestContext {
+    pub request_id: String,
+    pub client_ip: String,
+    pub method: String,
+    pub raw_uri: String,
+    pub path: String,
+    pub query: String,
+    pub version: String,
+    pub headers: Vec<(String, String)>,
+    pub header_map: HashMap<String, String>,
+    pub body: Vec<u8>,
+    pub route_name: String,
+    pub upstream: String,
+}
+
+impl RequestContext {
+    pub fn header(&self, name_lower: &str) -> Option<&str> {
+        self.header_map.get(name_lower).map(|s| s.as_str())
+    }
+
+    pub fn body_str(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.body)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityEvent {
+    pub timestamp: String,
+    pub request_id: String,
+    pub client_ip: String,
+    pub client_id: String,
+    pub method: String,
+    pub path: String,
+    pub route_name: String,
+    pub action: Action,
+    pub status_code: u16,
+    pub total_score: u32,
+    pub agent_risk_score: u32,
+    pub latency_us: u64,
+    pub reason: String,
+    pub findings: Vec<Finding>,
+}

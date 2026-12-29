@@ -1,0 +1,90 @@
+# NanoWAF Configuration Example
+# 100% Open-Source Pure Rust AST Semantic & Anti-AI-Agent WAF
+
+[server]
+# Public reverse-proxy listen address
+proxy_listen = "0.0.0.0:8080"
+# Embedded Admin Console & API listen address
+admin_listen = "127.0.0.1:9090"
+# Global action mode: "deceive" | "block" | "monitor"
+# - deceive: block attacks AND break AI agent feedback loops via async tarpit + uniform opaque responses
+# - block: immediately reject high-risk requests with 403
+# - monitor: shadow mode (log and score without blocking)
+mode = "deceive"
+# External hot-reloadable TOML rule packs directory (auto-reloads on edit without restart!)
+rules_dir = "rules"
+# Optional persistent JSONL audit log path for SIEM ingestion (ELK/Loki/ClickHouse)
+# audit_log_path = "logs/nanowaf-audit.jsonl"
+# Optional direct HTTPS TLS termination (pure Rust rustls; leave commented for HTTP)
+# tls_cert_path = "certs/server.crt"
+# tls_key_path = "certs/server.key"
+upstream_timeout_secs = 30
+# Fast L0 IP/CIDR allowlist & denylist
+ip_allowlist = []
+ip_denylist = []
+# Trusted reverse-proxy CIDRs allowed to supply X-Forwarded-For (prevents IP spoofing!)
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+strict_path_forwarding = true
+# Maximum inspected request limits
+max_body_bytes = 2097152
+max_headers = 100
+max_header_bytes = 16384
+max_json_depth = 32
+
+# Routes matched by longest path_prefix
+[[routes]]
+name = "default"
+path_prefix = "/"
+upstream = "http://127.0.0.1:3000"
+
+[l1_web]
+enabled = true
+block_threshold = 60
+sqli = true
+xss = true
+rce = true
+path_traversal = true
+ssti = true
+ssrf = true
+graphql_max_depth = 10
+graphql_max_aliases = 20
+graphql_block_introspection = false
+
+[l2_agent]
+enabled = true
+# Sliding window in seconds for behavioral & mutation tracking
+window_secs = 300
+# Number of mutated attack retries on the same target before classifying as autonomous AI Agent
+mutation_loop_threshold = 3
+# Enable feedback-loop breaking (async tarpit + uniform opaque responses)
+break_feedback_loop = true
+tarpit_base_ms = 250
+tarpit_max_ms = 3500
+# Max concurrent tarpit connections to prevent self-DoS
+max_concurrent_tarpits = 512
+# Slow IDOR enumeration: distinct resource IDs on a single route template within window
+idor_distinct_id_threshold = 25
+probe_error_threshold = 20
+rpm_limit = 240
+quarantine_secs = 600
+detect_automation_headers = true
+# Bounded memory cap for tracked clients
+max_tracked_clients = 100000
+# Anti-poisoning quorum: min distinct clients & samples before hardening 0-day parameter profiles
+profiler_quorum_clients = 3
+profiler_min_samples = 30
+profiler_anomaly_score = 65
+honeypot_paths = [
+    "/.env",
+    "/.env.bak",
+    "/.git/config",
+    "/_internal/debug",
+    "/api/v1/admin/export",
+    "/wp-login.php",
+    "/actuator/env",
+]
+
+[response_guard]
+enabled = true
+block_sensitive_leaks = true
+detect_error_oracles = true

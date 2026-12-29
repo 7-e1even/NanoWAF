@@ -1,0 +1,109 @@
+# NanoWAF External Web Virtual-Patch & Declarative Rule Pack
+# Hot-reloaded automatically without restarting NanoWAF (edit file or call POST /api/rules/reload).
+#
+# Supported targets:
+#   uri | path | query | headers | header | cookie | body | fields | method | filename
+# Supported match_type:
+#   contains | exact | prefix | regex
+# Supported match_logic:
+#   all (AND) | any (OR)
+
+[[rules]]
+id = "VP-OGNL-STRUTS"
+name = "OGNL / Struts2 Expression Injection"
+category = "expression_injection"
+severity = "critical"
+score = 95
+action = "block"
+enabled = true
+match_logic = "any"
+conditions = [
+    { target = "headers", match_type = "contains", pattern = "%{#" },
+    { target = "headers", match_type = "contains", pattern = "opensymphony.xwork2" },
+    { target = "uri", match_type = "contains", pattern = "%{#" },
+    { target = "body", match_type = "contains", pattern = "opensymphony.xwork2" },
+]
+
+[[rules]]
+id = "VP-SPRING-CLASSLOADER"
+name = "Spring4Shell / ClassLoader Manipulation"
+category = "rce"
+severity = "critical"
+score = 95
+action = "block"
+enabled = true
+match_logic = "any"
+conditions = [
+    { target = "fields", match_type = "contains", pattern = "class.module.classloader" },
+    { target = "body", match_type = "contains", pattern = "class.module.classloader" },
+    { target = "uri", match_type = "contains", pattern = "class.module.classloader" },
+]
+
+[[rules]]
+id = "VP-SPRING-SPEL-HDR"
+name = "Spring Cloud Function SpEL Routing Header Injection"
+category = "expression_injection"
+severity = "critical"
+score = 95
+action = "block"
+enabled = true
+match_logic = "all"
+conditions = [
+    { target = "header", header_name = "spring.cloud.function.routing-expression", match_type = "regex", pattern = '''.+''' },
+]
+
+[[rules]]
+id = "VP-WEBSHELL-UPLOAD"
+name = "Server-Side Script Tag in Multipart Upload"
+category = "webshell"
+severity = "critical"
+score = 90
+action = "block"
+enabled = true
+match_logic = "all"
+conditions = [
+    { target = "header", header_name = "content-type", match_type = "contains", pattern = "multipart/form-data" },
+    { target = "body", match_type = "regex", pattern = '''(?i)(<\?php|<\?=|eval\s*\(\s*\$_(POST|GET|REQUEST)|Runtime\.getRuntime\(\)\.exec)''' },
+]
+
+[[rules]]
+id = "VP-DRUID-JS-EXEC"
+name = "Server-Side Embedded JavaScript Engine Execution (Druid/Nashorn)"
+category = "rce"
+severity = "critical"
+score = 90
+action = "block"
+enabled = true
+match_logic = "all"
+conditions = [
+    { target = "body", match_type = "contains", pattern = "javascript" },
+    { target = "body", match_type = "regex", pattern = '''(?i)(java\.lang\.Runtime|java\.lang\.ProcessBuilder|javax\.script\.ScriptEngine)''' },
+]
+
+[[rules]]
+id = "VP-THINKPHP-INVOKE"
+name = "ThinkPHP / PHP Dynamic Method Invocation RCE"
+category = "rce"
+severity = "critical"
+score = 90
+action = "block"
+enabled = true
+match_logic = "any"
+conditions = [
+    { target = "uri", match_type = "contains", pattern = "invokefunction" },
+    { target = "uri", match_type = "contains", pattern = "call_user_func_array" },
+    { target = "body", match_type = "contains", pattern = "invokefunction" },
+]
+
+[[rules]]
+id = "VP-SSRF-USERINFO-BYPASS"
+name = "URL Authority Userinfo Host-Confusion SSRF Bypass"
+category = "ssrf"
+severity = "high"
+score = 75
+action = "block"
+enabled = true
+match_logic = "all"
+conditions = [
+    { target = "query", match_type = "regex", pattern = '''(?i)https?://[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?::[0-9]+)?@''' },
+]

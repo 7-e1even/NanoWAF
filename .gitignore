@@ -1,0 +1,5 @@
+/target
+/references
+.DS_Store
+*.log
+nanowaf.toml

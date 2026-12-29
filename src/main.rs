@@ -1,0 +1,202 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use nanowaf::admin::run_admin_server;
+use nanowaf::bench::run_benchmark;
+use nanowaf::config::{AppConfig, GuardMode};
+use nanowaf::pipeline::NanoWafCore;
+use nanowaf::proxy::run_proxy_server;
+use nanowaf::types::RequestContext;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use tracing::info;
+
+#[derive(Parser)]
+#[command(
+    name = "nanowaf",
+    version,
+    about = "NanoWAF — 100% Open-Source Pure Rust AST Semantic & Anti-AI-Agent WAF"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Start the NanoWAF reverse proxy and embedded Admin Console
+    Serve {
+        /// Path to TOML config file (uses built-in defaults if omitted)
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Path to external hot-reloadable rules directory (default: ./rules)
+        #[arg(long)]
+        rules_dir: Option<String>,
+        /// Override proxy listen address (e.g. 0.0.0.0:8080)
+        #[arg(long)]
+        proxy_listen: Option<String>,
+        /// Override admin UI listen address (e.g. 127.0.0.1:9090)
+        #[arg(long)]
+        admin_listen: Option<String>,
+        /// Override default upstream URL (e.g. http://127.0.0.1:3000)
+        #[arg(long)]
+        upstream: Option<String>,
+        /// Override guard mode: deceive | block | monitor
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// Export built-in default rule packs (web patches & agent sigs) to disk
+    ExportRules {
+        /// Target directory to write external *.toml rule packs
+        #[arg(default_value = "rules")]
+        dir: PathBuf,
+    },
+    /// Run built-in red-team detection, false-positive, anti-AI-agent, and speed benchmarks
+    Bench {
+        /// Number of iterations for single-core latency/throughput micro-benchmark
+        #[arg(short, long, default_value_t = 10000)]
+        iterations: usize,
+        /// Optional path to BlazeHTTP testcases directory for real-world corpus evaluation
+        #[arg(long)]
+        blazehttp: Option<PathBuf>,
+    },
+    /// Inspect a single payload or request from the CLI with full explainable AST/token traces
+    TestPayload {
+        #[arg(short, long, default_value = "GET")]
+        method: String,
+        #[arg(short, long, default_value = "/api/test")]
+        path: String,
+        #[arg(short, long, default_value = "")]
+        query: String,
+        #[arg(short, long, default_value = "")]
+        body: String,
+    },
+    /// Validate a TOML configuration file
+    CheckConfig {
+        path: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "nanowaf=info".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Serve {
+            config,
+            rules_dir,
+            proxy_listen,
+            admin_listen,
+            upstream,
+            mode,
+        } => {
+            let mut cfg = match config {
+                Some(p) => AppConfig::load_from_file(&p)?,
+                None => AppConfig::default(),
+            };
+            if let Some(rd) = rules_dir {
+                cfg.server.rules_dir = Some(rd);
+            }
+            if let Some(addr) = proxy_listen {
+                cfg.server.proxy_listen = addr;
+            }
+            if let Some(addr) = admin_listen {
+                cfg.server.admin_listen = addr;
+            }
+            if let Some(up) = upstream {
+                if let Some(first) = cfg.routes.first_mut() {
+                    first.upstream = up;
+                }
+            }
+            if let Some(m) = mode {
+                cfg.server.mode = match m.to_ascii_lowercase().as_str() {
+                    "block" => GuardMode::Block,
+                    "monitor" => GuardMode::Monitor,
+                    _ => GuardMode::Deceive,
+                };
+            }
+
+            let core = NanoWafCore::new(cfg.clone());
+            core.rules.spawn_hot_reload_watcher();
+            let rs = core.rules.summary();
+            info!(
+                "Starting NanoWAF (mode={:?}, proxy={}, admin={}, rules_v{}: {} web, {} agent_ua)",
+                cfg.server.mode,
+                cfg.server.proxy_listen,
+                cfg.server.admin_listen,
+                rs.version,
+                rs.web_rules_count,
+                rs.agent_ua_signatures_count
+            );
+
+            let proxy_core = core.clone();
+            let admin_core = core.clone();
+
+            tokio::try_join!(
+                run_proxy_server(proxy_core),
+                run_admin_server(admin_core)
+            )?;
+        }
+        Commands::ExportRules { dir } => {
+            nanowaf::rules::export_default_rules(&dir)?;
+            println!("Exported default NanoWAF rule packs to `{}`", dir.display());
+        }
+        Commands::Bench {
+            iterations,
+            blazehttp,
+        } => {
+            run_benchmark(blazehttp.as_deref(), iterations);
+        }
+        Commands::TestPayload {
+            method,
+            path,
+            query,
+            body,
+        } => {
+            let core = NanoWafCore::new(AppConfig::default());
+            let mut header_map = HashMap::new();
+            let mut headers = Vec::new();
+            if body.trim_start().starts_with('{') {
+                header_map.insert("content-type".into(), "application/json".into());
+                headers.push(("content-type".into(), "application/json".into()));
+            }
+            let ctx = RequestContext {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                client_ip: "127.0.0.1".into(),
+                method,
+                raw_uri: if query.is_empty() {
+                    path.clone()
+                } else {
+                    format!("{path}?{query}")
+                },
+                path,
+                query,
+                version: "HTTP/1.1".into(),
+                headers,
+                header_map,
+                body: body.into_bytes(),
+                route_name: "cli-test".into(),
+                upstream: "http://127.0.0.1:3000".into(),
+            };
+            let decision = core.inspect_request(&ctx);
+            println!("{}", serde_json::to_string_pretty(&decision)?);
+        }
+        Commands::CheckConfig { path } => {
+            let cfg = AppConfig::load_from_file(&path)?;
+            println!(
+                "OK: config `{}` is valid ({} routes, mode={:?})",
+                path.display(),
+                cfg.routes.len(),
+                cfg.server.mode
+            );
+        }
+    }
+
+    Ok(())
+}

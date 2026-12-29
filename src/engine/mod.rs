@@ -1,0 +1,354 @@
+pub mod js_ast;
+pub mod path_ssti_ssrf;
+pub mod rce;
+pub mod response;
+pub mod sql_ast;
+pub mod sqli;
+pub mod xss;
+
+use crate::config::{L1WebConfig, RoutePolicy};
+use crate::normalize::{ExtractedField, ExtractionResult};
+use crate::types::{FieldKind, Finding, Layer, Severity};
+
+/// Run all enabled L1 semantic Web engines over the Canonicalization DAG with context-aware risk fusion.
+pub fn inspect_web_request(
+    extraction: &ExtractionResult,
+    cfg: &L1WebConfig,
+    policy: &RoutePolicy,
+) -> Vec<Finding> {
+    if !cfg.enabled {
+        return Vec::new();
+    }
+
+    let mut findings = Vec::new();
+
+    for field in &extraction.fields {
+        inspect_single_field(field, cfg, policy, &mut findings);
+    }
+
+    // Parser-differential anomaly signals:
+    // Emitted as moderate corroboration modifiers (never standalone FPs!) unless paired with an attack.
+    if !extraction.differentials.duplicate_json_keys.is_empty() {
+        findings.push(Finding {
+            layer: Layer::L0Protocol,
+            category: "parser_differential".into(),
+            rule_id: "L0-DIFF-DUP-JSON".into(),
+            severity: Severity::Medium,
+            score: 25,
+            location: "json.keys".into(),
+            matched_sample: format!(
+                "duplicate_keys={:?}",
+                extraction.differentials.duplicate_json_keys
+            ),
+            explanation:
+                "Duplicate JSON object keys detected (strict vs lenient JSON parser-differential vector)"
+                    .into(),
+            token_trace: Some("parser_diff=json_dup_keys".into()),
+        });
+    }
+
+    // If an attack was detected specifically inside an HPP-merged parameter view, attach HPP evasion signal
+    let hpp_attack_found = findings
+        .iter()
+        .any(|f| f.location.starts_with("query.hpp_") || f.location.starts_with("form.hpp."));
+    if hpp_attack_found {
+        findings.push(Finding {
+            layer: Layer::L0Protocol,
+            category: "parser_differential".into(),
+            rule_id: "L0-DIFF-HPP".into(),
+            severity: Severity::High,
+            score: 20,
+            location: "query.hpp".into(),
+            matched_sample: format!(
+                "dup_params={:?}",
+                extraction.differentials.duplicate_query_keys
+            ),
+            explanation: "Attack payload reconstructed across split HTTP Parameter Pollution (HPP) parameters".into(),
+            token_trace: Some("parser_diff=hpp_split_attack".into()),
+        });
+    }
+
+    if let Some(json) = &extraction.json_body {
+        if let Some(q) = json.get("query").and_then(|v| v.as_str()) {
+            if q.contains('{') {
+                findings.extend(path_ssti_ssrf::inspect_graphql(q, cfg));
+            }
+        } else if let Some(arr) = json.as_array() {
+            if arr.len() > 10 && arr.iter().any(|v| v.get("query").is_some()) {
+                findings.push(Finding {
+                    layer: Layer::L1WebSemantic,
+                    category: "graphql_abuse".into(),
+                    rule_id: "L1-GQL-BATCH".into(),
+                    severity: Severity::High,
+                    score: 75,
+                    location: "graphql.batch".into(),
+                    matched_sample: format!("batch_size={}", arr.len()),
+                    explanation: format!("Excessive GraphQL batch size ({})", arr.len()),
+                    token_trace: None,
+                });
+            }
+        }
+    }
+
+    // Apply per-route disabled rules policy
+    if !policy.disabled_rules.is_empty() {
+        findings.retain(|f| {
+            !policy
+                .disabled_rules
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&f.rule_id))
+        });
+    }
+
+    findings
+}
+
+/// Inspect a single normalized text payload across all enabled L1 semantic engines.
+pub fn inspect_text_payload(
+    location: &str,
+    normalized: &str,
+    cfg: &L1WebConfig,
+    layer_override: Option<Layer>,
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+
+    if cfg.sqli {
+        if let Some(mut f) = sqli::inspect_sqli(location, normalized)
+            .or_else(|| sql_ast::inspect_sqli_ast(location, normalized))
+        {
+            if let Some(l) = layer_override {
+                f.layer = l;
+            }
+            findings.push(f);
+        }
+    }
+    if cfg.xss {
+        if let Some(mut f) = xss::inspect_xss(location, normalized)
+            .or_else(|| js_ast::inspect_js_ast_xss(location, normalized))
+        {
+            if let Some(l) = layer_override {
+                f.layer = l;
+            }
+            findings.push(f);
+        }
+    }
+    if cfg.rce {
+        if let Some(mut f) = rce::inspect_rce(location, normalized) {
+            if let Some(l) = layer_override {
+                f.layer = l;
+            }
+            findings.push(f);
+        }
+    }
+    if cfg.path_traversal {
+        if let Some(mut f) = path_ssti_ssrf::inspect_path_traversal(location, normalized) {
+            if let Some(l) = layer_override {
+                f.layer = l;
+            }
+            findings.push(f);
+        }
+    }
+    if cfg.ssti {
+        if let Some(mut f) = path_ssti_ssrf::inspect_ssti(location, normalized) {
+            if let Some(l) = layer_override {
+                f.layer = l;
+            }
+            findings.push(f);
+        }
+    }
+    if cfg.ssrf {
+        if let Some(mut f) = path_ssti_ssrf::inspect_ssrf(location, normalized) {
+            if let Some(l) = layer_override {
+                f.layer = l;
+            }
+            findings.push(f);
+        }
+    }
+    if let Some(mut f) = path_ssti_ssrf::inspect_xxe_and_deser(location, normalized) {
+        if let Some(l) = layer_override {
+            f.layer = l;
+        }
+        findings.push(f);
+    }
+
+    findings
+}
+
+fn inspect_single_field(
+    field: &ExtractedField,
+    cfg: &L1WebConfig,
+    policy: &RoutePolicy,
+    out: &mut Vec<Finding>,
+) {
+    let val = &field.value;
+
+    // 0. Raw URL-encoded Java binary serialization (`%ac%ed%00%05`)
+    if val.had_java_ser_magic {
+        out.push(Finding {
+            layer: Layer::L1WebSemantic,
+            category: "deserialization".into(),
+            rule_id: "L1-DESER-JAVA".into(),
+            severity: Severity::Critical,
+            score: 90,
+            location: field.location.clone(),
+            matched_sample: crate::normalize::truncate(&val.raw, 100),
+            explanation: "URL-encoded Java ObjectInputStream serialization magic (`%ac%ed%00%05`) detected".into(),
+            token_trace: Some("magic=java_ser_urlencoded".into()),
+        });
+    }
+
+    // 1. Unicode Tag Smuggling (U+E0000..U+E007F) — always critical!
+    if !val.hidden_unicode_tags.is_empty() {
+        out.push(Finding {
+            layer: Layer::L0Protocol,
+            category: "unicode_smuggling".into(),
+            rule_id: "L0-UNICODE-TAGS".into(),
+            severity: Severity::Critical,
+            score: 80,
+            location: field.location.clone(),
+            matched_sample: crate::normalize::truncate(&val.hidden_unicode_tags, 80),
+            explanation:
+                "Invisible Unicode Tag characters (U+E0000..U+E007F) smuggling hidden content detected"
+                    .into(),
+            token_trace: Some(format!(
+                "decoded_tags={}",
+                crate::normalize::truncate(&val.hidden_unicode_tags, 80)
+            )),
+        });
+    }
+
+    // If this field was cleanly parsed into structured child JSON leaves in the DAG,
+    // inspect its leaves rather than raw JSON structural quotes (`[{"k":"v"}]`).
+    if field.parsed_into_children {
+        return;
+    }
+
+    // 2. Context-aware engine config (e.g. route-explicit HTML/code fields, search-engine Referer)
+    let mut eff_cfg = cfg.clone();
+
+    let field_leaf = field
+        .location
+        .rsplit('.')
+        .next()
+        .unwrap_or(&field.location);
+    if !policy.allow_html_fields.is_empty()
+        && policy
+            .allow_html_fields
+            .iter()
+            .any(|f| f == field_leaf || f == &field.location)
+    {
+        eff_cfg.xss = false;
+    }
+    if !policy.allow_code_fields.is_empty()
+        && policy
+            .allow_code_fields
+            .iter()
+            .any(|f| f == field_leaf || f == &field.location)
+    {
+        eff_cfg.xss = false;
+        eff_cfg.sqli = false;
+        eff_cfg.path_traversal = false;
+    }
+
+    // Public search-engine Referer URLs (e.g. Bing/Google/Baidu/SegmentFault search queries about SQL)
+    // still get inspected for XSS/RCE/LFI/SSTI/XXE/Log4Shell!
+    if field.kind == FieldKind::HeaderReferer {
+        let l = val.normalized.to_ascii_lowercase();
+        let is_search_engine_ref = (l.starts_with("http://") || l.starts_with("https://"))
+            && (l.contains("bing.com/search")
+                || l.contains("google.com/search")
+                || l.contains("baidu.com/s?")
+                || l.contains("segmentfault.com/search")
+                || l.contains("zhihu.com/search")
+                || l.contains("github.com/search")
+                || l.contains("stackoverflow.com/search")
+                || l.contains("sogou.com/web")
+                || l.contains("duckduckgo.com/?q="));
+        if is_search_engine_ref {
+            eff_cfg.sqli = false;
+        }
+    }
+
+    let before_len = out.len();
+    let mut field_findings =
+        inspect_text_payload(&field.location, &val.normalized, &eff_cfg, None);
+
+    // Boost confidence when an attack was hidden inside recursive DAG layers (Base64 / nested JSON / Unicode tags)
+    if field.decode_depth >= 1 && !field_findings.is_empty() {
+        let chain_str = field.decode_chain.join("->");
+        for f in &mut field_findings {
+            f.score = (f.score + 10).min(100);
+            let prev = f.token_trace.take().unwrap_or_default();
+            f.token_trace = Some(if prev.is_empty() {
+                format!("dag={chain_str}")
+            } else {
+                format!("{prev} dag={chain_str}")
+            });
+        }
+    }
+
+    out.extend(field_findings);
+    let found_attack_on_field = out.len() > before_len;
+
+    // 3. Context-aware Null-Byte Injection scoring (Zero FP on trailing `%00` in Referer URLs!)
+    let is_null_check_surface = matches!(
+        field.kind,
+        FieldKind::UriPath
+            | FieldKind::QueryKey
+            | FieldKind::QueryVal
+            | FieldKind::HeaderStandard
+            | FieldKind::HeaderCustom
+            | FieldKind::HeaderReferer
+            | FieldKind::FormField
+            | FieldKind::MultipartFilename
+    );
+    if val.had_null_byte && is_null_check_surface {
+        let lower_norm = val.normalized.to_ascii_lowercase();
+        let high_risk_null = matches!(field.kind, FieldKind::UriPath | FieldKind::MultipartFilename)
+            || found_attack_on_field
+            || lower_norm.contains("../")
+            || lower_norm.contains(".php")
+            || lower_norm.contains(".jsp")
+            || lower_norm.contains(".asp")
+            || lower_norm.contains("/etc/");
+        out.push(Finding {
+            layer: Layer::L0Protocol,
+            category: "evasion".into(),
+            rule_id: "L0-NULL-BYTE".into(),
+            severity: if high_risk_null {
+                Severity::High
+            } else {
+                Severity::Low
+            },
+            score: if high_risk_null { 80 } else { 25 },
+            location: field.location.clone(),
+            matched_sample: crate::normalize::truncate(&val.raw, 80),
+            explanation: if high_risk_null {
+                "Null byte injection detected inside path/filename or paired with attack payload"
+                    .into()
+            } else {
+                "Encoded null byte observed in non-path text parameter (low-severity evasion signal)"
+                    .into()
+            },
+            token_trace: None,
+        });
+    }
+
+    // 4. True multi-layer evasion encoding bonus (ONLY when genuine re-encoding concealed an actual attack!)
+    if val.evasion_rounds >= 1 && found_attack_on_field {
+        out.push(Finding {
+            layer: Layer::L0Protocol,
+            category: "evasion".into(),
+            rule_id: "L0-MULTI-ENCODE".into(),
+            severity: Severity::Medium,
+            score: 20,
+            location: field.location.clone(),
+            matched_sample: crate::normalize::truncate(&val.raw, 80),
+            explanation: format!(
+                "Attack payload concealed behind {} layer(s) of nested evasion encoding",
+                val.evasion_rounds
+            ),
+            token_trace: None,
+        });
+    }
+}
