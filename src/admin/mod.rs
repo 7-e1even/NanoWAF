@@ -32,6 +32,8 @@ pub async fn run_admin_server(core: Arc<NanoWafCore>) -> Result<()> {
         .route("/api/schemas/openapi", post(upload_openapi_handler))
         .route("/api/schemas/reload", post(reload_schemas_handler))
         .route("/api/schemas/export", get(export_openapi_handler))
+        .route("/api/model/summary", get(model_summary_handler))
+        .route("/api/model/reload", post(reload_model_handler))
         .route("/api/simulate", post(simulate_handler))
         .route("/metrics", get(prometheus_metrics_handler))
         .with_state(core);
@@ -195,6 +197,23 @@ async fn export_openapi_handler(State(core): State<Arc<NanoWafCore>>) -> impl In
         cfg.l2_agent.profiler_min_samples,
         cfg.l2_agent.profiler_quorum_clients,
     ))
+}
+
+async fn model_summary_handler(State(core): State<Arc<NanoWafCore>>) -> impl IntoResponse {
+    Json(core.model.summary())
+}
+
+async fn reload_model_handler(State(core): State<Arc<NanoWafCore>>) -> impl IntoResponse {
+    match core.model.reload() {
+        Ok(summary) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "summary": summary })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
 }
 
 #[derive(Deserialize)]

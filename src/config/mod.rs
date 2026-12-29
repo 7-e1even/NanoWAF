@@ -70,6 +70,30 @@ impl Default for SchemaConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NanoScoreConfig {
+    /// Enable Gen-3 microsecond white-box GBDT contextual risk scorer (`NanoScore`)
+    pub enabled: bool,
+    /// Optional hot-reloadable JSON model file (`models/nanoscore.json`)
+    pub model_path: Option<String>,
+    /// Continuous NanoScore (0..100) threshold to escalate borderline multi-signal evasions
+    pub block_threshold: u32,
+    /// Shadow-only mode (computes & logs NanoScore without altering block decisions)
+    pub shadow_only: bool,
+}
+
+impl Default for NanoScoreConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model_path: Some("models/nanoscore.json".to_string()),
+            block_threshold: 72,
+            shadow_only: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub server: ServerConfig,
@@ -81,6 +105,8 @@ pub struct AppConfig {
     pub l2_agent: L2AgentConfig,
     #[serde(default)]
     pub schema: SchemaConfig,
+    #[serde(default)]
+    pub nanoscore: NanoScoreConfig,
     #[serde(default)]
     pub response_guard: ResponseGuardConfig,
     #[serde(default)]
@@ -95,6 +121,7 @@ impl Default for AppConfig {
             l1_web: L1WebConfig::default(),
             l2_agent: L2AgentConfig::default(),
             schema: SchemaConfig::default(),
+            nanoscore: NanoScoreConfig::default(),
             response_guard: ResponseGuardConfig::default(),
             custom_rules: Vec::new(),
         }

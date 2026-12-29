@@ -96,6 +96,13 @@ block_undocumented_paths = false
 strict_unknown_params = false
 auto_discovery = true
 
+[nanoscore]
+enabled = true
+# Hot-reloadable white-box GBDT model JSON trained via `nanowaf train-model`
+model_path = "models/nanoscore.json"
+block_threshold = 72
+shadow_only = false
+
 [response_guard]
 enabled = true
 block_sensitive_leaks = true

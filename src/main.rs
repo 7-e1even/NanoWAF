@@ -58,6 +58,15 @@ enum Commands {
         #[arg(short, long, default_value = "rules/yarx_traps.toml")]
         output: PathBuf,
     },
+    /// Train & OOD-validate a white-box NanoScore GBDT model (`models/nanoscore.json`) in pure Rust
+    TrainModel {
+        /// Optional BlazeHTTP corpus directory (automatically split 80/20 by Host for strict OOD hold-out!)
+        #[arg(long)]
+        blazehttp: Option<PathBuf>,
+        /// Output JSON path for the trained white-box GBDT model
+        #[arg(short, long, default_value = "models/nanoscore.json")]
+        output: PathBuf,
+    },
     /// Run built-in red-team detection, false-positive, anti-AI-agent, and speed benchmarks
     Bench {
         /// Number of iterations for single-core latency/throughput micro-benchmark
@@ -173,6 +182,9 @@ async fn main() -> Result<()> {
                 stats.files_skipped,
                 output.display()
             );
+        }
+        Commands::TrainModel { blazehttp, output } => {
+            nanowaf::bench::train_nanoscore_from_corpus(blazehttp.as_deref(), &output)?;
         }
         Commands::Bench {
             iterations,

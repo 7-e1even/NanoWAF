@@ -4,6 +4,7 @@ pub mod bench;
 pub mod config;
 pub mod deception;
 pub mod engine;
+pub mod ml;
 pub mod normalize;
 pub mod pipeline;
 pub mod proxy;

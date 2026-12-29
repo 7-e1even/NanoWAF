@@ -1,4 +1,5 @@
 use crate::deception::DeceptionResponse;
+use crate::ml::NanoScoreResult;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -84,6 +85,8 @@ pub struct InspectionDecision {
     pub canary_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deception_response: Option<DeceptionResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nanoscore: Option<NanoScoreResult>,
 }
 
 impl InspectionDecision {
@@ -102,6 +105,7 @@ impl InspectionDecision {
             is_scanner_or_suspect: false,
             canary_token: None,
             deception_response: None,
+            nanoscore: None,
         }
     }
 }

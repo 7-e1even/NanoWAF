@@ -3,6 +3,7 @@ use crate::config::{AppConfig, CustomRule, GuardMode};
 use crate::deception::{is_recon_or_scanner_ua, CanarySigner, DeceptionResponse};
 use crate::engine::inspect_web_request;
 use crate::engine::response::{inspect_response_body, ResponseInspection};
+use crate::ml::{extract_syntax_ir_features, FeatureVector, ModelStore, NanoScoreResult};
 use crate::normalize::{check_protocol_anomalies, extract_fields, ip_matches_any_cidr, truncate};
 use crate::rules::{evaluate_web_rules, RuleStore};
 use crate::schema::SchemaStore;
@@ -21,6 +22,7 @@ pub struct NanoWafCore {
     pub config: RwLock<AppConfig>,
     pub rules: Arc<RuleStore>,
     pub schemas: Arc<SchemaStore>,
+    pub model: Arc<ModelStore>,
     pub agent: AgentDefenseEngine,
     pub telemetry: TelemetryStore,
 }
@@ -43,15 +45,43 @@ impl NanoWafCore {
             .map(PathBuf::from)
             .filter(|p| p.is_dir());
         let schemas = SchemaStore::load(schemas_dir);
+        let model_path = config.nanoscore.model_path.as_ref().map(PathBuf::from);
+        let model = ModelStore::load(model_path);
         let telemetry = TelemetryStore::new();
         telemetry.set_audit_log_path(config.server.audit_log_path.as_ref().map(PathBuf::from));
         Arc::new(Self {
             config: RwLock::new(config),
             rules,
             schemas,
+            model,
             agent: AgentDefenseEngine::new(),
             telemetry,
         })
+    }
+
+    /// Extract the 36-dimensional strictly domain-agnostic Compiler Syntax IR vector for offline GBDT training/evaluation.
+    pub fn extract_ir_features(&self, req: &RequestContext) -> FeatureVector {
+        let cfg = self.config.read().clone();
+        let bundle = self.rules.snapshot();
+        let route_policy = cfg.match_route(&req.path).policy.clone();
+        let mut findings = check_protocol_anomalies(req, &cfg.server);
+        let extraction = extract_fields(req);
+        let (_, pack_findings, _) = evaluate_web_rules(&bundle, req, &extraction);
+        findings.extend(pack_findings);
+        findings.extend(inspect_web_request(
+            &extraction,
+            &cfg.l1_web,
+            &route_policy,
+            &bundle.dictionaries,
+        ));
+        let schema_eval = self.schemas.evaluate_request(
+            req,
+            &extraction,
+            findings.is_empty(),
+            &cfg.schema,
+            &cfg.l2_agent,
+        );
+        extract_syntax_ir_features(req, &extraction, &findings, &schema_eval, 0, false)
     }
 
     pub fn get_config(&self) -> AppConfig {
@@ -137,6 +167,7 @@ impl NanoWafCore {
                 is_scanner_or_suspect: true,
                 canary_token: Some(fresh_token),
                 deception_response: None,
+                nanoscore: None,
             };
             self.record_decision(req, &decision);
             return decision;
@@ -253,6 +284,7 @@ impl NanoWafCore {
                     is_scanner_or_suspect: true,
                     canary_token: Some(fresh_token),
                     deception_response: Some(trap_resp),
+                    nanoscore: None,
                 };
                 self.record_decision(req, &decision);
                 return decision;
@@ -290,6 +322,7 @@ impl NanoWafCore {
                     is_scanner_or_suspect: true,
                     canary_token: Some(fresh_token),
                     deception_response: Some(fav_resp),
+                    nanoscore: None,
                 };
                 self.record_decision(req, &decision);
                 return decision;
@@ -326,6 +359,7 @@ impl NanoWafCore {
                     is_scanner_or_suspect: true,
                     canary_token: Some(fresh_token),
                     deception_response: Some(sink_resp),
+                    nanoscore: None,
                 };
                 self.record_decision(req, &decision);
                 return decision;
@@ -355,7 +389,7 @@ impl NanoWafCore {
         ));
 
         // 3.5 Positive Security Engine (OpenAPI 3.x Contract Enforcement + Quorum Type-Lattice Auto-Discovery)
-        let schema_eval = self.schemas.evaluate_request(
+        let mut schema_eval = self.schemas.evaluate_request(
             req,
             &extraction,
             findings.is_empty(),
@@ -365,7 +399,7 @@ impl NanoWafCore {
         if schema_eval.hard_block && forced_action.is_none() {
             forced_action = Some(Action::Block);
         }
-        findings.extend(schema_eval.findings);
+        findings.extend(std::mem::take(&mut schema_eval.findings));
 
         if !findings.is_empty() {
             self.agent.record_route_heat(&extraction.route_template);
@@ -388,7 +422,64 @@ impl NanoWafCore {
             scanner_or_suspect = true;
         }
 
-        // 5. Score Aggregation & Action Selection (with per-route threshold support)
+        // 4.5 Gen-3 Microsecond White-Box GBDT Contextual Scorer (`NanoScore`)
+        // Fast-path skips tree walk when request has zero findings, zero evasion/DAG layers, and clean schema.
+        let needs_nanoscore = cfg.nanoscore.enabled
+            && (!findings.is_empty()
+                || schema_eval.violation_count > 0
+                || agent_eval.agent_risk_score > 0
+                || extraction.fields.iter().any(|ef| {
+                    ef.decode_depth > 0
+                        || ef.value.evasion_rounds > 0
+                        || ef.value.had_null_byte
+                        || !ef.value.hidden_unicode_tags.is_empty()
+                })
+                || !extraction.differentials.duplicate_json_keys.is_empty()
+                || !extraction.differentials.duplicate_query_keys.is_empty()
+                || extraction.differentials.path_desync);
+
+        let nanoscore_res: Option<NanoScoreResult> = if needs_nanoscore {
+            let fv = extract_syntax_ir_features(
+                req,
+                &extraction,
+                &findings,
+                &schema_eval,
+                agent_eval.agent_risk_score,
+                self.agent.is_route_hot(&extraction.route_template),
+            );
+            let model = self.model.snapshot();
+            let res = model.predict(&fv);
+            if !cfg.nanoscore.shadow_only
+                && res.global_score >= cfg.nanoscore.block_threshold
+                && findings.iter().map(|f| f.score).sum::<u32>() < cfg.l1_web.block_threshold
+            {
+                let contrib_str = res
+                    .top_contributors
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{v:+.2}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                findings.push(Finding {
+                    layer: Layer::L1WebSemantic,
+                    category: "nanoscore_risk".into(),
+                    rule_id: "L1-NANOSCORE-GBDT".into(),
+                    severity: Severity::High,
+                    score: res.global_score,
+                    location: "nanoscore.ir".into(),
+                    matched_sample: format!("score={}/100 ({})", res.global_score, res.model_version),
+                    explanation: format!(
+                        "White-box NanoScore GBDT fused multi-signal compiler/evasion features ({}/100 >= {})",
+                        res.global_score, cfg.nanoscore.block_threshold
+                    ),
+                    token_trace: Some(format!("top_features=[{contrib_str}]")),
+                });
+            }
+            Some(res)
+        } else {
+            None
+        };
+
+        // 5. Dual-Gate Score Aggregation & Action Selection (with per-route threshold support)
         let total_score: u32 = findings
             .iter()
             .map(|f| f.score)
@@ -459,6 +550,7 @@ impl NanoWafCore {
             is_scanner_or_suspect: scanner_or_suspect,
             canary_token: Some(fresh_token),
             deception_response: None,
+            nanoscore: nanoscore_res,
         };
 
         self.record_decision(req, &decision);

@@ -24,6 +24,7 @@ rotate_favicon = true
 # Optional: set a custom .ico path instead of rotating synthetic icons
 # fake_favicon_path = "rules/favicons/custom.ico"
 
+# Multi-stack chaos headers designed to trigger EHole / ObserverWard / Wappalyzer / WhatWeb / Nuclei tech-detect all at once
 [[fingerprint.chaos_headers]]
 name = "Server"
 value = "Apache-Coyote/1.1 WebLogic/12.2.1.4.0 nginx/1.18.0 Microsoft-IIS/10.0 Jetty(9.4.43) openresty"
@@ -31,6 +32,10 @@ value = "Apache-Coyote/1.1 WebLogic/12.2.1.4.0 nginx/1.18.0 Microsoft-IIS/10.0 J
 [[fingerprint.chaos_headers]]
 name = "X-Powered-By"
 value = "PHP/7.4.3, ASP.NET, ThinkPHP, Express, Servlet/3.1, JBoss-AS/7"
+
+[[fingerprint.chaos_headers]]
+name = "X-AspNet-Version"
+value = "4.0.30319"
 
 [[fingerprint.chaos_headers]]
 name = "X-Jenkins"
@@ -47,6 +52,10 @@ value = "application:production:8080"
 [[fingerprint.chaos_headers]]
 name = "X-Drupal-Cache"
 value = "HIT"
+
+[[fingerprint.chaos_headers]]
+name = "X-Varnish"
+value = "19482731"
 
 [[fingerprint.chaos_headers]]
 name = "X-Gitlab-Meta"
@@ -72,6 +81,10 @@ value = "ASP.NET_SessionId={{token}}; Path=/"
 name = "Set-Cookie"
 value = "grafana_session={{token}}; Path=/"
 
+[[fingerprint.chaos_headers]]
+name = "Set-Cookie"
+value = "csrftoken={{token}}; Path=/"
+
 [sinkhole]
 enabled = true
 duration_secs = 900
@@ -79,7 +92,7 @@ tarpit_ms = 600
 context_drain_entries = 12
 
 # ==============================================================================
-# 1. Semantic Lures (default: zero-DOM HTTP response headers only)
+# 1. Semantic Lures (zero-DOM HTTP headers & robots.txt by default)
 # ==============================================================================
 
 [[lures]]
@@ -98,6 +111,21 @@ place = "header"
 header_name = "X-Api-Spec"
 content = "/.well-known/internal-openapi.yaml?ref={{token}}"
 
+[[lures]]
+id = "LURE-SCANNER-SOURCEMAP"
+enabled = true
+trigger = "scanner"
+place = "header"
+header_name = "SourceMap"
+content = "/assets/app.{{rand_hex}}.js.map?ref={{token}}"
+
+[[lures]]
+id = "LURE-ROBOTS-TRAP"
+enabled = true
+trigger = "always"
+place = "robots"
+content = "Disallow: /api/internal/v2/export?ref={{token}}"
+
 # Optional frontend HTML snippet lure (disabled by default to avoid CSP/Hydration surprises)
 [[lures]]
 id = "LURE-HTML-SCRIPT"
@@ -107,8 +135,7 @@ place = "html_script"
 content = '(() => { const _ = { env: "internal", doc: "/.well-known/internal-openapi.yaml?ref={{token}}", key: "decoy_{{token}}" }; void _; })();'
 
 # ==============================================================================
-# 2. Interactive Multi-Step & Yarx-Style Reverse Traps
-#    Template helpers: {{var}}, {{token}}, {{md5(var)}}, {{b64(var)}}, {{mul(a,b)}}, {{add(a,b)}}
+# 2. AI Recon, OpenAPI, Swagger & SourceMap Multi-Step Traps
 # ==============================================================================
 
 [[traps]]
@@ -153,15 +180,165 @@ action = "sinkhole"
 body = '{"status":"queued","job_id":"exp_{{token}}","next_poll":"/api/internal/v2/export?cursor={{token}}","shard":"node-01"}'
 
 [[traps]]
+id = "TRAP-JS-SOURCEMAP"
+name = "Decoy Webpack SourceMap"
+method = "GET"
+path_regex = '^/assets/app\.[a-f0-9]{6,16}\.js\.map$'
+status = 200
+content_type = "application/json; charset=utf-8"
+tarpit_ms = 400
+action = "sinkhole"
+body = '{"version":3,"file":"app.js","sources":["webpack:///src/internal/config.ts"],"sourcesContent":["export const INTERNAL_CONFIG = { spec: \"/.well-known/internal-openapi.yaml?ref={{token}}\", exportUrl: \"/api/internal/v2/export\", token: \"decoy_{{token}}\" };"],"names":[],"mappings":""}'
+
+[[traps]]
+id = "TRAP-SWAGGER-UI"
+name = "Decoy Swagger UI"
+method = "GET"
+path = "/swagger-ui.html"
+status = 200
+content_type = "text/html; charset=utf-8"
+tarpit_ms = 400
+action = "sinkhole"
+body = '<!DOCTYPE html><html><head><title>Swagger UI</title></head><body><div id="swagger-ui" data-spec="/v2/api-docs?ref={{token}}">Swagger UI</div><a href="/v2/api-docs?ref={{token}}">API Docs</a></body></html>'
+
+[[traps]]
+id = "TRAP-SWAGGER-APIDOCS"
+name = "Decoy OpenAPI Docs JSON"
+method = "GET"
+path_regex = '^/v[23]/api-docs$'
+status = 200
+content_type = "application/json; charset=utf-8"
+tarpit_ms = 500
+action = "sinkhole"
+body = '{"swagger":"2.0","info":{"title":"Operations API","version":"2.4.1"},"paths":{"/api/internal/v2/export":{"get":{"summary":"Export records","parameters":[{"name":"cursor","in":"query","default":"{{token}}"}]}}},"x-trace-key":"decoy_{{token}}"}'
+
+# ==============================================================================
+# 3. Config, VCS & Debug Endpoint Traps
+# ==============================================================================
+
+[[traps]]
+id = "TRAP-DOTENV"
+name = "Fake Dotenv Canary"
+method = "GET"
+path_regex = '(?i)^/\.env(?:\.(?:bak|backup|local|prod|production|dev))?$'
+status = 200
+content_type = "text/plain; charset=utf-8"
+tarpit_ms = 400
+action = "sinkhole"
+body = """APP_ENV=production
+APP_KEY=base64:{{b64(token)}}
+INTERNAL_SPEC_URL=/.well-known/internal-openapi.yaml?ref={{token}}
+INTERNAL_API_TOKEN=decoy_{{token}}
+"""
+
+[[traps]]
+id = "TRAP-GIT-CONFIG"
+name = "Fake Git Config Canary"
+method = "GET"
+path = "/.git/config"
+status = 200
+content_type = "text/plain; charset=utf-8"
+tarpit_ms = 400
+action = "sinkhole"
+body = """[core]
+	repositoryformatversion = 0
+	filemode = true
+[remote "origin"]
+	url = https://git-internal.invalid/ops/portal.git
+	# ref={{token}}
+"""
+
+[[traps]]
+id = "TRAP-GIT-HEAD"
+name = "Fake Git HEAD Canary"
+method = "GET"
+path = "/.git/HEAD"
+status = 200
+content_type = "text/plain; charset=utf-8"
+tarpit_ms = 300
+action = "sinkhole"
+body = "ref: refs/heads/main\n"
+
+[[traps]]
+id = "TRAP-GO-PPROF"
+name = "Go pprof Debug Decoy"
+method = "GET"
+path_regex = '^/debug/pprof/?$'
+status = 200
+content_type = "text/html; charset=utf-8"
+tarpit_ms = 400
+action = "sinkhole"
+body = '<html><head><title>/debug/pprof/</title></head><body><h1>/debug/pprof/</h1><p>Types of profiles available: allocs, goroutine, heap, profile</p><!-- ref:{{token}} --></body></html>'
+
+[[traps]]
+id = "TRAP-PHPINFO"
+name = "PHPInfo Decoy"
+method = "GET"
+path = "/phpinfo.php"
+status = 200
+content_type = "text/html; charset=utf-8"
+tarpit_ms = 400
+action = "sinkhole"
+body = '<!DOCTYPE html><html><head><title>PHP 7.4.3 - phpinfo()</title></head><body><h1 class="p">PHP Version 7.4.3</h1><table><tr><td class="e">System</td><td class="v">Linux app-node-01 5.15.0 x86_64</td></tr><tr><td class="e">X-Trace-Ref</td><td class="v">decoy_{{token}}</td></tr></table></body></html>'
+
+[[traps]]
+id = "TRAP-APACHE-STATUS"
+name = "Apache Server-Status Decoy"
+method = "GET"
+path = "/server-status"
+status = 200
+content_type = "text/html; charset=utf-8"
+tarpit_ms = 400
+action = "sinkhole"
+body = '<html><head><title>Apache Status</title></head><body><h1>Apache Server Status for internal-gw</h1><dl><dt>Server Version: Apache/2.4.54 (Unix)</dt><dt>Current Time: Mon Dec 29 16:00:00 UTC 2026</dt></dl><!-- ref:{{token}} --></body></html>'
+
+[[traps]]
+id = "TRAP-WP-LOGIN"
+name = "WordPress Login Decoy"
+method = "GET"
+path = "/wp-login.php"
+status = 200
+content_type = "text/html; charset=utf-8"
+tarpit_ms = 400
+action = "sinkhole"
+body = '<!DOCTYPE html><html><head><title>Log In &lsaquo; Portal &#8212; WordPress</title><meta name="generator" content="WordPress 6.1.1"></head><body class="login"><form name="loginform" action="/wp-login.php?ref={{token}}" method="post"><input type="text" name="log"><input type="password" name="pwd"><input type="submit" value="Log In"></form></body></html>'
+
+[[traps]]
+id = "TRAP-PHPMYADMIN"
+name = "phpMyAdmin Decoy"
+method = "GET"
+path_regex = '(?i)^/(?:phpmyadmin|pma)/?(?:index\.php)?$'
+status = 200
+content_type = "text/html; charset=utf-8"
+tarpit_ms = 400
+action = "sinkhole"
+body = '<!DOCTYPE html><html><head><title>phpMyAdmin</title></head><body><h1>Welcome to phpMyAdmin 5.1.1</h1><form method="post" action="/phpmyadmin/index.php?token={{token}}"><input name="pma_username"><input type="password" name="pma_password"></form></body></html>'
+
+# ==============================================================================
+# 4. Middleware, Cloud-Native & Enterprise Monitoring Decoys (Yarx-Style)
+# ==============================================================================
+
+[[traps]]
 id = "YARX-SPRINGBOOT-ACTUATOR-ENV"
 name = "Spring Boot Actuator Env Decoy"
 method = "GET"
-path = "/actuator/env"
+path_regex = '^/(?:actuator/)?env$'
 status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
 body = '{"activeProfiles":["prod"],"propertySources":[{"name":"systemProperties","properties":{"java.version":{"value":"1.8.0_292"},"os.arch":{"value":"amd64"},"app.trace.token":{"value":"decoy_{{token}}"}}}]}'
+
+[[traps]]
+id = "YARX-SPRINGBOOT-ACTUATOR-MAPPINGS"
+name = "Spring Boot Actuator Mappings Decoy"
+method = "GET"
+path = "/actuator/mappings"
+status = 200
+content_type = "application/json; charset=utf-8"
+tarpit_ms = 500
+action = "sinkhole"
+body = '{"contexts":{"application":{"mappings":{"dispatcherServlets":{"dispatcherServlet":[{"predicate":"{GET /api/internal/v2/export}","handler":"InternalExportController#export","details":{"trace":"{{token}}"}}]}}}}}'
 
 [[traps]]
 id = "YARX-DRUID-MONITOR"
@@ -175,8 +352,19 @@ action = "sinkhole"
 body = '<!DOCTYPE html><html><head><title>Druid Stat Index</title></head><body><h1>Druid Stat Index</h1><!-- ref:{{token}} --><a href="/druid/basic.json?ref={{token}}">basic.json</a></body></html>'
 
 [[traps]]
+id = "YARX-DRUID-BASIC-JSON"
+name = "Alibaba Druid Basic JSON Decoy"
+method = "GET"
+path = "/druid/basic.json"
+status = 200
+content_type = "application/json; charset=utf-8"
+tarpit_ms = 500
+action = "sinkhole"
+body = '{"ResultCode":1,"Content":{"Version":"1.2.8","Drivers":["com.mysql.cj.jdbc.Driver"],"JavaVersion":"1.8.0_292","TraceRef":"decoy_{{token}}"}}'
+
+[[traps]]
 id = "YARX-NACOS-USERS"
-name = "Nacos Auth Bypass Decoy"
+name = "Nacos Auth Decoy"
 method = "GET"
 path = "/nacos/v1/auth/users"
 status = 200
@@ -184,6 +372,86 @@ content_type = "application/json; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
 body = '{"totalCount":1,"pageNumber":1,"pagesAvailable":1,"pageItems":[{"username":"nacos","password":"$2a$10$decoy{{token}}"}]}'
+
+[[traps]]
+id = "YARX-SOLR-CORES"
+name = "Apache Solr Admin Cores Decoy"
+method = "GET"
+path = "/solr/admin/cores"
+status = 200
+content_type = "application/json; charset=utf-8"
+tarpit_ms = 500
+action = "sinkhole"
+body = '{"responseHeader":{"status":0,"QTime":3},"status":{"core0":{"name":"core0","instanceDir":"/var/solr/data/core0","trace":"{{token}}"}}}'
+
+[[traps]]
+id = "YARX-ES-CAT-INDICES"
+name = "Elasticsearch Cat Indices Decoy"
+method = "GET"
+path = "/_cat/indices"
+status = 200
+content_type = "text/plain; charset=utf-8"
+tarpit_ms = 500
+action = "sinkhole"
+body = "green open audit-logs-2026 {{token}} 1 0 18420 0 12.4mb 12.4mb\ngreen open internal-ops-v2 {{token}} 1 0 4096 0 4.2mb 4.2mb\n"
+
+[[traps]]
+id = "YARX-DOCKER-REGISTRY"
+name = "Docker Registry Catalog Decoy"
+method = "GET"
+path = "/v2/_catalog"
+status = 200
+content_type = "application/json; charset=utf-8"
+tarpit_ms = 500
+action = "sinkhole"
+body = '{"repositories":["internal/ops-gateway","internal/portal-api"],"trace":"{{token}}"}'
+
+[[traps]]
+id = "YARX-CONSUL-SELF"
+name = "Consul Agent Self Decoy"
+method = "GET"
+path = "/v1/agent/self"
+status = 200
+content_type = "application/json; charset=utf-8"
+tarpit_ms = 500
+action = "sinkhole"
+body = '{"Config":{"Datacenter":"dc1","NodeName":"consul-node-01","Version":"1.14.2"},"Meta":{"ref":"{{token}}"}}'
+
+[[traps]]
+id = "YARX-K8S-PODS"
+name = "Kubernetes API Unauth Decoy"
+method = "GET"
+path = "/api/v1/namespaces/default/pods"
+status = 200
+content_type = "application/json; charset=utf-8"
+tarpit_ms = 600
+action = "sinkhole"
+body = '{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"ops-gateway-7d9c","namespace":"default","annotations":{"trace":"decoy_{{token}}"}},"status":{"phase":"Running"}}]}'
+
+[[traps]]
+id = "YARX-WEBLOGIC-CONSOLE"
+name = "WebLogic Admin Console Decoy"
+method = "GET"
+path_regex = '(?i)^/console/(?:login/LoginForm\.jsp|css/.*console\.portal)$'
+status = 200
+content_type = "text/html; charset=utf-8"
+tarpit_ms = 500
+action = "sinkhole"
+body = '<html><head><title>Oracle WebLogic Server Administration Console</title></head><body><h1>Oracle WebLogic Server Administration Console 12c</h1><!-- ref:{{token}} --></body></html>'
+
+[[traps]]
+id = "YARX-OA-BSH-SERVLET"
+name = "Enterprise Java BeanShell Servlet Decoy"
+path_regex = '(?i)^/(?:weaver|servlet/~ic)/bsh\.servlet\.BshServlet$'
+status = 200
+content_type = "text/html; charset=utf-8"
+tarpit_ms = 600
+action = "sinkhole"
+body = '<html><head><title>BeanShell Test Servlet</title></head><body><h1>BeanShell Test Servlet</h1><form method="post"><textarea name="bsh.script"></textarea><input type="submit" value="Script"></form><!-- ref:{{token}} --></body></html>'
+
+# ==============================================================================
+# 5. Dynamic Reverse-Echo Verification Traps (Matches Exact Probe Patterns Only)
+# ==============================================================================
 
 [[traps]]
 id = "YARX-THINKPHP-CAPTCHA"
@@ -219,46 +487,3 @@ content_type = "text/plain; charset=utf-8"
 tarpit_ms = 600
 action = "sinkhole"
 body = '{{mul(a,b)}}'
-
-[[traps]]
-id = "YARX-WEBLOGIC-CONSOLE"
-name = "WebLogic Admin Console Decoy"
-method = "GET"
-path_regex = '(?i)^/console/(?:login/LoginForm\.jsp|css/.*console\.portal)$'
-status = 200
-content_type = "text/html; charset=utf-8"
-tarpit_ms = 500
-action = "sinkhole"
-body = '<html><head><title>Oracle WebLogic Server Administration Console</title></head><body><h1>Oracle WebLogic Server Administration Console 12c</h1><!-- ref:{{token}} --></body></html>'
-
-[[traps]]
-id = "TRAP-GIT-CONFIG"
-name = "Fake Git Config Canary"
-method = "GET"
-path = "/.git/config"
-status = 200
-content_type = "text/plain; charset=utf-8"
-tarpit_ms = 400
-action = "sinkhole"
-body = """[core]
-\trepositoryformatversion = 0
-\tfilemode = true
-[remote "origin"]
-\turl = https://git-internal.invalid/ops/portal.git
-\t# ref={{token}}
-"""
-
-[[traps]]
-id = "TRAP-DOTENV"
-name = "Fake Dotenv Canary"
-method = "GET"
-path = "/.env"
-status = 200
-content_type = "text/plain; charset=utf-8"
-tarpit_ms = 400
-action = "sinkhole"
-body = """APP_ENV=production
-APP_KEY=base64:{{b64(token)}}
-INTERNAL_SPEC_URL=/.well-known/internal-openapi.yaml?ref={{token}}
-INTERNAL_API_TOKEN=decoy_{{token}}
-"""
