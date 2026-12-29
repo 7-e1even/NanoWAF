@@ -242,6 +242,61 @@ async fn test_e2e_proxy_waf_anti_agent_and_hot_reload() {
     let (st_reload, body_reload, _) = send_http(&admin_addr, "POST", "/api/rules/reload", &[], "").await;
     assert_eq!(st_reload, 200);
     assert!(body_reload.contains("\"version\":2"), "Reload response: {body_reload}");
+
+    // Test F: Gen-3 OpenAPI 3.x Positive Security Enforcement + Model Summary Admin API
+    let (st_model, body_model, _) = send_http(&admin_addr, "GET", "/api/model/summary", &[], "").await;
+    assert_eq!(st_model, 200);
+    assert!(body_model.contains("nanoscore-gbdt-v3.0") || body_model.contains("builtin-calibrated"), "Model summary: {body_model}");
+
+    let openapi_spec = r#"{
+        "openapi": "3.0.3",
+        "paths": {
+            "/api/hello": {
+                "get": {
+                    "parameters": [
+                        {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100}}
+                    ]
+                }
+            }
+        }
+    }"#;
+    core.config.write().schema.mode = nanowaf::config::SchemaEnforcementMode::Enforce;
+    let (st_oa, body_oa, _) = send_http(
+        &admin_addr,
+        "POST",
+        "/api/schemas/openapi",
+        &[("content-type", "application/json")],
+        openapi_spec,
+    )
+    .await;
+    assert_eq!(st_oa, 200, "OpenAPI upload failed: {body_oa}");
+
+    // Valid integer query param -> 200 OK
+    let (st_oa_ok, _, _) = send_http(
+        &proxy_addr,
+        "GET",
+        "/api/hello?limit=25",
+        &[("x-forwarded-for", "10.1.1.20")],
+        "",
+    )
+    .await;
+    assert_eq!(st_oa_ok, 200);
+
+    // Invalid non-integer 0-day string in `limit` -> 403 Blocked by Positive Security!
+    let (st_oa_bad, _, _) = send_http(
+        &proxy_addr,
+        "GET",
+        "/api/hello?limit=unknown_zeroday_token",
+        &[("x-forwarded-for", "10.1.1.21")],
+        "",
+    )
+    .await;
+    assert_eq!(st_oa_bad, 403);
+
+    // Export auto-discovered OpenAPI 3.0.3 JSON
+    let (st_exp, body_exp, _) = send_http(&admin_addr, "GET", "/api/schemas/export", &[], "").await;
+    assert_eq!(st_exp, 200);
+    assert!(body_exp.contains("\"openapi\":\"3.0.3\""));
 }
 
 #[tokio::test]

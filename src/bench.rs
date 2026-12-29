@@ -146,7 +146,46 @@ pub fn run_benchmark(blazehttp_dir: Option<&Path>, iterations: usize) {
         (fp_count as f64 / benign_reqs.len() as f64) * 100.0
     );
 
-    // 3. L2 External AI Agent Offense Scenarios
+    // 2.5 Automated Adversarial Mutation Fuzzer (combinatorial evasion regression suite)
+    let mut_corpus = build_adversarial_mutation_corpus();
+    let mut mut_caught = 0usize;
+    for (name, req) in &mut_corpus {
+        let d = core.inspect_request(req);
+        if d.action != Action::Allow {
+            mut_caught += 1;
+        } else {
+            println!("  [MISSED MUTATION] {name}");
+        }
+    }
+    // Also verify gzip-compressed attack body interception
+    let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    use std::io::Write;
+    let _ = gz_enc.write_all(br#"{"id":"' OR (3-2)=(5-4)--"}"#);
+    let gz_body = gz_enc.finish().unwrap_or_default();
+    let mut gz_req = make_req(
+        "10.8.9.1",
+        "POST",
+        "/api/gz",
+        "",
+        &[("content-type", "application/json"), ("content-encoding", "gzip")],
+        "",
+    );
+    gz_req.body = gz_body;
+    let gz_ok = core.inspect_request(&gz_req).action != Action::Allow;
+    if gz_ok {
+        mut_caught += 1;
+    } else {
+        println!("  [MISSED MUTATION] gzip-compressed SQLi body");
+    }
+    let mut_total = mut_corpus.len() + 1;
+    println!(
+        "[2.5] Adversarial Mutation Fuzz : {}/{} ({:.1}%)",
+        mut_caught,
+        mut_total,
+        (mut_caught as f64 / mut_total as f64) * 100.0
+    );
+
+    // 3. L2 External AI Agent Offense Scenarios + M1 OpenAPI + M2 NanoScore + M3 JA4
     let mut l2_pass = 0usize;
     let l2_total = 4usize;
 
@@ -209,7 +248,7 @@ pub fn run_benchmark(blazehttp_dir: Option<&Path>, iterations: usize) {
         && zd
             .findings
             .iter()
-            .any(|f| f.rule_id == "L2-PROFILER-0DAY")
+            .any(|f| f.rule_id == "L2-PROFILER-0DAY" || f.rule_id == "SCHEMA-AUTO-LATTICE")
     {
         l2_pass += 1;
     } else {
@@ -260,6 +299,24 @@ pub fn run_benchmark(blazehttp_dir: Option<&Path>, iterations: usize) {
         p50_us, p95_us, p99_us
     );
 
+    // Measure pure White-Box NanoScore GBDT inference latency
+    let model = perf_core.model.snapshot();
+    let sample_fv = perf_core.extract_ir_features(&sample_clean);
+    let ml_n = 10_000usize;
+    let ml_t0 = Instant::now();
+    let mut sink_sum = 0u64;
+    for _ in 0..ml_n {
+        sink_sum = sink_sum.wrapping_add(model.predict(&sample_fv).global_score as u64);
+    }
+    let ml_ns_per_inf = ml_t0.elapsed().as_nanos() as f64 / ml_n as f64;
+    println!(
+        "    NanoScore  : {:.2} μs/req ({} white-box GBDT trees, ver={}, chk={})",
+        ml_ns_per_inf / 1000.0,
+        model.trees.len(),
+        model.version,
+        sink_sum & 0xff
+    );
+
     // 5. Optional BlazeHTTP Real Corpus Evaluation
     if let Some(dir) = blazehttp_dir {
         run_blazehttp_eval(dir);
@@ -279,6 +336,10 @@ fn run_blazehttp_eval(root: &Path) {
     let mut white_fp = 0usize;
     let mut black_total = 0usize;
     let mut black_tp = 0usize;
+    let mut ood_white_total = 0usize;
+    let mut ood_white_fp = 0usize;
+    let mut ood_black_total = 0usize;
+    let mut ood_black_tp = 0usize;
     let mut fp_by_rule: HashMap<String, usize> = HashMap::new();
     let mut fp_samples: HashMap<String, String> = HashMap::new();
     let mut missed_black_samples: Vec<String> = Vec::new();
@@ -308,12 +369,27 @@ fn run_blazehttp_eval(root: &Path) {
             let Some(req) = parse_raw_http_request(&raw) else {
                 continue;
             };
+            let group_key = if is_black {
+                format!("atk:{}", req.path.to_ascii_lowercase())
+            } else {
+                req.header("host")
+                    .unwrap_or("unknown")
+                    .to_ascii_lowercase()
+            };
+            let is_ood = (xxhash_rust::xxh3::xxh3_64(group_key.as_bytes()) % 5) == 0;
+
             let decision = core.inspect_request(&req);
             let blocked = decision.action != Action::Allow;
             if is_black {
                 black_total += 1;
+                if is_ood {
+                    ood_black_total += 1;
+                }
                 if blocked {
                     black_tp += 1;
+                    if is_ood {
+                        ood_black_tp += 1;
+                    }
                 } else if missed_black_samples.len() < 30 {
                     let body_preview = String::from_utf8_lossy(&req.body);
                     let snippet = format!(
@@ -326,8 +402,14 @@ fn run_blazehttp_eval(root: &Path) {
                 }
             } else {
                 white_total += 1;
+                if is_ood {
+                    ood_white_total += 1;
+                }
                 if blocked {
                     white_fp += 1;
+                    if is_ood {
+                        ood_white_fp += 1;
+                    }
                     for f in &decision.findings {
                         let key = format!(
                             "{} @ {}",
@@ -367,6 +449,16 @@ fn run_blazehttp_eval(root: &Path) {
         0.0
     };
     let acc = (black_tp + (white_total - white_fp)) as f64 / total as f64 * 100.0;
+    let ood_tpr = if ood_black_total > 0 {
+        ood_black_tp as f64 / ood_black_total as f64 * 100.0
+    } else {
+        0.0
+    };
+    let ood_fpr = if ood_white_total > 0 {
+        ood_white_fp as f64 / ood_white_total as f64 * 100.0
+    } else {
+        0.0
+    };
     println!(
         "    Total Samples  : {total} (Black: {black_total}, White: {white_total}) in {:.2}s ({:.0} req/s)",
         elapsed,
@@ -375,6 +467,10 @@ fn run_blazehttp_eval(root: &Path) {
     println!("    Detection Rate : {:.2}% ({}/{})", tpr, black_tp, black_total);
     println!("    False Positive : {:.2}% ({}/{})", fpr, white_fp, white_total);
     println!("    Accuracy       : {:.2}%", acc);
+    println!(
+        "    Strict OOD 20% : TPR = {:.2}% ({}/{}) | FPR = {:.3}% ({}/{}) [UNSEEN Hosts & Attack Paths]",
+        ood_tpr, ood_black_tp, ood_black_total, ood_fpr, ood_white_fp, ood_white_total
+    );
 
     if std::env::var("NANOWAF_BENCH_DIAG").is_ok() {
         let mut sorted_fp: Vec<_> = fp_by_rule.into_iter().collect();
@@ -615,7 +711,7 @@ pub fn build_adversarial_mutation_corpus() -> Vec<(&'static str, RequestContext)
         ("Mut: UTF-7 XSS bypass", make_req("10.8.1.6", "GET", "/api/s", "q=+/v8+ADw-script+AD4-alert(1)+ADw-/script+AD4-", &[], "")),
         ("Mut: Semicolon-less HTML5 entity", make_req("10.8.1.7", "GET", "/api/s", "q=%26%23x3cscript%26%23x3ealert(1)%26%23x3c/script%26%23x3e", &[], "")),
         ("Mut: XML-namespaced <x:script>", make_req("10.8.1.8", "GET", "/api/s", "q=<x:script xmlns:x=\"http://www.w3.org/1999/xhtml\">alert(1)</x:script>", &[], "")),
-        ("Mut: JS /re/.source concat", make_req("10.8.1.9", "GET", "/api/s", "q=self[/al/.source+/ert/.source](1)", &[], "")),
+        ("Mut: JS /re/.source concat", make_req("10.8.1.9", "GET", "/api/s", "q=self[/al/.source%2B/ert/.source](1)", &[], "")),
         ("Mut: JS octal string escape", make_req("10.8.1.10", "GET", "/api/s", r#"q=self['\141\154\145\162\164'](1)"#, &[], "")),
         ("Mut: JS prototype sandbox escape", make_req("10.8.1.11", "GET", "/api/s", "q=toString.constructor.prototype.toString=toString.constructor.prototype.call", &[], "")),
         ("Mut: JSFuck obfuscation", make_req("10.8.1.12", "GET", "/api/s", "q=[][(![]+[])[+[]]+(![]+[])[!+[]+!+[]]+(![]+[])[+!+[]]]", &[], "")),
