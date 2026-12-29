@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "NanoWAF — Ultra-lightweight, 100% open-source Rust WAF & AI Agent Security Gateway"
 license = "AGPL-3.0-only"
+repository = "https://github.com/7-e1even/NanoWAF"
+keywords = ["waf", "security", "reverse-proxy", "honeypot", "rust"]
+categories = ["network-programming", "web-programming::http-server"]
 
 [[bin]]
 name = "nanowaf"

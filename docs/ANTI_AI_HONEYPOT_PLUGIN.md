@@ -89,7 +89,7 @@ body = '{"status":"queued","job_id":"exp_{{token}}","next_poll":"/v2/order/expor
 
 ## 4. 扩展能力：Yarx 风格反向扫描器欺骗 + 指纹识别扰乱
 
-参考 [references/yarx](file:///Users/worker/Desktop/NanoWAF/references/yarx)（`zema1/yarx`）的核心思路，与上面的 AI 蜜罐统一收纳进同一套热重载欺骗插件（如 `rules/deception.toml` / `rules/honeypots.toml`），实现**“指纹误导 → 扫描器爆假洞 → AI 深信不疑跳坑进黑洞”**三段连击：
+参考 `zema1/yarx` 的核心思路，与上面的 AI 蜜罐统一收纳进同一套热重载欺骗插件（如 `rules/deception.toml` / `rules/honeypots.toml`），实现**“指纹误导 → 扫描器爆假洞 → AI 深信不疑跳坑进黑洞”**三段连击：
 
 ### 4.1 借鉴 Yarx 的精华，但避免搬入重型 CEL 引擎
 - **Yarx 的核心威力**：把扫描器 POC 的匹配断言**反向执行**——从请求里正则捕获动态变量（如 `r1`、`r2`），在响应里动态算回 `md5(r1)`、`r1 * r2` 或匹配目标正则的字符串，让 Xray / Nuclei / Afrog 乃至调用 POC 的 AI Agent 误以为“真的 RCE / SQLi / 未授权成功”，瞬间爆满假高危并把步数全耗死在假洞里。
