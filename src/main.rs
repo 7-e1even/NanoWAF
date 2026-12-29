@@ -222,6 +222,7 @@ async fn main() -> Result<()> {
                 body: body.into_bytes(),
                 route_name: "cli-test".into(),
                 upstream: "http://127.0.0.1:3000".into(),
+                ja4: None,
             };
             let decision = core.inspect_request(&ctx);
             println!("{}", serde_json::to_string_pretty(&decision)?);

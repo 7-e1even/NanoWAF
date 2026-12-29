@@ -1,3 +1,5 @@
+pub mod ja4;
+
 use crate::config::GuardMode;
 use crate::deception::{render_template, CompiledDeceptionPack, DeceptionResponse};
 use crate::normalize::resolve_client_ip;
@@ -53,10 +55,30 @@ pub async fn run_proxy_server(core: Arc<NanoWafCore>) -> Result<()> {
         let tls_acceptor = tls_acceptor.clone();
 
         tokio::spawn(async move {
-            let svc = service_fn(move |req| {
-                handle_request(req, peer_addr, Arc::clone(&core), tls_connector.clone())
-            });
             let result = if let Some(acceptor) = tls_acceptor {
+                // Non-destructive Fail-Open TLS ClientHello peek -> canonical FoxIO JA4 fingerprint!
+                let mut peek_buf = [0u8; 2048];
+                let conn_ja4 = match tokio::time::timeout(
+                    Duration::from_millis(50),
+                    stream.peek(&mut peek_buf),
+                )
+                .await
+                {
+                    Ok(Ok(n)) if n >= 43 => {
+                        ja4::parse_client_hello_ja4(&peek_buf[..n]).map(|fp| fp.ja4)
+                    }
+                    _ => None,
+                };
+                let ja4_arc = Arc::new(conn_ja4);
+                let svc = service_fn(move |req| {
+                    handle_request(
+                        req,
+                        peer_addr,
+                        Arc::clone(&core),
+                        tls_connector.clone(),
+                        (*ja4_arc).clone(),
+                    )
+                });
                 match acceptor.accept(stream).await {
                     Ok(tls_stream) => {
                         let io = TokioIo::new(tls_stream);
@@ -70,6 +92,9 @@ pub async fn run_proxy_server(core: Arc<NanoWafCore>) -> Result<()> {
                     }
                 }
             } else {
+                let svc = service_fn(move |req| {
+                    handle_request(req, peer_addr, Arc::clone(&core), tls_connector.clone(), None)
+                });
                 let io = TokioIo::new(stream);
                 ServerBuilder::new(TokioExecutor::new())
                     .serve_connection(io, svc)
@@ -116,6 +141,7 @@ async fn handle_request(
     peer_addr: SocketAddr,
     core: Arc<NanoWafCore>,
     tls_connector: TlsConnector,
+    conn_ja4: Option<String>,
 ) -> Result<Response<RespBody>, Infallible> {
     let request_id = uuid::Uuid::new_v4().to_string();
     let cfg = core.get_config();
@@ -157,6 +183,15 @@ async fn handle_request(
 
     let route = cfg.match_route(&path).clone();
 
+    // Prefer direct TLS-peeked JA4; fall back to `x-ja4-fingerprint` ONLY from trusted upstream edge proxies!
+    let effective_ja4 = conn_ja4.or_else(|| {
+        if crate::normalize::ip_matches_any_cidr(&peer_ip, &cfg.server.trusted_proxies) {
+            header_map.get("x-ja4-fingerprint").cloned()
+        } else {
+            None
+        }
+    });
+
     let ctx = RequestContext {
         request_id: request_id.clone(),
         client_ip,
@@ -170,6 +205,7 @@ async fn handle_request(
         body: body_bytes.to_vec(),
         route_name: route.name.clone(),
         upstream: route.upstream.clone(),
+        ja4: effective_ja4,
     };
 
     // Run NanoWAF L0 -> Canary Cross-IP Binding -> Deception Traps/Sinkhole -> External Rules -> L1 -> L2

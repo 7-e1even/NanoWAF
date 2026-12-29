@@ -1273,6 +1273,7 @@ mod tests {
             body: body.as_bytes().to_vec(),
             route_name: "default".into(),
             upstream: "http://127.0.0.1:3000".into(),
+            ja4: None,
         }
     }
 

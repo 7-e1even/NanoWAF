@@ -37,6 +37,7 @@ fn make_req(
         body: body.as_bytes().to_vec(),
         route_name: "bench".to_string(),
         upstream: "http://127.0.0.1:3000".to_string(),
+        ja4: None,
     }
 }
 
@@ -436,6 +437,7 @@ fn parse_raw_http_request(raw: &[u8]) -> Option<RequestContext> {
         body: body.as_bytes().to_vec(),
         route_name: "blaze".into(),
         upstream: "http://127.0.0.1:80".into(),
+        ja4: None,
     })
 }
 

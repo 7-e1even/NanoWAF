@@ -124,6 +124,8 @@ pub struct RequestContext {
     pub body: Vec<u8>,
     pub route_name: String,
     pub upstream: String,
+    /// Optional TLS JA4 fingerprint captured non-destructively from ClientHello (or trusted edge proxy)
+    pub ja4: Option<String>,
 }
 
 impl RequestContext {

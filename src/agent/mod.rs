@@ -202,7 +202,8 @@ impl AgentDefenseEngine {
             hdr_order.push_str(&kl);
             hdr_order.push(',');
         }
-        let fp_src = format!("{ua}|{al}|{hdr_order}");
+        let ja4 = req.ja4.as_deref().unwrap_or("");
+        let fp_src = format!("{ua}|{al}|{hdr_order}|{ja4}");
         let fp = xxh3_64(fp_src.as_bytes()) as u32;
         format!("{}#{fp:08x}", req.client_ip)
     }
@@ -850,6 +851,22 @@ fn inspect_automation_headers(
                     def.label
                 ),
                 token_trace: Some(format!("ua_sig={}", def.pattern)),
+            });
+        }
+    }
+
+    if let Some(ja4_str) = req.ja4.as_deref() {
+        if let Some(reason) = crate::proxy::ja4::detect_ja4_browser_spoof(ja4_str, ua) {
+            return Some(Finding {
+                layer: Layer::L2AntiAgent,
+                category: "tls_ja4_spoof".into(),
+                rule_id: "L2-TLS-JA4-SPOOF".into(),
+                severity: Severity::High,
+                score: 45,
+                location: "tls.ja4".into(),
+                matched_sample: ja4_str.to_string(),
+                explanation: reason,
+                token_trace: Some(format!("ja4={ja4_str}")),
             });
         }
     }

@@ -278,6 +278,7 @@ async fn simulate_handler(
         body: sim.body.into_bytes(),
         route_name: matched.name,
         upstream: matched.upstream,
+        ja4: None,
     };
 
     let decision = core.inspect_request(&ctx);
