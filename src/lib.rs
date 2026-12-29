@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod agent;
+pub mod alerts;
 pub mod bench;
 pub mod config;
 pub mod deception;

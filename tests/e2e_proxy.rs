@@ -1,14 +1,22 @@
 use axum::http::header::{HeaderName, HeaderValue};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::Router;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-use nanowaf::config::{AppConfig, GuardMode, RouteConfig};
+use nanowaf::config::{
+    AppConfig, CcAction, GuardMode, RouteConfig, SiteAuthConfig, SiteAuthUser, SiteCaptchaConfig,
+    SiteCcConfig, SiteDynamicConfig,
+};
 use nanowaf::pipeline::NanoWafCore;
+use nanowaf::proxy::gates::{
+    has_leading_zero_bits, CAPTCHA_COOKIE_NAME, CHALLENGE_VERIFY_PATH, SITE_AUTH_COOKIE_NAME,
+    SITE_AUTH_LOGIN_PATH, SITE_AUTH_LOGOUT_PATH,
+};
 use nanowaf::proxy::run_proxy_server;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,10 +38,11 @@ async fn send_http_full(
         let _ = conn.await;
     });
 
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("host", addr);
+    let has_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let mut builder = Request::builder().method(method).uri(uri);
+    if !has_host {
+        builder = builder.header("host", addr);
+    }
     for (k, v) in headers {
         builder = builder.header(*k, *v);
     }
@@ -103,6 +112,7 @@ async fn test_e2e_proxy_waf_anti_agent_and_hot_reload() {
     let mut cfg = AppConfig::default();
     cfg.server.proxy_listen = proxy_addr.clone();
     cfg.server.mode = GuardMode::Deceive;
+    cfg.server.admin_no_auth = true;
     cfg.server.ip_denylist = vec!["198.51.100.0/24".into()];
     cfg.l2_agent.tarpit_base_ms = 80;
     cfg.l2_agent.tarpit_max_ms = 200;
@@ -110,7 +120,9 @@ async fn test_e2e_proxy_waf_anti_agent_and_hot_reload() {
         name: "default".into(),
         path_prefix: "/".into(),
         upstream: format!("http://{upstream_addr}"),
+        upstreams: vec![format!("http://{upstream_addr}")],
         policy: Default::default(),
+        ..Default::default()
     }];
 
     let core = NanoWafCore::new(cfg);
@@ -209,7 +221,7 @@ async fn test_e2e_proxy_waf_anti_agent_and_hot_reload() {
 
     let (st_ui, body_ui, _) = send_http(&admin_addr, "GET", "/", &[], "").await;
     assert_eq!(st_ui, 200);
-    assert!(body_ui.contains("NanoWAF Console"));
+    assert!(body_ui.contains("NanoWAF"));
 
     let (st_metrics, body_metrics, _) = send_http(&admin_addr, "GET", "/metrics", &[], "").await;
     assert_eq!(st_metrics, 200);
@@ -366,7 +378,9 @@ async fn test_e2e_deception_fingerprint_chaos_yarx_and_cross_ip_sinkhole() {
         name: "default".into(),
         path_prefix: "/".into(),
         upstream: format!("http://{upstream_addr}"),
+        upstreams: vec![format!("http://{upstream_addr}")],
         policy: Default::default(),
+        ..Default::default()
     }];
 
     let core = NanoWafCore::new(cfg);
@@ -593,4 +607,1107 @@ async fn test_e2e_deception_fingerprint_chaos_yarx_and_cross_ip_sinkhole() {
     let s500 = String::from_utf8_lossy(&body_500);
     assert!(s500.contains("internal_server_error"));
     assert!(!s500.contains("psycopg2") && !s500.contains("Traceback"));
+}
+
+fn extract_js_const(html: &str, name: &str) -> String {
+    let prefix = format!("const {name} = \"");
+    let start = html
+        .find(&prefix)
+        .unwrap_or_else(|| panic!("missing JS const {name} in HTML"))
+        + prefix.len();
+    let rest = &html[start..];
+    let end = rest.find('"').expect("closing quote for JS const");
+    rest[..end].to_string()
+}
+
+fn extract_set_cookie_pair(headers: &[(String, String)], cookie_name: &str) -> String {
+    let needle = format!("{cookie_name}=");
+    for (k, v) in headers {
+        if k == "set-cookie" && v.starts_with(&needle) {
+            return v.split(';').next().unwrap_or(v).trim().to_string();
+        }
+    }
+    panic!("missing Set-Cookie header for `{cookie_name}` in {headers:?}");
+}
+
+#[tokio::test]
+async fn test_e2e_safeline_parity_gates() {
+    // Upstream 1: Host/forwarded header echo + HTML page for Dynamic Protection
+    let up1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up1_addr = up1_listener.local_addr().unwrap();
+    let up1_app = Router::new()
+        .route(
+            "/host-echo",
+            get(|headers: HeaderMap| async move {
+                let h = headers
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let xfh = headers
+                    .get("x-forwarded-host")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let xri = headers
+                    .get("x-real-ip")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let xfp = headers
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                format!("host={h}|xfh={xfh}|xri={xri}|xfp={xfp}")
+            }),
+        )
+        .route(
+            "/page",
+            get(|| async {
+                (
+                    [(
+                        HeaderName::from_static("content-type"),
+                        HeaderValue::from_static("text/html; charset=utf-8"),
+                    )],
+                    "<html><body><h1>Secret Product Page</h1></body></html>",
+                )
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(up1_listener, up1_app).await.unwrap();
+    });
+
+    // Upstream 2: Protected resources for CAPTCHA, Site Auth & CC Rate Limit tests
+    let up2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up2_addr = up2_listener.local_addr().unwrap();
+    let up2_app = Router::new()
+        .route("/secret", get(|| async { "classified-upstream-ok" }))
+        .route("/api/ping", get(|| async { "pong" }));
+    tokio::spawn(async move {
+        axum::serve(up2_listener, up2_app).await.unwrap();
+    });
+
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+
+    let mut cfg = AppConfig::default();
+    cfg.server.proxy_listen = proxy_addr.clone();
+    cfg.server.mode = GuardMode::Block;
+    cfg.routes = vec![
+        RouteConfig {
+            id: "site-app".into(),
+            name: "App Site".into(),
+            hosts: vec!["app.example.com".into(), "*.app.example.com".into()],
+            path_prefix: "/".into(),
+            upstream: format!("http://{up1_addr}"),
+            upstreams: vec![format!("http://{up1_addr}")],
+            preserve_host: true,
+            dynamic_protect: SiteDynamicConfig {
+                enabled: true,
+                protect_html: true,
+                protect_js: false,
+                paths: vec!["/page".into()],
+            },
+            ..Default::default()
+        },
+        RouteConfig {
+            id: "site-captcha".into(),
+            name: "Captcha Site".into(),
+            hosts: vec!["captcha.example.com".into()],
+            path_prefix: "/".into(),
+            upstream: format!("http://{up2_addr}"),
+            upstreams: vec![format!("http://{up2_addr}")],
+            captcha: SiteCaptchaConfig {
+                enabled: true,
+                difficulty: 8,
+                ttl_secs: 600,
+                paths: Vec::new(),
+            },
+            ..Default::default()
+        },
+        RouteConfig {
+            id: "site-auth".into(),
+            name: "Auth Site".into(),
+            hosts: vec!["auth.example.com".into()],
+            path_prefix: "/".into(),
+            upstream: format!("http://{up2_addr}"),
+            upstreams: vec![format!("http://{up2_addr}")],
+            auth: SiteAuthConfig {
+                enabled: true,
+                title: "Internal Portal Login".into(),
+                users: vec![SiteAuthUser {
+                    username: "alice".into(),
+                    password_hash: "s3cr3t-pass!".into(),
+                }],
+                ttl_secs: 3600,
+                exclude_paths: Vec::new(),
+            },
+            ..Default::default()
+        },
+        RouteConfig {
+            id: "site-cc".into(),
+            name: "Rate Limited Site".into(),
+            hosts: vec!["cc.example.com".into()],
+            path_prefix: "/".into(),
+            upstream: format!("http://{up2_addr}"),
+            upstreams: vec![format!("http://{up2_addr}")],
+            cc: SiteCcConfig {
+                enabled: true,
+                window_secs: 60,
+                max_requests: 3,
+                action: CcAction::Block,
+                ban_secs: 60,
+            },
+            ..Default::default()
+        },
+    ];
+
+    let core = NanoWafCore::new(cfg);
+    let proxy_core = core.clone();
+    tokio::spawn(async move {
+        let _ = run_proxy_server(proxy_core).await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // (a) Multi-domain `hosts` matching (exact + wildcard) + `preserve_host` forwarding
+    let (st_host, _, body_host) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/host-echo",
+        &[
+            ("host", "tenant1.app.example.com"),
+            ("x-forwarded-for", "10.9.0.1"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_host, 200);
+    let host_echo = String::from_utf8_lossy(&body_host);
+    assert_eq!(
+        host_echo,
+        "host=tenant1.app.example.com|xfh=tenant1.app.example.com|xri=10.9.0.1|xfp=http"
+    );
+
+    // (b) CAPTCHA gate: 403 challenge HTML -> solve PoW -> POST /_nanowaf/challenge/verify -> cookie -> 200 upstream
+    let cap_ua = "NanoTestBrowser/1.0";
+    let (st_cap, _, body_cap) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/secret",
+        &[
+            ("host", "captcha.example.com"),
+            ("accept", "text/html,application/xhtml+xml"),
+            ("user-agent", cap_ua),
+            ("x-forwarded-for", "10.9.0.2"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_cap, 403);
+    let cap_html = String::from_utf8_lossy(&body_cap);
+    assert!(cap_html.contains("安全人机验证"));
+    let nonce = extract_js_const(&cap_html, "NONCE");
+    let ticket = extract_js_const(&cap_html, "TICKET");
+
+    let mut sol = 0u64;
+    loop {
+        let mut h = Sha256::new();
+        h.update(nonce.as_bytes());
+        h.update(b":");
+        h.update(sol.to_string().as_bytes());
+        let digest = h.finalize();
+        if has_leading_zero_bits(&digest, 8) {
+            break;
+        }
+        sol += 1;
+    }
+
+    // Wrong PoW solution must be rejected with 403
+    let (st_cap_bad, _, _) = send_http_full(
+        &proxy_addr,
+        "POST",
+        CHALLENGE_VERIFY_PATH,
+        &[
+            ("host", "captcha.example.com"),
+            ("content-type", "application/json"),
+            ("user-agent", cap_ua),
+            ("x-forwarded-for", "10.9.0.2"),
+        ],
+        &serde_json::json!({
+            "ticket": ticket,
+            "solution": "definitely-wrong-solution",
+            "redirect": "/secret"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st_cap_bad, 403);
+
+    // Valid PoW solution sets `nanowaf_cap` cookie
+    let (st_cap_verify, hdrs_cap_verify, body_cap_verify) = send_http_full(
+        &proxy_addr,
+        "POST",
+        CHALLENGE_VERIFY_PATH,
+        &[
+            ("host", "captcha.example.com"),
+            ("content-type", "application/json"),
+            ("user-agent", cap_ua),
+            ("x-forwarded-for", "10.9.0.2"),
+        ],
+        &serde_json::json!({
+            "ticket": ticket,
+            "solution": sol.to_string(),
+            "redirect": "/secret"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st_cap_verify, 200);
+    assert!(String::from_utf8_lossy(&body_cap_verify).contains("\"ok\":true"));
+    let cap_cookie = extract_set_cookie_pair(&hdrs_cap_verify, CAPTCHA_COOKIE_NAME);
+
+    // Re-request with valid `nanowaf_cap` cookie reaches upstream 200
+    let (st_cap_ok, _, body_cap_ok) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/secret",
+        &[
+            ("host", "captcha.example.com"),
+            ("accept", "text/html"),
+            ("user-agent", cap_ua),
+            ("cookie", &cap_cookie),
+            ("x-forwarded-for", "10.9.0.2"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_cap_ok, 200);
+    assert_eq!(String::from_utf8_lossy(&body_cap_ok), "classified-upstream-ok");
+
+    // (c) Site Identity Auth gate: 401 login page -> POST /_nanowaf/auth/login -> cookie -> 200 upstream
+    let (st_auth, _, body_auth) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/secret",
+        &[
+            ("host", "auth.example.com"),
+            ("accept", "text/html"),
+            ("x-forwarded-for", "10.9.0.3"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_auth, 401);
+    let auth_html = String::from_utf8_lossy(&body_auth);
+    assert!(auth_html.contains("Internal Portal Login"));
+    assert!(auth_html.contains(SITE_AUTH_LOGIN_PATH));
+
+    // Invalid credentials return 401
+    let (st_login_bad, _, _) = send_http_full(
+        &proxy_addr,
+        "POST",
+        SITE_AUTH_LOGIN_PATH,
+        &[
+            ("host", "auth.example.com"),
+            ("content-type", "application/json"),
+            ("x-forwarded-for", "10.9.0.3"),
+        ],
+        r#"{"username":"alice","password":"wrong-password"}"#,
+    )
+    .await;
+    assert_eq!(st_login_bad, 401);
+
+    // Valid credentials set `nanowaf_site_auth` cookie
+    let (st_login_ok, hdrs_login_ok, body_login_ok) = send_http_full(
+        &proxy_addr,
+        "POST",
+        SITE_AUTH_LOGIN_PATH,
+        &[
+            ("host", "auth.example.com"),
+            ("content-type", "application/json"),
+            ("x-forwarded-for", "10.9.0.3"),
+        ],
+        r#"{"username":"alice","password":"s3cr3t-pass!"}"#,
+    )
+    .await;
+    assert_eq!(st_login_ok, 200);
+    assert!(String::from_utf8_lossy(&body_login_ok).contains("\"ok\":true"));
+    let auth_cookie = extract_set_cookie_pair(&hdrs_login_ok, SITE_AUTH_COOKIE_NAME);
+
+    // Re-request with valid `nanowaf_site_auth` cookie reaches upstream 200
+    let (st_auth_ok, _, body_auth_ok) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/secret",
+        &[
+            ("host", "auth.example.com"),
+            ("cookie", &auth_cookie),
+            ("x-forwarded-for", "10.9.0.3"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_auth_ok, 200);
+    assert_eq!(
+        String::from_utf8_lossy(&body_auth_ok),
+        "classified-upstream-ok"
+    );
+
+    // Logout clears cookie and redirects 302 to `/`
+    let (st_logout, hdrs_logout, _) = send_http_full(
+        &proxy_addr,
+        "GET",
+        SITE_AUTH_LOGOUT_PATH,
+        &[
+            ("host", "auth.example.com"),
+            ("x-forwarded-for", "10.9.0.3"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_logout, 302);
+    assert!(hdrs_logout.iter().any(|(k, v)| k == "location" && v == "/"));
+    assert!(hdrs_logout
+        .iter()
+        .any(|(k, v)| k == "set-cookie" && v.contains("nanowaf_site_auth=") && v.contains("Max-Age=0")));
+
+    // (d) HTML Dynamic Protection wraps upstream HTML with randomized nonce boot loader
+    let (st_dyn1, _, body_dyn1) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/page",
+        &[
+            ("host", "app.example.com"),
+            ("x-forwarded-for", "10.9.0.4"),
+        ],
+        "",
+    )
+    .await;
+    let (st_dyn2, _, body_dyn2) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/page",
+        &[
+            ("host", "app.example.com"),
+            ("x-forwarded-for", "10.9.0.4"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_dyn1, 200);
+    assert_eq!(st_dyn2, 200);
+    let dyn1 = String::from_utf8_lossy(&body_dyn1);
+    let dyn2 = String::from_utf8_lossy(&body_dyn2);
+    assert!(dyn1.contains(r#"<meta name="nw-dyn" content=""#));
+    assert!(dyn1.contains("document.write(d)"));
+    assert!(!dyn1.contains("Secret Product Page"));
+    assert_ne!(
+        dyn1, dyn2,
+        "Dynamic protection must randomize nonce & boot wrapper per request"
+    );
+
+    // (e) CC Rate Limiter triggers 429 after exceeding max_requests (3)
+    for _ in 0..3 {
+        let (st_cc, _, body_cc) = send_http_full(
+            &proxy_addr,
+            "GET",
+            "/api/ping",
+            &[
+                ("host", "cc.example.com"),
+                ("x-forwarded-for", "10.9.0.5"),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(st_cc, 200);
+        assert_eq!(String::from_utf8_lossy(&body_cc), "pong");
+    }
+
+    let (st_cc_html, _, body_cc_html) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/ping",
+        &[
+            ("host", "cc.example.com"),
+            ("accept", "text/html"),
+            ("x-forwarded-for", "10.9.0.5"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_cc_html, 429);
+    assert!(String::from_utf8_lossy(&body_cc_html).contains("Blocked For Access Too Fast"));
+
+    let (st_cc_json, _, body_cc_json) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/ping",
+        &[
+            ("host", "cc.example.com"),
+            ("x-forwarded-for", "10.9.0.5"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_cc_json, 429);
+    assert!(String::from_utf8_lossy(&body_cc_json).contains("GATE-CC-BLOCK"));
+
+    // (f) Browser HTML block page on SQLi attack when Accept includes text/html
+    let (st_blk_html, hdrs_blk_html, body_blk_html) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/host-echo?q=1'%20OR%201=1--",
+        &[
+            ("host", "app.example.com"),
+            ("accept", "text/html,application/xhtml+xml"),
+            ("x-forwarded-for", "10.9.0.6"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_blk_html, 403);
+    assert!(String::from_utf8_lossy(&body_blk_html).contains("Blocked For Attack Detected"));
+    assert!(hdrs_blk_html
+        .iter()
+        .any(|(k, v)| k == "x-protected-by" && v == "NanoWAF"));
+}
+
+#[test]
+fn test_bypass_hardening_regression_a1_to_a16_and_b1_to_b3() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use nanowaf::types::{Action, RequestContext};
+    use std::collections::HashMap;
+    use std::io::Write;
+
+    let mut cfg = AppConfig::default();
+    cfg.l2_agent.enabled = false;
+    let core = NanoWafCore::new(cfg);
+
+    let make_req = |method: &str,
+                    path: &str,
+                    query: &str,
+                    headers: &[(&str, &str)],
+                    body: Vec<u8>|
+     -> RequestContext {
+        let mut header_map = HashMap::new();
+        let mut headers_vec = Vec::new();
+        for (k, v) in headers {
+            header_map.insert(k.to_ascii_lowercase(), (*v).to_string());
+            headers_vec.push(((*k).to_string(), (*v).to_string()));
+        }
+        let raw_uri = if query.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{query}")
+        };
+        RequestContext {
+            request_id: "bypass-reg".into(),
+            client_ip: "10.99.0.1".into(),
+            method: method.into(),
+            raw_uri,
+            path: path.into(),
+            query: query.into(),
+            version: "HTTP/1.1".into(),
+            headers: headers_vec,
+            header_map,
+            body,
+            route_name: "default".into(),
+            upstream: "http://127.0.0.1:3000".into(),
+            ja4: None,
+        }
+    };
+
+    let atk = "x' OR '1'='1'--";
+
+    // A1: Query param #201 SQLi & fail-closed > MAX_QUERY_PARAMS (1025)
+    let q201 = format!(
+        "{}&username=admin%27--&pw=wrong",
+        (0..200).map(|i| format!("p{i}=1")).collect::<Vec<_>>().join("&")
+    );
+    assert_ne!(
+        core.inspect_request(&make_req("GET", "/api/login", &q201, &[], vec![])).action,
+        Action::Allow,
+        "A1 query #201 SQLi must be blocked"
+    );
+    let q1025 = (0..1025).map(|i| format!("p{i}=1")).collect::<Vec<_>>().join("&");
+    let d_q_lim = core.inspect_request(&make_req("GET", "/api/login", &q1025, &[], vec![]));
+    assert_ne!(d_q_lim.action, Action::Allow, "A1 >MAX_QUERY_PARAMS must fail-closed");
+    assert_eq!(d_q_lim.status_code, 400);
+
+    // A2: Cookie #49 SQLi & fail-closed > MAX_COOKIES (257)
+    let ck49 = format!(
+        "{}; uid=0 OR 1=1",
+        (0..48).map(|i| format!("c{i}=1")).collect::<Vec<_>>().join("; ")
+    );
+    assert_ne!(
+        core.inspect_request(&make_req("GET", "/api/profile", "", &[("cookie", &ck49)], vec![]))
+            .action,
+        Action::Allow,
+        "A2 cookie #49 SQLi must be blocked"
+    );
+    let ck257 = (0..257).map(|i| format!("c{i}=1")).collect::<Vec<_>>().join("; ");
+    let d_ck_lim = core.inspect_request(&make_req("GET", "/api/profile", "", &[("cookie", &ck257)], vec![]));
+    assert_ne!(d_ck_lim.action, Action::Allow, "A2 >MAX_COOKIES must fail-closed");
+    assert_eq!(d_ck_lim.status_code, 400);
+
+    // A3: Form field #201 SQLi & fail-closed > MAX_FORM_FIELDS (1025)
+    let f201 = format!(
+        "{}&username=admin%27--&pw=wrong",
+        (0..200).map(|i| format!("p{i}=1")).collect::<Vec<_>>().join("&")
+    );
+    assert_ne!(
+        core.inspect_request(&make_req(
+            "POST",
+            "/api/login",
+            "",
+            &[("content-type", "application/x-www-form-urlencoded")],
+            f201.into_bytes(),
+        ))
+        .action,
+        Action::Allow,
+        "A3 form #201 SQLi must be blocked"
+    );
+    let f1025 = (0..1025).map(|i| format!("p{i}=1")).collect::<Vec<_>>().join("&");
+    let d_f_lim = core.inspect_request(&make_req(
+        "POST",
+        "/api/login",
+        "",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        f1025.into_bytes(),
+    ));
+    assert_ne!(d_f_lim.action, Action::Allow, "A3 >MAX_FORM_FIELDS must fail-closed");
+    assert_eq!(d_f_lim.status_code, 400);
+
+    // A4: JSON leaf #401 SQLi & fail-closed > MAX_JSON_FIELDS (4100)
+    let mut big_obj = serde_json::Map::new();
+    for i in 0..400 {
+        big_obj.insert(
+            format!("k{i:04}"),
+            serde_json::Value::String(if i == 399 { atk.into() } else { "nomatch".into() }),
+        );
+    }
+    assert_ne!(
+        core.inspect_request(&make_req(
+            "POST",
+            "/api/search",
+            "",
+            &[("content-type", "application/json")],
+            serde_json::to_vec(&big_obj).unwrap(),
+        ))
+        .action,
+        Action::Allow,
+        "A4 JSON leaf #401 SQLi must be blocked"
+    );
+    let mut huge_obj = serde_json::Map::new();
+    for i in 0..4100 {
+        huge_obj.insert(format!("k{i:05}"), serde_json::Value::String("ok".into()));
+    }
+    let d_j_lim = core.inspect_request(&make_req(
+        "POST",
+        "/api/search",
+        "",
+        &[("content-type", "application/json")],
+        serde_json::to_vec(&huge_obj).unwrap(),
+    ));
+    assert_ne!(d_j_lim.action, Action::Allow, "A4 >MAX_JSON_FIELDS must fail-closed");
+
+    // A5: JSON depth 25 SQLi (<=32) & depth 33 fail-closed (>32)
+    let mut deep25 = serde_json::Value::String(atk.into());
+    for _ in 0..25 {
+        let mut m = serde_json::Map::new();
+        m.insert("a".into(), deep25);
+        deep25 = serde_json::Value::Object(m);
+    }
+    assert_ne!(
+        core.inspect_request(&make_req(
+            "POST",
+            "/api/search",
+            "",
+            &[("content-type", "application/json")],
+            serde_json::to_vec(&deep25).unwrap(),
+        ))
+        .action,
+        Action::Allow,
+        "A5 JSON depth 25 SQLi must be blocked"
+    );
+    let mut deep33 = serde_json::Value::String("safe".into());
+    for _ in 0..33 {
+        let mut m = serde_json::Map::new();
+        m.insert("a".into(), deep33);
+        deep33 = serde_json::Value::Object(m);
+    }
+    assert_ne!(
+        core.inspect_request(&make_req(
+            "POST",
+            "/api/search",
+            "",
+            &[("content-type", "application/json")],
+            serde_json::to_vec(&deep33).unwrap(),
+        ))
+        .action,
+        Action::Allow,
+        "A5 JSON depth 33 must be rejected"
+    );
+
+    // A6: JSON array idx 128 SQLi
+    let mut arr: Vec<serde_json::Value> = (0..128).map(|_| serde_json::json!(0)).collect();
+    arr.push(serde_json::json!(atk));
+    assert_ne!(
+        core.inspect_request(&make_req(
+            "POST",
+            "/api/search",
+            "",
+            &[("content-type", "application/json")],
+            serde_json::to_vec(&serde_json::json!({"queries": arr})).unwrap(),
+        ))
+        .action,
+        Action::Allow,
+        "A6 JSON array idx 128 SQLi must be blocked"
+    );
+
+    // A7: JSON keys with RCE subshell / backticks
+    for body in [r#"{"$(id)":"1"}"#, r#"{"`id`":"1"}"#] {
+        assert_ne!(
+            core.inspect_request(&make_req(
+                "POST",
+                "/api/search",
+                "",
+                &[("content-type", "application/json")],
+                body.as_bytes().to_vec(),
+            ))
+            .action,
+            Action::Allow,
+            "A7 JSON key {body} must be blocked"
+        );
+    }
+
+    // Multipart helper with mixed-case boundary (also verifies case-preserved boundary parsing)
+    let b = "----WebKitBoundaryTest";
+    let mp_part = |name: &str, val: &str, filename: &str, ct: &str| -> String {
+        let disp = if filename.is_empty() {
+            format!("Content-Disposition: form-data; name=\"{name}\"")
+        } else {
+            format!("Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"")
+        };
+        let hdrs = if ct.is_empty() {
+            format!("{disp}\r\n")
+        } else {
+            format!("{disp}\r\nContent-Type: {ct}\r\n")
+        };
+        format!("--{b}\r\n{hdrs}\r\n{val}\r\n")
+    };
+    let mp_ct = format!("multipart/form-data; boundary={b}");
+
+    // A8: Multipart 65th part SQLi & filename traversal + fail-closed >512 parts
+    let mut mp65: String = (0..64).map(|i| mp_part(&format!("p{i}"), "1", "", "")).collect();
+    mp65.push_str(&mp_part("q", atk, "", ""));
+    mp65.push_str(&format!("--{b}--\r\n"));
+    assert_ne!(
+        core.inspect_request(&make_req("POST", "/api/notes", "", &[("content-type", &mp_ct)], mp65.into_bytes())).action,
+        Action::Allow,
+        "A8 multipart part #65 SQLi must be blocked"
+    );
+    let mut mp65_fn: String = (0..64).map(|i| mp_part(&format!("p{i}"), "1", "", "")).collect();
+    mp65_fn.push_str(&mp_part("file", "hi", "../../tmp/owned.txt", ""));
+    mp65_fn.push_str(&format!("--{b}--\r\n"));
+    assert_ne!(
+        core.inspect_request(&make_req("POST", "/api/upload", "", &[("content-type", &mp_ct)], mp65_fn.into_bytes())).action,
+        Action::Allow,
+        "A8 multipart #65 filename traversal must be blocked"
+    );
+    let mut mp513: String = (0..513).map(|i| mp_part(&format!("p{i}"), "1", "", "")).collect();
+    mp513.push_str(&format!("--{b}--\r\n"));
+    assert_ne!(
+        core.inspect_request(&make_req("POST", "/api/upload", "", &[("content-type", &mp_ct)], mp513.into_bytes())).action,
+        Action::Allow,
+        "A8 >MAX_MULTIPART_PARTS must fail-closed"
+    );
+
+    // A9: Multipart text field > 128KB
+    let big_val = format!("{}{atk}", "A".repeat(131_072));
+    let mp_big = format!("{}--{b}--\r\n", mp_part("q", &big_val, "", ""));
+    assert_ne!(
+        core.inspect_request(&make_req("POST", "/api/notes", "", &[("content-type", &mp_ct)], mp_big.into_bytes())).action,
+        Action::Allow,
+        "A9 multipart >128KB SQLi must be blocked"
+    );
+
+    // A10: Multipart binary Content-Type with text SQLi / XSS
+    for payload in [atk, "<img src=x onerror=alert(1)>"] {
+        let mp_bin = format!("{}--{b}--\r\n", mp_part("q", payload, "", "application/octet-stream"));
+        assert_ne!(
+            core.inspect_request(&make_req("POST", "/api/notes", "", &[("content-type", &mp_ct)], mp_bin.into_bytes())).action,
+            Action::Allow,
+            "A10 multipart binary-CT part `{payload}` must be blocked"
+        );
+    }
+
+    // A11: Top-level octet-stream text body SQLi
+    assert_ne!(
+        core.inspect_request(&make_req(
+            "POST",
+            "/api/quick-search",
+            "",
+            &[("content-type", "application/octet-stream")],
+            atk.as_bytes().to_vec(),
+        ))
+        .action,
+        Action::Allow,
+        "A11 octet-stream text body SQLi must be blocked"
+    );
+
+    // A12: Content-Encoding token list `gzip, identity`
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(serde_json::to_vec(&serde_json::json!({"q": atk})).unwrap().as_slice()).unwrap();
+    let gz_bytes = gz.finish().unwrap();
+    assert_ne!(
+        core.inspect_request(&make_req(
+            "POST",
+            "/api/search",
+            "",
+            &[
+                ("content-type", "application/json"),
+                ("content-encoding", "gzip, identity"),
+            ],
+            gz_bytes,
+        ))
+        .action,
+        Action::Allow,
+        "A12 Content-Encoding: gzip, identity SQLi must be blocked"
+    );
+
+    // A13: Origin / X-CSRF-Token / Accept-Language XSS
+    for hdr in ["origin", "x-csrf-token", "accept-language"] {
+        assert_ne!(
+            core.inspect_request(&make_req(
+                "GET",
+                "/api/cors-debug",
+                "",
+                &[(hdr, "<img src=x onerror=alert(1)>")],
+                vec![],
+            ))
+            .action,
+            Action::Allow,
+            "A13 {hdr} header XSS must be blocked"
+        );
+    }
+
+    // A14: Cookie name XSS
+    for ck in ["<script>alert('c')</script>=1", "<img src=x onerror=alert(1)>=1"] {
+        assert_ne!(
+            core.inspect_request(&make_req("GET", "/api/cookies-debug", "", &[("cookie", ck)], vec![]))
+                .action,
+            Action::Allow,
+            "A14 cookie name XSS `{ck}` must be blocked"
+        );
+    }
+
+    // A15: Multipart part name XSS
+    let mp_name_xss = format!("{}--{b}--\r\n", mp_part("<script>alert('mp')</script>", "1", "", ""));
+    assert_ne!(
+        core.inspect_request(&make_req("POST", "/api/upload", "", &[("content-type", &mp_ct)], mp_name_xss.into_bytes())).action,
+        Action::Allow,
+        "A15 multipart part name XSS must be blocked"
+    );
+
+    // A16: CRLF injection in query & body (and benign multiline textarea still allowed!)
+    let d_crlf_q = core.inspect_request(&make_req(
+        "GET",
+        "/redirect",
+        "next=/home%0d%0aSet-Cookie:%20pwned=1",
+        &[],
+        vec![],
+    ));
+    assert_ne!(d_crlf_q.action, Action::Allow, "A16 query CRLF must be blocked");
+    let d_crlf_b = core.inspect_request(&make_req(
+        "POST",
+        "/redirect",
+        "",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        b"next=/home%0d%0aSet-Cookie:%20pwned=1".to_vec(),
+    ));
+    assert_ne!(d_crlf_b.action, Action::Allow, "A16 form body CRLF header injection must be blocked");
+    let d_benign_multiline = core.inspect_request(&make_req(
+        "POST",
+        "/notes",
+        "",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        b"code=Inline+Math%0D%0A------------------%0D%0AInline+math+has+1+or+2+forms".to_vec(),
+    ));
+    assert_eq!(d_benign_multiline.action, Action::Allow, "Benign multiline form must remain allowed");
+
+    // B1, B2, B3 end-to-end through full pipeline
+    for q in [
+        "host=127.0.0.1$(echo%20RCE_MARKER)",
+        "host=$(printf%20id)",
+        "host=%60printf%20id%60",
+        "host=127.0.0.1%0aid",
+        "host=127.0.0.1%0did",
+        "host=127.0.0.1%26%20id",
+        "tpl=%3C%23assign%20x%3D%22freemarker.template.utility.Execute%22%3Fnew()%3E%24%7Bx(%22id%22)%7D",
+        "tpl=%7Bphp%7Dphpinfo();%7B/php%7D",
+        "tpl=%7B%7B%23with%20%22s%22%20as%20%7Cstring%7C%7D%7D%7B%7Blookup%20string.sub%20%22constructor%22%7D%7D",
+    ] {
+        assert_ne!(
+            core.inspect_request(&make_req("GET", "/api/diag", q, &[], vec![])).action,
+            Action::Allow,
+            "B1/B2/B3 payload `{q}` must be blocked"
+        );
+    }
+
+    // Benign browser request with normal Origin, Sec-Ch-Ua, Accept, Accept-Language, Cookies must remain Allowed!
+    let benign_browser = core.inspect_request(&make_req(
+        "POST",
+        "/api/v1/articles",
+        "page=2&sort=desc",
+        &[
+            ("host", "localhost:8080"),
+            ("origin", "http://localhost:3000"),
+            ("x-csrf-token", "a1b2c3d4e5f67890"),
+            ("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+            ("accept-language", "zh-CN,zh;q=0.9,en-US;q=0.8"),
+            ("sec-ch-ua", "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\""),
+            ("cookie", "session_id=abc123; theme=dark"),
+            ("content-type", "application/json; charset=utf-8"),
+        ],
+        br#"{"title":"Hello World","tags":["rust","waf"],"items":[1,2,3]}"#.to_vec(),
+    ));
+    assert_eq!(
+        benign_browser.action,
+        Action::Allow,
+        "Benign browser request must NOT FP: {:?}",
+        benign_browser.findings
+    );
+
+    // --- C1: Content-Encoding br / zstd / multi-layer / fail-closed unsupported & invalid ---
+    use base64::Engine as _;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.decode(s).unwrap();
+    let atk_zstd = b64("KLUv/WBSTS0CAMQDeyJwYWQiOiJRV0VSVFlVSU9QIiwiYSI6MSwiYiI6MiwiYyI6MywicSI6IngnIE9SICcxJz0nMSctLSJ9AQAmnO4lDA==");
+    let atk_br = b64("G1FO+GVqXqovbG6KTELU9a2ZMeA0ER5oAN2ETgEUaOCALgJ40bHsKED1mDTd3BdlVSMDLShwt/JsfOdCFwdlA7jLYzFN9AM=");
+    let atk_zstd_gzip = b64("H4sIAAAAAAAAE9PYqv83IchXl4nhCHO1UkFiipKVUmC4a1BIZKinf4CSjlKikpWhjlKSkpWRjlKykpWxjlIhUEmFuoJ/kIK6obotEOvqKtUyMqjNeafKAwBolancTwAAAA==");
+    let ok_zstd = b64("KLUv/WDuBoUBAIQCeyJwYWQiOiJRV0VSVFlVSU9QIiwibXNnIjoiaGVsbG8gd29ybGQifQEAhu9fwg==");
+    let ok_br = b64("G+0H+I3UYs0Z7gTittSXX+rD039RxCgIJkEwWjp9PYgku1goFRAHngH4584Fsmupo5mHIpy3wUuSJQ==");
+
+    assert_ne!(
+        core.inspect_request(&make_req(
+            "POST",
+            "/api/search",
+            "",
+            &[("content-type", "application/json"), ("content-encoding", "zstd")],
+            atk_zstd,
+        ))
+        .action,
+        Action::Allow,
+        "C1-1 zstd SQLi must be blocked"
+    );
+    assert_ne!(
+        core.inspect_request(&make_req(
+            "POST",
+            "/api/search",
+            "",
+            &[("content-type", "application/json"), ("content-encoding", "br")],
+            atk_br,
+        ))
+        .action,
+        Action::Allow,
+        "C1-2 brotli SQLi must be blocked"
+    );
+    assert_ne!(
+        core.inspect_request(&make_req(
+            "POST",
+            "/api/search",
+            "",
+            &[("content-type", "application/json"), ("content-encoding", "zstd, gzip")],
+            atk_zstd_gzip,
+        ))
+        .action,
+        Action::Allow,
+        "C1-3 zstd+gzip multi-layer SQLi must be blocked"
+    );
+    assert_eq!(
+        core.inspect_request(&make_req(
+            "POST",
+            "/api/search",
+            "",
+            &[("content-type", "application/json"), ("content-encoding", "zstd")],
+            ok_zstd,
+        ))
+        .action,
+        Action::Allow,
+        "Benign zstd JSON must be allowed"
+    );
+    assert_eq!(
+        core.inspect_request(&make_req(
+            "POST",
+            "/api/search",
+            "",
+            &[("content-type", "application/json"), ("content-encoding", "br")],
+            ok_br,
+        ))
+        .action,
+        Action::Allow,
+        "Benign brotli JSON must be allowed"
+    );
+    let d_unsup = core.inspect_request(&make_req(
+        "POST",
+        "/api/search",
+        "",
+        &[("content-type", "application/json"), ("content-encoding", "lz4")],
+        b"opaque-lz4-bytes".to_vec(),
+    ));
+    assert_ne!(d_unsup.action, Action::Allow, "Unsupported Content-Encoding must fail-closed");
+    assert_eq!(d_unsup.status_code, 415);
+
+    let d_bad_gz = core.inspect_request(&make_req(
+        "POST",
+        "/api/search",
+        "",
+        &[("content-type", "application/json"), ("content-encoding", "gzip")],
+        b"not-valid-gzip-stream".to_vec(),
+    ));
+    assert_ne!(d_bad_gz.action, Action::Allow, "Corrupted gzip stream must fail-closed");
+    assert_eq!(d_bad_gz.status_code, 400);
+
+    // --- C2: Binary prefix + non-marker SQLi/RCE, mid-file payload, and 2MB random-binary zero-FP ---
+    let mut bin_sqli = vec![0x01u8; 300];
+    bin_sqli.extend_from_slice(b"admin' OR 2=2--");
+    for ct in ["text/plain", "application/octet-stream"] {
+        assert_ne!(
+            core.inspect_request(&make_req("POST", "/api/quick-search", "", &[("content-type", ct)], bin_sqli.clone()))
+                .action,
+            Action::Allow,
+            "C2-1 binary-prefixed SQLi ({ct}) must be blocked"
+        );
+    }
+    let mut mp_c2 = Vec::new();
+    mp_c2.extend_from_slice(format!("--{b}\r\nContent-Disposition: form-data; name=\"q\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+    mp_c2.extend_from_slice(&bin_sqli);
+    mp_c2.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    assert_ne!(
+        core.inspect_request(&make_req("POST", "/api/notes", "", &[("content-type", &mp_ct)], mp_c2))
+            .action,
+        Action::Allow,
+        "C2-2 multipart binary-prefixed SQLi must be blocked"
+    );
+
+    // Non-repeating binary prefix + short SQLi / RCE
+    for tail in [&b"'||1=1--"[..], &b"$(id)"[..]] {
+        let mut p = Vec::new();
+        for _ in 0..80 {
+            p.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+        }
+        p.extend_from_slice(tail);
+        assert_ne!(
+            core.inspect_request(&make_req("POST", "/api/raw", "", &[("content-type", "application/octet-stream")], p))
+                .action,
+            Action::Allow,
+            "C2 non-repeating binary prefix + {:?} must be blocked",
+            String::from_utf8_lossy(tail)
+        );
+    }
+
+    // Mid-file payload hidden inside 300KB pseudo-random PNG binary (tests no head/tail blind gap)
+    let mut prng_state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_byte = || -> u8 {
+        prng_state ^= prng_state << 13;
+        prng_state ^= prng_state >> 7;
+        prng_state ^= prng_state << 17;
+        (prng_state & 0xFF) as u8
+    };
+    let mut mid_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    for _ in 0..150_000 {
+        mid_png.push(next_byte());
+    }
+    mid_png.extend_from_slice(b"admin' OR 2=2--");
+    for _ in 0..150_000 {
+        mid_png.push(next_byte());
+    }
+    assert_ne!(
+        core.inspect_request(&make_req("POST", "/api/upload-raw", "", &[("content-type", "image/png")], mid_png))
+            .action,
+        Action::Allow,
+        "C2 mid-file payload inside 300KB binary must be blocked"
+    );
+
+    // Zero-FP stress test: 16 x 128KB (2MB total) of genuine pseudo-random PNG binary uploads!
+    for idx in 0..16 {
+        let mut rand_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        for _ in 0..131_072 {
+            rand_png.push(next_byte());
+        }
+        let d_rand = core.inspect_request(&make_req(
+            "POST",
+            "/api/upload-raw",
+            "",
+            &[("content-type", "image/png")],
+            rand_png,
+        ));
+        assert_eq!(
+            d_rand.action,
+            Action::Allow,
+            "Random binary upload #{idx} must NOT false-positive: {:?}",
+            d_rand.findings
+        );
+    }
+
+    // --- C3: Bash parameter slicing `${PATH:0:1}` & ANSI-C `$'\x69\x64'` quoting ---
+    for q in [
+        "host=127.0.0.1%3B%24%7BPATH%3A0%3A1%7Dusr%24%7BPATH%3A0%3A1%7Dbin%24%7BPATH%3A0%3A1%7Did",
+        "host=127.0.0.1%3B%24%7BPATH%3A0%3A1%7Dusr%24%7BPATH%3A0%3A1%7Dbin%24%7BPATH%3A0%3A1%7Dwhoami",
+        "host=127.0.0.1%3B%24%27%5Cx69%5Cx64%27",
+        "host=127.0.0.1%3B%24%27%5Cx77%5Cx68%5Cx6f%5Cx61%5Cx6d%5Cx69%27",
+        "host=127.0.0.1%3B%24%27%5C151%5C144%27",
+        "host=127.0.0.1%3B/usr/bin/rev",
+    ] {
+        assert_ne!(
+            core.inspect_request(&make_req("GET", "/api/diag", q, &[], vec![])).action,
+            Action::Allow,
+            "C3 Bash expansion payload `{q}` must be blocked"
+        );
+    }
+
+    // Positive transport-header allowlist: malformed Accept-Language / Cache-Control / Content-Type must be inspected
+    for (hk, hv) in [
+        ("accept-language", "0 OR 1=1"),
+        ("cache-control", "no-cache; id"),
+        ("content-type", r#"application/json; charset="<img src=x onerror=alert(1)>""#),
+    ] {
+        assert_ne!(
+            core.inspect_request(&make_req("GET", "/api/test", "", &[(hk, hv)], vec![])).action,
+            Action::Allow,
+            "Attack inside transport header {hk}: {hv} must be blocked"
+        );
+    }
+
+    // Self-audit hardening: binary + 0x0c FF whitespace SQLi & conflicting duplicate Content-Type
+    let mut bin_ff_sqli = vec![0x01u8; 300];
+    bin_ff_sqli.extend_from_slice(b"x'\x0cOR\x0c1=1--");
+    assert_ne!(
+        core.inspect_request(&make_req(
+            "POST",
+            "/api/quick-search",
+            "",
+            &[("content-type", "application/octet-stream")],
+            bin_ff_sqli,
+        ))
+        .action,
+        Action::Allow,
+        "Binary-prefixed SQLi using 0x0c whitespace must be blocked"
+    );
+
+    let d_dup_ct = core.inspect_request(&make_req(
+        "POST",
+        "/api/upload",
+        "",
+        &[
+            ("content-type", "multipart/form-data; boundary=----real"),
+            ("content-type", "multipart/form-data; boundary=----fake"),
+        ],
+        b"------real\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n1\r\n------real--\r\n".to_vec(),
+    ));
+    assert_ne!(
+        d_dup_ct.action,
+        Action::Allow,
+        "Conflicting duplicate Content-Type headers must be blocked"
+    );
+    assert_eq!(d_dup_ct.status_code, 400);
 }

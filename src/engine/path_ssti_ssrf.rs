@@ -221,6 +221,8 @@ pub fn inspect_ssti(location: &str, input: &str) -> Option<Finding> {
         ("<?=", "?>"),
         ("*{", "}"),
         ("{%", "%}"),
+        ("<#", ">"),
+        ("[#", "]"),
     ];
 
     let mut found_exprs: Vec<(&str, &str)> = Vec::new();
@@ -228,7 +230,12 @@ pub fn inspect_ssti(location: &str, input: &str) -> Option<Finding> {
         let mut start = 0;
         while let Some(pos) = folded_expr[start..].find(open) {
             let expr_start = start + pos + open.len();
-            if let Some(end_rel) = folded_expr[expr_start..].find(close) {
+            let end_rel = if close == ">" || close == "]" {
+                find_unquoted_close(&folded_expr[expr_start..], close.as_bytes()[0])
+            } else {
+                folded_expr[expr_start..].find(close)
+            };
+            if let Some(end_rel) = end_rel {
                 let inner = &folded_expr[expr_start..expr_start + end_rel];
                 if !inner.is_empty() && inner.len() <= 2048 {
                     found_exprs.push((open, inner));
@@ -260,6 +267,12 @@ pub fn inspect_ssti(location: &str, input: &str) -> Option<Finding> {
         "processbuilder",
         "getenginebyname",
         "freemarker.template.utility.execute",
+        "freemarker.template.utility.objectconstructor",
+        "freemarker.template.utility.jythonruntime",
+        "objectconstructor",
+        "jythonruntime",
+        "?new(",
+        "?api",
         "javax.script",
         "ognlcontext",
         "memberaccess",
@@ -270,11 +283,28 @@ pub fn inspect_ssti(location: &str, input: &str) -> Option<Finding> {
         "jndi:",
         "eval ",
         "eval(",
+        "exec(",
         "execute(",
         "system(",
         "passthru(",
         "shell_exec(",
+        "proc_open(",
         "call_user_func",
+        "phpinfo(",
+        "file_get_contents(",
+        "file_put_contents(",
+        "constructor",
+        "__proto__",
+        "child_process",
+        "mainmodule",
+        "global.process",
+        "require(",
+        "subprocess",
+        "os.popen",
+        "getclass()",
+        "forname(",
+        "classloader",
+        "self._template",
     ];
 
     for (open, inner) in found_exprs {
@@ -367,19 +397,9 @@ fn inspect_expression_languages(
         });
     }
 
-    // B2. CMS PHP template execution tag (`{dede:... runphp='yes'}`)
-    if lower_folded.contains("runphp=") && lower_folded.contains('{') && lower_folded.contains('}') {
-        return Some(Finding {
-            layer: Layer::L1WebSemantic,
-            category: "ssti".into(),
-            rule_id: "L1-SSTI-RUNPHP".into(),
-            severity: Severity::Critical,
-            score: 95,
-            location: location.into(),
-            matched_sample: truncate(raw_input, 120),
-            explanation: "Server-side CMS template PHP execution directive (`runphp=`) detected".into(),
-            token_trace: Some("ssti=runphp".into()),
-        });
+    // B2. CMS / FreeMarker / Smarty / Handlebars / Twig / Velocity Server-Side Template engines
+    if let Some(f) = detect_template_engine_directives(location, raw_input, lower_folded) {
+        return Some(f);
     }
 
     // C. Server-side script tag execution (ASP/JSP `<%...%>` or PHP `<?php ...` even WITHOUT closing `?>`!)
@@ -439,6 +459,13 @@ fn inspect_expression_languages(
                 || inner.contains("runtime")
                 || inner.contains("processbuilder")
                 || inner.contains("getruntime")
+                || inner.contains("system(")
+                || inner.contains("popen(")
+                || inner.contains("import os")
+                || inner.contains("subprocess")
+                || inner.contains("io.popen")
+                || inner.contains("kernel.")
+                || inner.contains('`')
             {
                 return Some(Finding {
                     layer: Layer::L1WebSemantic,
@@ -448,9 +475,9 @@ fn inspect_expression_languages(
                     score: 95,
                     location: location.into(),
                     matched_sample: truncate(raw_input, 120),
-                    explanation: "Server-side ASP/JSP script evaluation tag `<% ... %>` detected"
+                    explanation: "Server-side ASP/JSP/ERB/Mako script evaluation tag `<% ... %>` detected"
                         .into(),
-                    token_trace: Some("script=asp_jsp".into()),
+                    token_trace: Some("script=asp_jsp_erb".into()),
                 });
             }
         }
@@ -509,6 +536,214 @@ fn inspect_expression_languages(
                 }
             }
         }
+    }
+
+    None
+}
+
+#[inline]
+fn any_contains(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
+
+fn find_unquoted_close(s: &str, close: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == close {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn ssti_finding(
+    location: &str,
+    raw_input: &str,
+    rule_id: &str,
+    explanation: &str,
+    trace: &str,
+) -> Finding {
+    Finding {
+        layer: Layer::L1WebSemantic,
+        category: "ssti".into(),
+        rule_id: rule_id.into(),
+        severity: Severity::Critical,
+        score: 95,
+        location: location.into(),
+        matched_sample: truncate(raw_input, 120),
+        explanation: explanation.into(),
+        token_trace: Some(trace.into()),
+    }
+}
+
+/// Declarative per-engine SSTI directive detectors (FreeMarker, Smarty, Handlebars, Twig, Velocity, CMS).
+fn detect_template_engine_directives(
+    location: &str,
+    raw_input: &str,
+    lower: &str,
+) -> Option<Finding> {
+    const PHP_EXEC_SINKS: &[&str] = &[
+        "system(",
+        "exec(",
+        "passthru(",
+        "shell_exec(",
+        "phpinfo(",
+        "eval(",
+        "assert(",
+        "file_get_contents(",
+        "file_put_contents(",
+    ];
+
+    if lower.contains("runphp=") && lower.contains('{') && lower.contains('}') {
+        return Some(ssti_finding(
+            location,
+            raw_input,
+            "L1-SSTI-RUNPHP",
+            "Server-side CMS template PHP execution directive (`runphp=`) detected",
+            "ssti=runphp",
+        ));
+    }
+
+    // FreeMarker directives (`<#assign>`, `[#assign]`, `freemarker.template.utility.*`)
+    const FM_DIRECTIVES: &[&str] = &[
+        "<#assign",
+        "[#assign",
+        "<#function",
+        "[#function",
+        "<#include",
+        "[#include",
+        "<#import",
+        "[#import",
+    ];
+    const FM_SINKS: &[&str] = &[
+        "?new(",
+        "?api",
+        "execute",
+        "runtime",
+        "processbuilder",
+        "getclass",
+        "classloader",
+        "${",
+    ];
+    if lower.contains("freemarker.template.utility.")
+        || (any_contains(lower, FM_DIRECTIVES) && any_contains(lower, FM_SINKS))
+    {
+        return Some(ssti_finding(
+            location,
+            raw_input,
+            "L1-SSTI-FREEMARKER",
+            "FreeMarker server-side template injection directive detected",
+            "ssti=freemarker",
+        ));
+    }
+
+    // Smarty tags, conditionals, math equation, and modifier RCE (`{"id"|system}`)
+    const SMARTY_DIRECT: &[&str] = &[
+        "{php}",
+        "{/php}",
+        "smarty_internal_",
+        "$smarty.template_object",
+        "{system(",
+        "{exec(",
+        "{passthru(",
+        "{shell_exec(",
+        "{eval(",
+        "{assert(",
+        "{phpinfo(",
+        "self::getstreamvariable(",
+    ];
+    const SMARTY_MODIFIERS: &[&str] = &["|system", "|exec", "|passthru", "|shell_exec"];
+    let smarty_if_exec =
+        lower.contains("{if ") && lower.contains("{/if}") && any_contains(lower, PHP_EXEC_SINKS);
+    let smarty_math_exec = lower.contains("{math ")
+        && lower.contains("equation=")
+        && any_contains(lower, &["exec", "system", "passthru", "phpinfo", "chr(", "`"]);
+    let smarty_modifier_rce =
+        lower.contains('{') && lower.contains('}') && any_contains(lower, SMARTY_MODIFIERS);
+    if any_contains(lower, SMARTY_DIRECT) || smarty_if_exec || smarty_math_exec || smarty_modifier_rce
+    {
+        return Some(ssti_finding(
+            location,
+            raw_input,
+            "L1-SSTI-SMARTY",
+            "Smarty server-side template injection tag/modifier detected",
+            "ssti=smarty",
+        ));
+    }
+
+    // Handlebars block-helper prototype/constructor chain
+    if lower.contains("{{#with")
+        && any_contains(lower, &["lookup ", "constructor", "__proto__", "as |"])
+    {
+        return Some(ssti_finding(
+            location,
+            raw_input,
+            "L1-SSTI-HANDLEBARS",
+            "Handlebars block-helper prototype/constructor SSTI chain detected",
+            "ssti=handlebars",
+        ));
+    }
+
+    // Twig callback-filter RCE (`{{['id']|filter('system')}}`, `_self.env.registerUndefinedFilterCallback`)
+    if lower.contains("{{")
+        && (lower.contains("registerundefinedfiltercallback")
+            || (any_contains(lower, &["|filter(", "|map(", "|reduce(", "|sort("])
+                && any_contains(
+                    lower,
+                    &[
+                        "'system'",
+                        "\"system\"",
+                        "'exec'",
+                        "\"exec\"",
+                        "'passthru'",
+                        "\"passthru\"",
+                        "'shell_exec'",
+                        "\"shell_exec\"",
+                    ],
+                )))
+    {
+        return Some(ssti_finding(
+            location,
+            raw_input,
+            "L1-SSTI-TWIG",
+            "Twig callback-filter server-side template injection detected",
+            "ssti=twig",
+        ));
+    }
+
+    // Apache Velocity directive injection
+    if lower.contains("#set(")
+        && any_contains(
+            lower,
+            &[
+                "getclass(",
+                "forname(",
+                "runtime",
+                "processbuilder",
+                "classloader",
+                ".exec(",
+            ],
+        )
+    {
+        return Some(ssti_finding(
+            location,
+            raw_input,
+            "L1-SSTI-VELOCITY",
+            "Apache Velocity server-side template injection directive detected",
+            "ssti=velocity",
+        ));
     }
 
     None
@@ -1209,5 +1444,30 @@ mod tests {
             assert!(inspect_ssrf("query.url", u).is_some(), "Missed SSRF: {u}");
         }
         assert!(inspect_ssrf("query.url", "https://docs.rs/hyper/latest/").is_none());
+
+        // B3: SSTI template variants (FreeMarker, Smarty, Handlebars, Velocity, ERB)
+        for ssti in [
+            r#"<#assign x="freemarker.template.utility.Execute"?new()>${x("id")}"#,
+            r#"[#assign ex="freemarker.template.utility.ObjectConstructor"?new()]${ex("java.lang.ProcessBuilder","id").start()}"#,
+            "{php}phpinfo();{/php}",
+            "{if system('id')}{/if}",
+            r#"{{#with "s" as |string|}}{{lookup string.sub "constructor"}}"#,
+            "{{constructor.constructor('return process')()}}",
+            r#"#set($x="")$x.getClass().forName("java.lang.Runtime")"#,
+            "<%= system('id') %>",
+        ] {
+            assert!(inspect_ssti("query.tpl", ssti).is_some(), "Missed SSTI: {ssti}");
+        }
+
+        for benign in [
+            "{ viewer { login repositories(first: 5) { nodes { name } } } }",
+            "Please select a subscription plan or contact support.",
+            "<html><body><p>Hello world</p></body></html>",
+        ] {
+            assert!(
+                inspect_ssti("body.raw", benign).is_none(),
+                "Unexpected SSTI FP on benign: {benign}"
+            );
+        }
     }
 }

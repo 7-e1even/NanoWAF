@@ -1,5 +1,8 @@
 /target
 /references
+/certs
+web/node_modules/
 .DS_Store
 *.log
 nanowaf.toml
+

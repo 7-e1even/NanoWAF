@@ -1,4 +1,8 @@
-# NanoWAF
+<p align="center">
+  <img src="assets/logo.svg" alt="NanoWAF Logo" width="108" height="108" />
+</p>
+
+<h1 align="center">NanoWAF</h1>
 
 **100% 开源、纯 Rust 单二进制、亚毫秒级第三代 WAF（语义编译 AST + 微秒白盒 GBDT `NanoScore` + 正向 OpenAPI 安全 + TLS JA4 + 反 AI 黑洞）。**
 
@@ -37,3 +41,7 @@ cargo build --release
 ```
 
 详见 [docs/DESIGN.md](docs/DESIGN.md)、[docs/ANTI_AI_HONEYPOT_PLUGIN.md](docs/ANTI_AI_HONEYPOT_PLUGIN.md) 与 [nanowaf.example.toml](nanowaf.example.toml)。
+
+## 开源协议
+
+本项目采用 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) 协议开源。

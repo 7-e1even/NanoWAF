@@ -797,6 +797,34 @@ impl AgentDefenseEngine {
         }
     }
 
+    pub fn clear_all_quarantines(&self) -> usize {
+        let now = Instant::now();
+        let mut cleared = 0usize;
+        for mut entry in self.clients.iter_mut() {
+            let was_active = entry
+                .quarantined_until
+                .map(|u| u > now)
+                .unwrap_or(false)
+                || entry.sinkhole_until.map(|u| u > now).unwrap_or(false);
+            if was_active {
+                cleared += 1;
+            }
+            if was_active || entry.quarantined_until.is_some() || entry.sinkhole_until.is_some() {
+                entry.quarantined_until = None;
+                entry.quarantine_reason.clear();
+                entry.sinkhole_until = None;
+                entry.sinkhole_reason.clear();
+                entry.mutation_map.clear();
+                entry.cross_param_mutations.clear();
+                entry.total_mutations = 0;
+                entry.oracle_hits = 0;
+                entry.risk_score = 0;
+            }
+        }
+        self.ip_aliases.clear();
+        cleared
+    }
+
     pub fn active_quarantine_count(&self) -> usize {
         let now = Instant::now();
         self.clients

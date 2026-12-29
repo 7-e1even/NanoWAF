@@ -1,0 +1,550 @@
+import { useEffect, useState } from 'react'
+import { AlertTriangle, Plus, Trash2 } from 'lucide-react'
+import type { CcAction, RouteConfig } from '@/types/api'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
+
+export type GateKind = 'captcha' | 'auth' | 'dynamic' | 'cc'
+
+interface GateQuickDialogProps {
+  site: RouteConfig | null
+  gate: GateKind | null
+  onClose: () => void
+  onSave: (updated: RouteConfig, gateLabel: string) => Promise<void>
+}
+
+const GATE_META: Record<GateKind, { title: string; desc: string }> = {
+  captcha: {
+    title: '人机验证设置',
+    desc: '访问站点前完成浏览器工作量证明质询，自动阻断无头脚本',
+  },
+  auth: {
+    title: '身份认证门禁',
+    desc: '转发至上游前校验账号密码，适合保护管理后台或测试环境',
+  },
+  dynamic: {
+    title: '动态防护混淆',
+    desc: '对返回的 HTML / JS 响应动态随机封装，对抗自动化抓取与分析',
+  },
+  cc: {
+    title: '站点 CC 频率限制',
+    desc: '统计单 IP 在时间窗口内的请求次数，超限时自动触发防御动作',
+  },
+}
+
+const parsePaths = (raw: string) =>
+  raw
+    .split(/[\n,]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+
+export function GateQuickDialog({
+  site,
+  gate,
+  onClose,
+  onSave,
+}: GateQuickDialogProps) {
+  const [draft, setDraft] = useState<RouteConfig | null>(null)
+  const [pathsText, setPathsText] = useState('')
+  const [newUser, setNewUser] = useState('')
+  const [newPass, setNewPass] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!site || !gate) return
+    const cloned: RouteConfig = JSON.parse(JSON.stringify(site))
+    setDraft(cloned)
+    setError(null)
+    setNewUser('')
+    setNewPass('')
+    if (gate === 'captcha') {
+      setPathsText((cloned.captcha.paths || []).join(', '))
+    } else if (gate === 'auth') {
+      setPathsText((cloned.auth.exclude_paths || []).join(', '))
+    } else if (gate === 'dynamic') {
+      setPathsText((cloned.dynamic_protect.paths || []).join(', '))
+    } else {
+      setPathsText('')
+    }
+  }, [site, gate])
+
+  if (!draft || !gate) return null
+  const meta = GATE_META[gate]
+
+  const handleAddAuthUser = () => {
+    const u = newUser.trim()
+    const p = newPass.trim()
+    if (!u || !p) {
+      setError('请输入用户名和密码')
+      return
+    }
+    setError(null)
+    setDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            auth: {
+              ...prev.auth,
+              users: [
+                ...prev.auth.users.filter((x) => x.username !== u),
+                { username: u, password_hash: p },
+              ],
+            },
+          }
+        : prev
+    )
+    setNewUser('')
+    setNewPass('')
+  }
+
+  const handleSubmit = async () => {
+    const next: RouteConfig = JSON.parse(JSON.stringify(draft))
+    if (gate === 'captcha') {
+      next.captcha.paths = parsePaths(pathsText)
+    } else if (gate === 'auth') {
+      next.auth.exclude_paths = parsePaths(pathsText)
+      if (next.auth.enabled && next.auth.users.length === 0) {
+        setError('请先至少添加一个允许登录的账号，再开启身份认证')
+        return
+      }
+    } else if (gate === 'dynamic') {
+      next.dynamic_protect.paths = parsePaths(pathsText)
+    }
+
+    setSaving(true)
+    setError(null)
+    try {
+      await onSave(next, meta.title)
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Dialog open={Boolean(site && gate)} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className='sm:max-w-lg'>
+        <DialogHeader>
+          <DialogTitle>
+            {meta.title} · {draft.name}
+          </DialogTitle>
+          <DialogDescription>{meta.desc}</DialogDescription>
+        </DialogHeader>
+
+        <div className='space-y-4'>
+          {/* CAPTCHA */}
+          {gate === 'captcha' && (
+            <>
+              <div className='flex items-center justify-between rounded-lg border p-3.5'>
+                <div>
+                  <div className='text-sm font-medium'>开启人机验证</div>
+                  <div className='text-xs text-muted-foreground'>
+                    首次访问弹出验证页，通过后在有效期内免验证
+                  </div>
+                </div>
+                <Switch
+                  checked={draft.captcha.enabled}
+                  onCheckedChange={(v) =>
+                    setDraft({
+                      ...draft,
+                      captcha: { ...draft.captcha, enabled: v },
+                    })
+                  }
+                />
+              </div>
+
+              <div className='grid gap-2'>
+                <Label>验证难度</Label>
+                <div className='grid grid-cols-3 gap-2'>
+                  {[
+                    { bits: 10, label: '轻量 10bit', hint: '~5ms' },
+                    { bits: 12, label: '标准 12bit', hint: '~20ms' },
+                    { bits: 15, label: '高强 15bit', hint: '~150ms' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.bits}
+                      type='button'
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          captcha: { ...draft.captcha, difficulty: opt.bits },
+                        })
+                      }
+                      className={`rounded-md border p-2.5 text-left transition-colors ${
+                        draft.captcha.difficulty === opt.bits
+                          ? 'border-primary bg-muted font-medium'
+                          : 'border-border hover:bg-muted/40'
+                      }`}
+                    >
+                      <div className='text-xs font-medium'>{opt.label}</div>
+                      <div className='text-[11px] text-muted-foreground'>
+                        {opt.hint}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className='grid gap-3 sm:grid-cols-2'>
+                <div className='grid gap-1.5'>
+                  <Label className='text-xs'>放行有效期 (秒)</Label>
+                  <Input
+                    type='number'
+                    min={60}
+                    value={draft.captcha.ttl_secs}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        captcha: {
+                          ...draft.captcha,
+                          ttl_secs: Number(e.target.value) || 3600,
+                        },
+                      })
+                    }
+                  />
+                </div>
+                <div className='grid gap-1.5'>
+                  <Label className='text-xs'>生效路径（留空全站）</Label>
+                  <Input
+                    value={pathsText}
+                    onChange={(e) => setPathsText(e.target.value)}
+                    placeholder='/login, /api/submit'
+                    className='font-mono text-xs'
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* AUTH */}
+          {gate === 'auth' && (
+            <>
+              <div className='flex items-center justify-between rounded-lg border p-3.5'>
+                <div>
+                  <div className='text-sm font-medium'>开启身份认证门禁</div>
+                  <div className='text-xs text-muted-foreground'>
+                    未登录访问者将先被引导至 NanoWAF 认证页
+                  </div>
+                </div>
+                <Switch
+                  checked={draft.auth.enabled}
+                  onCheckedChange={(v) =>
+                    setDraft({ ...draft, auth: { ...draft.auth, enabled: v } })
+                  }
+                />
+              </div>
+
+              {draft.auth.enabled && draft.auth.users.length === 0 && (
+                <Alert variant='destructive'>
+                  <AlertTriangle className='size-4' />
+                  <AlertDescription>
+                    当前尚未配置任何登录账号，请先在下方添加至少一个用户名和密码。
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              <div className='grid gap-3 sm:grid-cols-2'>
+                <div className='grid gap-1.5'>
+                  <Label className='text-xs'>登录页标题</Label>
+                  <Input
+                    value={draft.auth.title}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        auth: { ...draft.auth, title: e.target.value },
+                      })
+                    }
+                  />
+                </div>
+                <div className='grid gap-1.5'>
+                  <Label className='text-xs'>免认证排除路径</Label>
+                  <Input
+                    value={pathsText}
+                    onChange={(e) => setPathsText(e.target.value)}
+                    placeholder='/healthz, /public'
+                    className='font-mono text-xs'
+                  />
+                </div>
+              </div>
+
+              <div className='space-y-2 rounded-lg border bg-muted/20 p-3'>
+                <Label className='text-xs'>
+                  授权账号列表 ({draft.auth.users.length})
+                </Label>
+                <div className='flex gap-2'>
+                  <Input
+                    value={newUser}
+                    onChange={(e) => setNewUser(e.target.value)}
+                    placeholder='用户名'
+                    className='h-8 text-xs'
+                  />
+                  <Input
+                    type='password'
+                    value={newPass}
+                    onChange={(e) => setNewPass(e.target.value)}
+                    placeholder='密码'
+                    className='h-8 text-xs'
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        handleAddAuthUser()
+                      }
+                    }}
+                  />
+                  <Button
+                    type='button'
+                    variant='outline'
+                    size='sm'
+                    className='h-8 shrink-0 text-xs'
+                    onClick={handleAddAuthUser}
+                  >
+                    <Plus className='size-3.5' />
+                    添加
+                  </Button>
+                </div>
+
+                {draft.auth.users.length > 0 && (
+                  <div className='max-h-36 space-y-1.5 overflow-y-auto pt-1'>
+                    {draft.auth.users.map((u) => (
+                      <div
+                        key={u.username}
+                        className='flex items-center justify-between rounded-md border bg-card px-2.5 py-1.5 text-xs'
+                      >
+                        <span className='font-mono'>
+                          {u.username}{' '}
+                          <span className='font-sans text-muted-foreground'>
+                            ({u.password_hash ? '已设新密码' : '保留原密码'})
+                          </span>
+                        </span>
+                        <Button
+                          type='button'
+                          variant='ghost'
+                          size='icon'
+                          className='size-6 text-muted-foreground hover:text-destructive'
+                          onClick={() =>
+                            setDraft({
+                              ...draft,
+                              auth: {
+                                ...draft.auth,
+                                users: draft.auth.users.filter(
+                                  (x) => x.username !== u.username
+                                ),
+                              },
+                            })
+                          }
+                        >
+                          <Trash2 className='size-3.5' />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          {/* DYNAMIC */}
+          {gate === 'dynamic' && (
+            <>
+              <div className='flex items-center justify-between rounded-lg border p-3.5'>
+                <div>
+                  <div className='text-sm font-medium'>开启动态防护</div>
+                  <div className='text-xs text-muted-foreground'>
+                    每次响应自动使用随机 Nonce 封装页面结构
+                  </div>
+                </div>
+                <Switch
+                  checked={draft.dynamic_protect.enabled}
+                  onCheckedChange={(v) =>
+                    setDraft({
+                      ...draft,
+                      dynamic_protect: {
+                        ...draft.dynamic_protect,
+                        enabled: v,
+                      },
+                    })
+                  }
+                />
+              </div>
+
+              <div className='space-y-2.5'>
+                <div className='flex items-center justify-between rounded-lg border p-3'>
+                  <span className='text-sm'>HTML 动态混淆</span>
+                  <Switch
+                    checked={draft.dynamic_protect.protect_html}
+                    onCheckedChange={(v) =>
+                      setDraft({
+                        ...draft,
+                        dynamic_protect: {
+                          ...draft.dynamic_protect,
+                          protect_html: v,
+                        },
+                      })
+                    }
+                  />
+                </div>
+                <div className='flex items-center justify-between rounded-lg border p-3'>
+                  <span className='text-sm'>JS 动态混淆</span>
+                  <Switch
+                    checked={draft.dynamic_protect.protect_js}
+                    onCheckedChange={(v) =>
+                      setDraft({
+                        ...draft,
+                        dynamic_protect: {
+                          ...draft.dynamic_protect,
+                          protect_js: v,
+                        },
+                      })
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className='grid gap-1.5'>
+                <Label className='text-xs'>生效路径（留空全站）</Label>
+                <Input
+                  value={pathsText}
+                  onChange={(e) => setPathsText(e.target.value)}
+                  placeholder='/, /app'
+                  className='font-mono text-xs'
+                />
+              </div>
+            </>
+          )}
+
+          {/* CC */}
+          {gate === 'cc' && (
+            <>
+              <div className='flex items-center justify-between rounded-lg border p-3.5'>
+                <div>
+                  <div className='text-sm font-medium'>开启站点 CC 限频</div>
+                  <div className='text-xs text-muted-foreground'>
+                    单 IP 超过频次上限时自动执行下方防护动作
+                  </div>
+                </div>
+                <Switch
+                  checked={draft.cc.enabled}
+                  onCheckedChange={(v) =>
+                    setDraft({ ...draft, cc: { ...draft.cc, enabled: v } })
+                  }
+                />
+              </div>
+
+              <div className='grid grid-cols-2 gap-3'>
+                <div className='grid gap-1.5'>
+                  <Label className='text-xs'>时间窗口 (秒)</Label>
+                  <Input
+                    type='number'
+                    min={1}
+                    value={draft.cc.window_secs}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        cc: {
+                          ...draft.cc,
+                          window_secs: Number(e.target.value) || 60,
+                        },
+                      })
+                    }
+                  />
+                </div>
+                <div className='grid gap-1.5'>
+                  <Label className='text-xs'>最大请求数</Label>
+                  <Input
+                    type='number'
+                    min={1}
+                    value={draft.cc.max_requests}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        cc: {
+                          ...draft.cc,
+                          max_requests: Number(e.target.value) || 120,
+                        },
+                      })
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className='grid grid-cols-2 gap-3'>
+                <div className='grid gap-1.5'>
+                  <Label className='text-xs'>超限处置动作</Label>
+                  <Select
+                    value={draft.cc.action}
+                    onValueChange={(v) =>
+                      setDraft({
+                        ...draft,
+                        cc: { ...draft.cc, action: v as CcAction },
+                      })
+                    }
+                  >
+                    <SelectTrigger className='w-full'>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='challenge'>人机验证</SelectItem>
+                      <SelectItem value='block'>硬阻断 429</SelectItem>
+                      <SelectItem value='tarpit'>Tarpit 延迟</SelectItem>
+                      <SelectItem value='quarantine'>临时隔离</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className='grid gap-1.5'>
+                  <Label className='text-xs'>封禁时长 (秒)</Label>
+                  <Input
+                    type='number'
+                    min={10}
+                    value={draft.cc.ban_secs}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        cc: {
+                          ...draft.cc,
+                          ban_secs: Number(e.target.value) || 600,
+                        },
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        <DialogFooter className='sm:justify-between'>
+          <span className='self-center text-xs text-destructive'>{error}</span>
+          <div className='flex items-center gap-2'>
+            <Button variant='outline' onClick={onClose}>
+              取消
+            </Button>
+            <Button onClick={handleSubmit} disabled={saving}>
+              {saving ? '保存中...' : '保存生效'}
+            </Button>
+          </div>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}

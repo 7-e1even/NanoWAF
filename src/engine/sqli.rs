@@ -86,6 +86,15 @@ pub(crate) fn extract_anchor_windows<'a>(
     }
     ranges.push((0, head_end));
 
+    // Always inspect the trailing window too (defeats >4KB/>128KB prefix padding before tail SQLi)
+    let mut tail_start = input.len().saturating_sub(max_direct_len);
+    while tail_start < input.len() && !input.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start > 0 {
+        ranges.push((tail_start, input.len()));
+    }
+
     for anchor in anchors {
         let mut search = 0;
         while let Some(rel) = lower[search..].find(anchor) {
@@ -100,13 +109,13 @@ pub(crate) fn extract_anchor_windows<'a>(
             }
             if !ranges.iter().any(|&(s, e)| pos >= s && pos < e) {
                 ranges.push((start, end));
-                if ranges.len() >= 8 {
+                if ranges.len() >= 10 {
                     break;
                 }
             }
             search = pos + anchor.len();
         }
-        if ranges.len() >= 8 {
+        if ranges.len() >= 10 {
             break;
         }
     }
@@ -133,6 +142,13 @@ const SQL_ANCHORS: &[&str] = &[
     "\" or ",
     "' and ",
     "\" and ",
+    "'--",
+    "\"--",
+    "'#",
+    "'||",
+    "/**/",
+    " or 1=1",
+    " or '1'='1",
     ";drop ",
     ";select ",
     "copy ",

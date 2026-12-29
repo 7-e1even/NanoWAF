@@ -107,3 +107,89 @@ match_logic = "all"
 conditions = [
     { target = "query", match_type = "regex", pattern = '''(?i)https?://[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?::[0-9]+)?@''' },
 ]
+
+# --- Emergency / High-Intensity Virtual Patch Pack (Unlocked Free in NanoWAF) ---
+
+[[rules]]
+id = "VP-LOG4J2-JNDI"
+name = "Apache Log4j2 JNDI Lookup Remote Code Execution (CVE-2021-44228)"
+category = "rce"
+severity = "critical"
+score = 98
+action = "block"
+enabled = true
+match_logic = "any"
+conditions = [
+    { target = "headers", match_type = "regex", pattern = '''(?i)\$\{(?:jndi|lower|upper|env|sys|java):[^}]{0,120}(?:ldap|rmi|dns|iiop|corba|http)''' },
+    { target = "uri", match_type = "regex", pattern = '''(?i)\$\{jndi:(?:ldap|rmi|dns|iiop|http)''' },
+    { target = "body", match_type = "regex", pattern = '''(?i)\$\{jndi:(?:ldap|rmi|dns|iiop|http)''' },
+]
+
+[[rules]]
+id = "VP-FASTJSON-AUTOTYPE"
+name = "Alibaba Fastjson AutoType Deserialization RCE"
+category = "deserialization"
+severity = "critical"
+score = 95
+action = "block"
+enabled = true
+match_logic = "all"
+conditions = [
+    { target = "body", match_type = "contains", pattern = "@type" },
+    { target = "body", match_type = "regex", pattern = '''(?i)(JdbcRowSetImpl|TemplatesImpl|BasicDataSource|Inet4Address|java\.net\.URL|com\.sun\.rowset)''' },
+]
+
+[[rules]]
+id = "VP-NACOS-AUTH-BYPASS"
+name = "Alibaba Nacos Server User-Agent Authentication Bypass"
+category = "virtual_patch"
+severity = "critical"
+score = 95
+action = "block"
+enabled = true
+match_logic = "all"
+conditions = [
+    { target = "path", match_type = "prefix", pattern = "/nacos/" },
+    { target = "header", header_name = "user-agent", match_type = "contains", pattern = "Nacos-Server" },
+]
+
+[[rules]]
+id = "VP-WEBLOGIC-XMLDECODER"
+name = "Oracle WebLogic WLS-WSAT XMLDecoder RCE"
+category = "rce"
+severity = "critical"
+score = 95
+action = "block"
+enabled = true
+match_logic = "any"
+conditions = [
+    { target = "path", match_type = "prefix", pattern = "/wls-wsat/" },
+    { target = "path", match_type = "prefix", pattern = "/_async/AsyncResponseService" },
+]
+
+[[rules]]
+id = "VP-APACHE-CVE-2021-41773"
+name = "Apache HTTPd 2.4.49/50 Path Traversal & CGI RCE"
+category = "path_traversal"
+severity = "critical"
+score = 95
+action = "block"
+enabled = true
+match_logic = "any"
+conditions = [
+    { target = "uri", match_type = "regex", pattern = '''(?i)/cgi-bin/\.(?:%2e|%252e)''' },
+    { target = "uri", match_type = "regex", pattern = '''(?i)/(?:icons|cgi-bin)/%2e%2e/''' },
+]
+
+[[rules]]
+id = "VP-PHPUNIT-EVAL-STDIN"
+name = "PHPUnit eval-stdin.php Remote Code Execution (CVE-2017-9841)"
+category = "rce"
+severity = "critical"
+score = 95
+action = "block"
+enabled = true
+match_logic = "all"
+conditions = [
+    { target = "path", match_type = "contains", pattern = "phpunit/src/Util/PHP/eval-stdin.php" },
+]

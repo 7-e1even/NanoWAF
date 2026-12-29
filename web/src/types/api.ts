@@ -1,0 +1,751 @@
+// NanoWAF Console API TypeScript types — 1:1 aligned with Rust backend structs
+
+export type GuardMode = 'deceive' | 'block' | 'monitor';
+export type ModuleMode = 'strict' | 'default' | 'monitor' | 'disable';
+export type EventScope =
+  | 'all'
+  | 'attack'
+  | 'acl'
+  | 'cc'
+  | 'waiting_room'
+  | 'tamper'
+  | 'captcha'
+  | 'auth';
+export type CcAction = 'challenge' | 'block' | 'tarpit' | 'quarantine';
+export type SchemaEnforcementMode = 'off' | 'shadow' | 'enforce';
+export type ActionType = 'allow' | 'monitor' | 'challenge' | 'tarpit' | 'deceive' | 'block';
+export type LayerType = 'l0_protocol' | 'l1_web_semantic' | 'l2_anti_agent' | 'l3_response_guard';
+export type SeverityType = 'low' | 'medium' | 'high' | 'critical';
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  auth_disabled: boolean;
+  username: string;
+  brand_name?: string;
+  version: string;
+}
+
+export interface TelemetrySnapshot {
+  total_requests: number;
+  allowed_requests: number;
+  blocked_requests: number;
+  deceived_requests: number;
+  monitored_alerts: number;
+  l0_hits: number;
+  l1_web_hits: number;
+  l2_agent_hits: number;
+  l3_response_hits: number;
+  p50_latency_us: number;
+  p95_latency_us: number;
+  p99_latency_us: number;
+  avg_latency_us: number;
+}
+
+export interface SeriesPoint {
+  label: string;
+  requests: number;
+  blocked: number;
+  deceived: number;
+}
+
+export interface QpsPoint {
+  label: string;
+  value: number;
+}
+
+export interface RankedItem {
+  name: string;
+  count: number;
+}
+
+export interface SiteTrafficCounter {
+  access: number;
+  blocked: number;
+  deceived: number;
+  status_4xx: number;
+  status_5xx: number;
+}
+
+export interface DashboardAnalytics {
+  access_total: number;
+  visitor_ips: number;
+  blocked_total: number;
+  deceived_total: number;
+  attack_ips: number;
+  error_4xx_rate: number;
+  error_5xx_rate: number;
+  current_qps: number;
+  qps_series: QpsPoint[];
+  traffic_series: SeriesPoint[];
+  status_breakdown: RankedItem[];
+  client_os: RankedItem[];
+  client_browsers: RankedItem[];
+  top_attack_ips: RankedItem[];
+  top_attack_categories: RankedItem[];
+  top_sites: RankedItem[];
+  top_paths: RankedItem[];
+  top_referers: RankedItem[];
+  site_stats: Record<string, SiteTrafficCounter>;
+}
+
+export interface RuleBundleSummary {
+  version: number;
+  source_dir: string | null;
+  web_rules_count: number;
+  agent_ua_signatures_count: number;
+  honeypot_lures_count: number;
+  honeypot_traps_count: number;
+  fingerprint_chaos_enabled: boolean;
+}
+
+export interface SchemaRegistrySummary {
+  version: number;
+  source_dir: string | null;
+  endpoints_count: number;
+  operations_count: number;
+  discovered_endpoints_count: number;
+}
+
+export interface ModelSummary {
+  version: string;
+  trees_count: number;
+  trained_samples: number;
+  ood_holdout_tpr: number;
+  ood_holdout_fpr: number;
+  block_threshold: number;
+  source_path: string | null;
+}
+
+export interface DashboardResponse {
+  mode: GuardMode;
+  sites_count: number;
+  enabled_sites_count: number;
+  certs_count: number;
+  quarantined_clients: number;
+  learned_param_profiles: number;
+  custom_rules_count: number;
+  telemetry: TelemetrySnapshot;
+  analytics: DashboardAnalytics;
+  rule_bundle: RuleBundleSummary;
+  schema_summary: SchemaRegistrySummary;
+  model_summary: ModelSummary;
+}
+
+// --- Sites & SSL Certs ---
+
+export interface SiteCaptchaConfig {
+  enabled: boolean;
+  difficulty: number;
+  ttl_secs: number;
+  paths: string[];
+}
+
+export interface SiteAuthUser {
+  username: string;
+  password_hash: string;
+}
+
+export interface SiteAuthConfig {
+  enabled: boolean;
+  title: string;
+  users: SiteAuthUser[];
+  ttl_secs: number;
+  exclude_paths: string[];
+}
+
+export interface SiteDynamicConfig {
+  enabled: boolean;
+  protect_html: boolean;
+  protect_js: boolean;
+  paths: string[];
+}
+
+export interface SiteCcConfig {
+  enabled: boolean;
+  window_secs: number;
+  max_requests: number;
+  action: CcAction;
+  ban_secs: number;
+}
+
+export interface SiteWaitingRoomConfig {
+  enabled: boolean;
+  max_concurrent: number;
+  session_timeout_secs: number;
+  paths: string[];
+}
+
+export interface TamperBaseline {
+  path: string;
+  sha256: string;
+  content_type: string;
+  snapshot_body: string;
+  updated_at: string;
+}
+
+export interface SiteTamperConfig {
+  enabled: boolean;
+  auto_restore: boolean;
+  alert_only: boolean;
+  paths: string[];
+  baselines: TamperBaseline[];
+}
+
+export interface SiteHeaderRule {
+  id: string;
+  enabled: boolean;
+  phase: 'request' | 'response';
+  action: 'set' | 'add' | 'remove';
+  name: string;
+  value: string;
+}
+
+export interface RoutePolicy {
+  block_threshold: number | null;
+  allow_html_fields: string[];
+  allow_code_fields: string[];
+  disabled_rules: string[];
+}
+
+export interface RouteConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  comment: string;
+  hosts: string[];
+  path_prefix: string;
+  upstream: string;
+  upstreams: string[];
+  preserve_host: boolean;
+  mode: GuardMode | null;
+  cert_id: string | null;
+  deceive_enabled: boolean;
+  schema_enabled: boolean | null;
+  maintenance_mode?: boolean;
+  sso_enabled?: boolean;
+  policy: RoutePolicy;
+  captcha: SiteCaptchaConfig;
+  auth: SiteAuthConfig;
+  dynamic_protect: SiteDynamicConfig;
+  cc: SiteCcConfig;
+  waiting_room?: SiteWaitingRoomConfig;
+  tamper?: SiteTamperConfig;
+  header_rules?: SiteHeaderRule[];
+}
+
+export interface SitesListResponse {
+  sites: RouteConfig[];
+  site_stats: Record<string, SiteTrafficCounter>;
+}
+
+export interface SslCertConfig {
+  id: string;
+  name: string;
+  domains: string[];
+  cert_path: string;
+  key_path: string;
+  self_signed: boolean;
+  created_at: string;
+  expires_at: string | null;
+}
+
+export interface CertsListResponse {
+  certs: SslCertConfig[];
+  tls_active: boolean;
+}
+
+// --- Events & Quarantine ---
+
+export interface Finding {
+  layer: LayerType;
+  category: string;
+  rule_id: string;
+  severity: SeverityType;
+  score: number;
+  location: string;
+  matched_sample: string;
+  explanation: string;
+  token_trace?: string;
+}
+
+export interface SecurityEvent {
+  timestamp: string;
+  request_id: string;
+  client_ip: string;
+  client_id: string;
+  method: string;
+  path: string;
+  route_name: string;
+  action: ActionType;
+  status_code: number;
+  total_score: number;
+  agent_risk_score: number;
+  latency_us: number;
+  reason: string;
+  findings: Finding[];
+  host: string;
+  query: string;
+  user_agent: string;
+  referer: string;
+  req_headers: [string, string][];
+  req_body_preview: string;
+  ja4?: string | null;
+  nanoscore?: number | null;
+  nanoscore_top: [string, number][];
+}
+
+export interface PagedEventsResponse {
+  total: number;
+  page: number;
+  page_size: number;
+  items: SecurityEvent[];
+}
+
+export interface EventGroupSummary {
+  client_ip: string;
+  route_name: string;
+  host: string;
+  count: number;
+  blocked_count: number;
+  deceived_count: number;
+  max_score: number;
+  top_category: string;
+  first_seen: string;
+  last_seen: string;
+  duration_secs: number;
+  latest_request_id: string;
+  latest_path: string;
+  latest_action: ActionType;
+}
+
+export interface PagedEventGroupsResponse {
+  total: number;
+  page: number;
+  page_size: number;
+  items: EventGroupSummary[];
+}
+
+export interface QuarantinedClientInfo {
+  client_id: string;
+  remaining_secs: number;
+  agent_risk_score: number;
+  mutation_events: number;
+  reason: string;
+}
+
+// --- Protections ---
+
+export interface PolicyModulesConfig {
+  sqli: ModuleMode;
+  xss: ModuleMode;
+  rce: ModuleMode;
+  path_traversal: ModuleMode;
+  ssti: ModuleMode;
+  ssrf: ModuleMode;
+  xxe: ModuleMode;
+  deserialization: ModuleMode;
+  graphql: ModuleMode;
+  protocol: ModuleMode;
+  response_dlp: ModuleMode;
+  anti_ai_scanner: ModuleMode;
+}
+
+export interface RuleCondition {
+  key: string;
+  op: string;
+  value: string;
+  header_name?: string | null;
+}
+
+export interface CustomRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  target: string;
+  header_name?: string | null;
+  match_type: string;
+  pattern: string;
+  conditions: RuleCondition[];
+  match_mode: string;
+  action: string;
+  score: number;
+  comment: string;
+}
+
+export interface IpListEntry {
+  id: string;
+  cidr: string;
+  list_type: 'allow' | 'deny';
+  comment: string;
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface CcRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  site_id: string | null;
+  path_prefix: string;
+  window_secs: number;
+  max_requests: number;
+  action: CcAction;
+  ban_secs: number;
+  comment: string;
+}
+
+// --- Rule Bundle & Deception ---
+
+export interface DeclarativeRuleCondition {
+  target: string;
+  header_name?: string | null;
+  match_type: string;
+  pattern: string;
+  negate?: boolean;
+}
+
+export interface DeclarativeRule {
+  id: string;
+  name: string;
+  category: string;
+  severity: SeverityType;
+  score: number;
+  action: string;
+  enabled: boolean;
+  match_logic: string;
+  conditions: DeclarativeRuleCondition[];
+}
+
+export interface AgentUaSigDef {
+  pattern: string;
+  score: number;
+  label: string;
+}
+
+export interface LureDef {
+  id: string;
+  enabled: boolean;
+  trigger: string;
+  place: string;
+  header_name?: string | null;
+  content: string;
+}
+
+export interface HeaderKV {
+  name: string;
+  value: string;
+}
+
+export interface TrapDef {
+  id: string;
+  enabled: boolean;
+  name: string;
+  method?: string | null;
+  path?: string | null;
+  path_prefix?: string | null;
+  path_regex?: string | null;
+  query_regex?: string | null;
+  body_regex?: string | null;
+  header_name?: string | null;
+  header_regex?: string | null;
+  status: number;
+  content_type: string;
+  headers: HeaderKV[];
+  tarpit_ms: number;
+  action: string;
+  body: string;
+}
+
+export interface RuleBundleDetail {
+  summary: RuleBundleSummary;
+  writable_dir?: string | null;
+  web_rules: DeclarativeRule[];
+  agent_ua_signatures: AgentUaSigDef[];
+  honeypot_lures: LureDef[];
+  honeypot_traps: TrapDef[];
+}
+
+// --- Simulation / Playground ---
+
+export interface NanoScoreResult {
+  global_score: number;
+  sqli_score: number;
+  xss_score: number;
+  rce_score: number;
+  evasion_score: number;
+  raw_probability: number;
+  model_version: string;
+  top_contributors: [string, number][];
+}
+
+export interface DeceptionResponse {
+  trap_id: string;
+  trap_action: string;
+  status: number;
+  content_type: string;
+  headers: [string, string][];
+  body: number[];
+  tarpit_ms: number;
+  matched_summary: string;
+}
+
+export interface InspectionDecision {
+  request_id: string;
+  action: ActionType;
+  total_score: number;
+  tarpit_ms: number;
+  status_code: number;
+  reason: string;
+  latency_us: number;
+  findings: Finding[];
+  client_id: string;
+  agent_risk_score: number;
+  is_scanner_or_suspect: boolean;
+  canary_token?: string | null;
+  deception_response?: DeceptionResponse | null;
+  nanoscore?: NanoScoreResult | null;
+}
+
+// --- System Settings ---
+
+export interface ServerSettings {
+  proxy_listen: string;
+  admin_listen: string;
+  mode: GuardMode;
+  src_ip_mode: 'trusted_proxy' | 'socket_ip' | 'header' | string;
+  src_ip_header: string;
+  trusted_proxies: string[];
+  strict_path_forwarding: boolean;
+  opaque_block_responses: boolean;
+  custom_block_title: string;
+  custom_block_message: string;
+  max_body_bytes: number;
+  max_headers: number;
+  max_header_bytes: number;
+  max_json_depth: number;
+  audit_log_path: string | null;
+  rules_dir: string | null;
+  certs_dir: string;
+  admin_no_auth: boolean;
+}
+
+export interface SchemaConfig {
+  enabled: boolean;
+  schemas_dir: string | null;
+  mode: SchemaEnforcementMode;
+  block_undocumented_paths: boolean;
+  strict_unknown_params: boolean;
+  auto_discovery: boolean;
+}
+
+export interface NanoScoreConfig {
+  enabled: boolean;
+  model_path: string | null;
+  block_threshold: number;
+  shadow_only: boolean;
+}
+
+export interface ResponseGuardConfig {
+  enabled: boolean;
+  block_sensitive_leaks: boolean;
+  detect_error_oracles: boolean;
+  sanitize_5xx_errors: boolean;
+}
+
+export interface L1WebConfig {
+  enabled: boolean;
+  block_threshold: number;
+  sqli: boolean;
+  xss: boolean;
+  rce: boolean;
+  path_traversal: boolean;
+  ssti: boolean;
+  ssrf: boolean;
+  graphql_max_depth: number;
+  graphql_max_aliases: number;
+  graphql_block_introspection: boolean;
+}
+
+export interface L2AgentConfig {
+  enabled: boolean;
+  window_secs: number;
+  mutation_loop_threshold: number;
+  break_feedback_loop: boolean;
+  tarpit_base_ms: number;
+  tarpit_max_ms: number;
+  max_concurrent_tarpits: number;
+  idor_distinct_id_threshold: number;
+  probe_error_threshold: number;
+  rpm_limit: number;
+  quarantine_secs: number;
+  detect_automation_headers: boolean;
+  max_tracked_clients: number;
+  profiler_quorum_clients: number;
+  profiler_min_samples: number;
+  profiler_anomaly_score: number;
+  honeypot_paths: string[];
+}
+
+export interface SystemSettingsResponse {
+  server: ServerSettings;
+  schema: SchemaConfig;
+  nanoscore: NanoScoreConfig;
+  response_guard: ResponseGuardConfig;
+  l1_web: L1WebConfig;
+  l2_agent: L2AgentConfig;
+}
+
+// --- SafeLine VIP-Parity Types (100% Free in NanoWAF) ---
+
+export interface PostureSeriesPoint {
+  label: string;
+  attack: number;
+  acl: number;
+  cc: number;
+  waiting_room: number;
+  captcha: number;
+  auth: number;
+  tamper: number;
+}
+
+export interface SecurityPosture {
+  attack_count: number;
+  acl_count: number;
+  cc_count: number;
+  waiting_room_count: number;
+  captcha_count: number;
+  auth_count: number;
+  tamper_count: number;
+  series: PostureSeriesPoint[];
+  web_attack_distribution: RankedItem[];
+  acl_rule_distribution: RankedItem[];
+  top_attack_pages: RankedItem[];
+  top_attack_domains: RankedItem[];
+  top_attack_ips: RankedItem[];
+  top_captcha_ips: RankedItem[];
+  top_cc_ips: RankedItem[];
+  realtime_events: SecurityEvent[];
+}
+
+export interface WaitingRoomSiteStatus {
+  site_id: string;
+  site_name: string;
+  enabled: boolean;
+  max_concurrent: number;
+  session_timeout_secs: number;
+  active_count: number;
+  queued_count: number;
+}
+
+export interface DashboardPostureResponse {
+  posture: SecurityPosture;
+  current_qps: number;
+  qps_series: QpsPoint[];
+  access_total: number;
+  blocked_total: number;
+  deceived_total: number;
+  visitor_ips: number;
+  attack_ips: number;
+  top_sites: RankedItem[];
+  waiting_room: WaitingRoomSiteStatus[];
+}
+
+export interface SavedReport {
+  id: string;
+  name: string;
+  site_filter: string | null;
+  window_mins: number;
+  created_at: string;
+  total_requests: number;
+  blocked_total: number;
+  deceived_total: number;
+  visitor_ips: number;
+  attack_ips: number;
+  error_4xx_rate: number;
+  error_5xx_rate: number;
+  attack_count: number;
+  acl_count: number;
+  cc_count: number;
+  waiting_room_count: number;
+  captcha_count: number;
+  auth_count: number;
+  tamper_count: number;
+  top_attack_ips: RankedItem[];
+  top_attack_categories: RankedItem[];
+  top_attack_pages: RankedItem[];
+  top_attack_domains: RankedItem[];
+  top_sites: RankedItem[];
+}
+
+export interface GlobalSsoConfig {
+  enabled: boolean;
+  title: string;
+  ttl_secs: number;
+  users: SiteAuthUser[];
+}
+
+export interface AlertChannel {
+  id: string;
+  name: string;
+  kind: 'dingtalk' | 'feishu' | 'wecom' | 'webhook' | 'syslog';
+  enabled: boolean;
+  endpoint: string;
+  secret?: string | null;
+}
+
+export interface AlertConfig {
+  enabled: boolean;
+  cooldown_secs: number;
+  on_high_attack: boolean;
+  on_tamper: boolean;
+  on_cc_ban: boolean;
+  on_honeypot: boolean;
+  channels: AlertChannel[];
+}
+
+export interface CustomErrorPagesConfig {
+  accent_color: string;
+  block_403_html: string;
+  rate_limit_429_html: string;
+  maintenance_503_html: string;
+  captcha_468_html: string;
+  waiting_room_465_html: string;
+  auth_467_html: string;
+}
+
+export interface Ja4BlacklistEntry {
+  id: string;
+  ja4: string;
+  label: string;
+  action: 'block' | 'challenge' | 'deceive' | 'monitor';
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface IpFeedGroup {
+  id: string;
+  name: string;
+  list_type: 'deny' | 'allow';
+  source_url?: string | null;
+  enabled: boolean;
+  updated_at: string;
+  comment: string;
+  cidrs: string[];
+}
+
+export interface ApiTokenItem {
+  id: string;
+  name: string;
+  prefix: string;
+  enabled: boolean;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface ConsoleSecurityConfig {
+  brand_name: string;
+  max_login_failures: number;
+  lockout_secs: number;
+  session_ttl_hours: number;
+  allow_ips: string[];
+}

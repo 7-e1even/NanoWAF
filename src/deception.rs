@@ -43,8 +43,6 @@ pub struct FingerprintConfig {
     pub poison_mode: String,
     /// When true, inject ALL chaos headers & cookies together to light up every fingerprint rule at once.
     pub chaos_mode: bool,
-    /// Multi-stack contradictory headers (supports `{{token}}`) injected for scanners/suspects.
-    pub chaos_headers: Vec<HeaderKV>,
     /// When true, replace scanner/suspect 404 responses with a multi-stack HTML fingerprint chaos page.
     pub chaos_html_on_scanner_4xx: bool,
     /// Compact HTML snippet containing multi-stack CMS/OA/Middleware fingerprint markers.
@@ -55,6 +53,9 @@ pub struct FingerprintConfig {
     pub fake_favicon_path: Option<String>,
     /// When true (and no fixed `fake_favicon_path` is set), rotate across multiple valid synthetic ICO hashes.
     pub rotate_favicon: bool,
+    /// Multi-stack contradictory headers (supports `{{token}}`) injected for scanners/suspects.
+    /// Kept last so `toml::to_string_pretty` never emits primitive values after an array-of-tables.
+    pub chaos_headers: Vec<HeaderKV>,
 }
 
 impl Default for FingerprintConfig {
@@ -197,14 +198,15 @@ pub struct TrapDef {
     #[serde(default = "default_ct_json")]
     pub content_type: String,
     #[serde(default)]
-    pub headers: Vec<HeaderKV>,
-    #[serde(default)]
     pub tarpit_ms: u64,
     /// "sinkhole" | "quarantine" | "tarpit" | "log_only"
     #[serde(default = "default_trap_action")]
     pub action: String,
     #[serde(default)]
     pub body: String,
+    /// Kept last so `toml::to_string_pretty` never emits primitive values after an array-of-tables.
+    #[serde(default)]
+    pub headers: Vec<HeaderKV>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

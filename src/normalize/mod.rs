@@ -1,19 +1,27 @@
 use crate::config::ServerConfig;
 use crate::types::{FieldKind, Finding, Layer, RequestContext, Severity};
 use base64::Engine;
-use flate2::read::{DeflateDecoder, GzDecoder};
+use brotli_decompressor::Decompressor as BrotliDecoder;
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
+use ruzstd::decoding::StreamingDecoder as ZstdDecoder;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::net::IpAddr;
 use unicode_normalization::UnicodeNormalization;
 
 const MAX_DAG_DEPTH: u8 = 4;
-const MAX_DAG_FIELDS: usize = 320;
-const MAX_DAG_DECODE_BYTES: usize = 512 * 1024;
+const MAX_DAG_NEW_FIELDS: usize = 1024;
+const MAX_DAG_DECODE_BYTES: usize = 1024 * 1024;
 const MAX_B64_TOKEN_LEN: usize = 131_072;
 const MAX_DECOMPRESS_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
+const MAX_JSON_DUP_PAIRS: usize = 256;
+const MAX_MULTIPART_FIELD_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HPP_JOIN_BYTES: usize = 65_536;
+const MAX_BINARY_EXTRACTED_RUNS: usize = 512;
+const MAX_BINARY_EXTRACTED_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct NormalizedValue {
@@ -59,6 +67,8 @@ pub struct ExtractionResult {
     pub fields: Vec<ExtractedField>,
     pub json_body: Option<Value>,
     pub differentials: ParserDifferentials,
+    /// Fail-closed L0 protocol/parser-limit and decoded CRLF findings discovered during extraction.
+    pub protocol_findings: Vec<Finding>,
 }
 
 /// Fast CIDR / exact IP matching (shared by L0 allowlist/denylist and trusted_proxies).
@@ -137,48 +147,204 @@ pub fn resolve_client_ip(
     hops[0].to_string()
 }
 
-/// Safely decompress gzip/deflate request body with decompression-bomb protection.
-/// Returns `Ok(Some(decompressed))`, `Ok(None)` if uncompressed/unsupported, or `Err(bomb_reason)`.
+/// Explicit fail-closed outcome of HTTP `Content-Encoding` decoding.
+#[derive(Debug)]
+pub enum DecompressOutcome {
+    /// No active encoding (or only `identity`, or empty body).
+    None,
+    /// Every layer in the `Content-Encoding` token list decoded cleanly within safety bounds.
+    Decoded(Vec<u8>),
+    /// Decompression bomb (expanded output exceeded `max_output_bytes` or too many layers).
+    Bomb(String),
+    /// Unsupported content-coding token (cannot safely inspect — fail-closed 415).
+    Unsupported(String),
+    /// Malformed/truncated/corrupted compressed stream (cannot safely inspect — fail-closed 400).
+    Invalid(String),
+}
+
+fn read_bounded<R: Read>(mut reader: R, cap: usize, enc: &str) -> Result<Vec<u8>, DecompressOutcome> {
+    let mut out = Vec::new();
+    match (&mut reader).take((cap + 1) as u64).read_to_end(&mut out) {
+        Ok(_) => {
+            if out.len() > cap {
+                Err(DecompressOutcome::Bomb(format!(
+                    "Decompressed `{enc}` body exceeds safety limit ({cap} bytes) — potential decompression bomb"
+                )))
+            } else {
+                Ok(out)
+            }
+        }
+        Err(e) => {
+            if out.len() > cap {
+                Err(DecompressOutcome::Bomb(format!(
+                    "Decompressed `{enc}` body exceeds safety limit ({cap} bytes) — potential decompression bomb"
+                )))
+            } else {
+                Err(DecompressOutcome::Invalid(format!(
+                    "Malformed `{enc}` Content-Encoding stream ({e}) — fail-closed rejection"
+                )))
+            }
+        }
+    }
+}
+
+fn decode_zstd_frames(src: &[u8], cap: usize) -> Result<Vec<u8>, DecompressOutcome> {
+    let mut cursor = Cursor::new(src);
+    let mut out = Vec::new();
+    let mut frames = 0usize;
+    while (cursor.position() as usize) < src.len() {
+        frames += 1;
+        if frames > 64 {
+            return Err(DecompressOutcome::Bomb(
+                "Excessive concatenated zstd frames — potential decompression bomb".into(),
+            ));
+        }
+        let remaining = (cap + 1).saturating_sub(out.len()) as u64;
+        let dec = ZstdDecoder::new(&mut cursor).map_err(|e| {
+            DecompressOutcome::Invalid(format!(
+                "Malformed `zstd` Content-Encoding frame ({e}) — fail-closed rejection"
+            ))
+        })?;
+        match dec.take(remaining).read_to_end(&mut out) {
+            Ok(_) => {
+                if out.len() > cap {
+                    return Err(DecompressOutcome::Bomb(format!(
+                        "Decompressed `zstd` body exceeds safety limit ({cap} bytes) — potential decompression bomb"
+                    )));
+                }
+            }
+            Err(e) => {
+                if out.len() > cap {
+                    return Err(DecompressOutcome::Bomb(format!(
+                        "Decompressed `zstd` body exceeds safety limit ({cap} bytes) — potential decompression bomb"
+                    )));
+                }
+                return Err(DecompressOutcome::Invalid(format!(
+                    "Malformed `zstd` Content-Encoding stream ({e}) — fail-closed rejection"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Safely decompress HTTP `Content-Encoding` request bodies (`gzip`, `x-gzip`, `deflate`, `br`, `zstd`,
+/// `identity`, including RFC 9110 comma-separated multi-layer token lists in reverse decode order).
+/// Strictly fail-closed: never returns partially decoded bytes if any layer is unsupported or invalid.
+pub fn decompress_body(req: &RequestContext, max_output_bytes: usize) -> DecompressOutcome {
+    if req.body.is_empty() {
+        return DecompressOutcome::None;
+    }
+
+    let mut tokens: Vec<String> = Vec::new();
+    for (k, v) in &req.headers {
+        if k.eq_ignore_ascii_case("content-encoding") {
+            for part in v.split(',') {
+                let tok = part.trim().to_ascii_lowercase();
+                if !tok.is_empty() {
+                    tokens.push(tok);
+                }
+            }
+        }
+    }
+    if tokens.is_empty() {
+        return DecompressOutcome::None;
+    }
+
+    let active_layers = tokens.iter().filter(|t| t.as_str() != "identity").count();
+    if tokens.len() > 8 || active_layers > MAX_CONTENT_ENCODING_LAYERS {
+        return DecompressOutcome::Bomb(format!(
+            "Excessive Content-Encoding layers ({tokens:?}) — potential decompression bomb"
+        ));
+    }
+    if active_layers == 0 {
+        return DecompressOutcome::None;
+    }
+
+    let cap = max_output_bytes.min(MAX_DECOMPRESS_BYTES);
+    let mut current: Option<Vec<u8>> = None;
+
+    // RFC 9110 §8.4: decode every layer strictly in reverse order; never allow partial decoding.
+    for enc in tokens.iter().rev() {
+        if enc == "identity" {
+            continue;
+        }
+        let src: &[u8] = current.as_deref().unwrap_or(req.body.as_slice());
+        let step_res = match enc.as_str() {
+            "gzip" | "x-gzip" => read_bounded(MultiGzDecoder::new(src), cap, enc),
+            "deflate" => match read_bounded(ZlibDecoder::new(src), cap, enc) {
+                Ok(v) => Ok(v),
+                Err(DecompressOutcome::Bomb(b)) => Err(DecompressOutcome::Bomb(b)),
+                Err(_) => read_bounded(DeflateDecoder::new(src), cap, enc),
+            },
+            "br" => read_bounded(BrotliDecoder::new(src, 4096), cap, enc),
+            "zstd" => decode_zstd_frames(src, cap),
+            other => {
+                return DecompressOutcome::Unsupported(format!(
+                    "Unsupported Content-Encoding `{other}` cannot be inspected — fail-closed rejection"
+                ));
+            }
+        };
+        match step_res {
+            Ok(decoded) => current = Some(decoded),
+            Err(outcome) => return outcome,
+        }
+    }
+
+    match current {
+        Some(buf) => DecompressOutcome::Decoded(buf),
+        None => DecompressOutcome::None,
+    }
+}
+
+/// Legacy Result-shaped wrapper around `decompress_body` for external callers.
 pub fn try_decompress_body(
     req: &RequestContext,
     max_output_bytes: usize,
 ) -> Result<Option<Vec<u8>>, String> {
-    let Some(ce) = req.header("content-encoding") else {
-        return Ok(None);
-    };
-    if req.body.is_empty() {
-        return Ok(None);
-    }
-    let enc = ce.trim().to_ascii_lowercase();
-    let cap = max_output_bytes.min(MAX_DECOMPRESS_BYTES);
-
-    let mut out = Vec::new();
-    let read_res = if enc == "gzip" || enc == "x-gzip" {
-        let dec = GzDecoder::new(req.body.as_slice());
-        dec.take((cap + 1) as u64).read_to_end(&mut out)
-    } else if enc == "deflate" {
-        let dec = DeflateDecoder::new(req.body.as_slice());
-        dec.take((cap + 1) as u64).read_to_end(&mut out)
-    } else {
-        return Ok(None);
-    };
-
-    match read_res {
-        Ok(_) => {
-            if out.len() > cap {
-                Err(format!(
-                    "Decompressed `{enc}` body exceeds safety limit ({cap} bytes) — potential decompression bomb"
-                ))
-            } else {
-                Ok(Some(out))
-            }
-        }
-        Err(_) => Ok(None),
+    match decompress_body(req, max_output_bytes) {
+        DecompressOutcome::None => Ok(None),
+        DecompressOutcome::Decoded(buf) => Ok(Some(buf)),
+        DecompressOutcome::Bomb(msg)
+        | DecompressOutcome::Unsupported(msg)
+        | DecompressOutcome::Invalid(msg) => Err(msg),
     }
 }
 
 /// L0 protocol smuggling, decompression bomb, and structural sanity checks.
 pub fn check_protocol_anomalies(req: &RequestContext, cfg: &ServerConfig) -> Vec<Finding> {
+    let decompressed = decompress_body(req, cfg.max_body_bytes);
+    check_protocol_anomalies_with_decompressed(req, cfg, &decompressed)
+}
+
+/// Single-pass L0 protocol check + field extraction (decompresses `Content-Encoding` at most ONCE).
+pub fn inspect_protocol_and_extract(
+    req: &RequestContext,
+    cfg: &ServerConfig,
+    check_protocol: bool,
+) -> (Vec<Finding>, ExtractionResult) {
+    let decompressed = decompress_body(req, cfg.max_body_bytes);
+    let mut findings = if check_protocol {
+        check_protocol_anomalies_with_decompressed(req, cfg, &decompressed)
+    } else {
+        Vec::new()
+    };
+    let extraction = extract_fields_inner(req, cfg, decompressed);
+    if check_protocol {
+        for f in &extraction.protocol_findings {
+            if !findings.iter().any(|existing| existing.rule_id == f.rule_id) {
+                findings.push(f.clone());
+            }
+        }
+    }
+    (findings, extraction)
+}
+
+fn check_protocol_anomalies_with_decompressed(
+    req: &RequestContext,
+    cfg: &ServerConfig,
+    decompressed: &DecompressOutcome,
+) -> Vec<Finding> {
     let mut findings = Vec::new();
 
     if req.headers.len() > cfg.max_headers {
@@ -201,6 +367,7 @@ pub fn check_protocol_anomalies(req: &RequestContext, cfg: &ServerConfig) -> Vec
 
     let mut content_lengths: Vec<&str> = Vec::new();
     let mut transfer_encodings: Vec<&str> = Vec::new();
+    let mut content_types: Vec<&str> = Vec::new();
 
     for (k, v) in &req.headers {
         let kl = k.to_ascii_lowercase();
@@ -244,6 +411,28 @@ pub fn check_protocol_anomalies(req: &RequestContext, cfg: &ServerConfig) -> Vec
             content_lengths.push(v.trim());
         } else if kl == "transfer-encoding" {
             transfer_encodings.push(v.trim());
+        } else if kl == "content-type" {
+            content_types.push(v.trim());
+        }
+    }
+
+    // Duplicate conflicting Content-Type headers (multipart boundary / parser differential smuggling)
+    if content_types.len() > 1 {
+        let first = content_types[0];
+        if content_types.iter().any(|ct| !ct.eq_ignore_ascii_case(first)) {
+            findings.push(Finding {
+                layer: Layer::L0Protocol,
+                category: "http_smuggling".into(),
+                rule_id: "L0-SMUGGLE-DUP-CT".into(),
+                severity: Severity::High,
+                score: 90,
+                location: "headers.content-type".into(),
+                matched_sample: format!("{:?}", content_types),
+                explanation:
+                    "Conflicting duplicate Content-Type headers detected (parser-differential smuggling)"
+                        .into(),
+                token_trace: Some("parser_diff=dup_content_type".into()),
+            });
         }
     }
 
@@ -320,35 +509,68 @@ pub fn check_protocol_anomalies(req: &RequestContext, cfg: &ServerConfig) -> Vec
         });
     }
 
-    // Decompression bomb guard on Content-Encoding: gzip/deflate
-    if let Err(reason) = try_decompress_body(req, cfg.max_body_bytes) {
-        findings.push(Finding {
-            layer: Layer::L0Protocol,
-            category: "protocol_anomaly".into(),
-            rule_id: "L0-DECOMPRESS-BOMB".into(),
-            severity: Severity::Critical,
-            score: 95,
-            location: "body".into(),
-            matched_sample: truncate(&reason, 100),
-            explanation: reason,
-            token_trace: Some("content_encoding_bomb".into()),
-        });
-    }
+    // Decompression bomb & fail-closed Content-Encoding guard (`gzip`/`deflate`/`br`/`zstd`/multi-layer)
+    let decompressed_body: Option<&[u8]> = match decompressed {
+        DecompressOutcome::None => None,
+        DecompressOutcome::Decoded(buf) => Some(buf.as_slice()),
+        DecompressOutcome::Bomb(reason) => {
+            findings.push(Finding {
+                layer: Layer::L0Protocol,
+                category: "protocol_anomaly".into(),
+                rule_id: "L0-DECOMPRESS-BOMB".into(),
+                severity: Severity::Critical,
+                score: 95,
+                location: "body".into(),
+                matched_sample: truncate(reason, 100),
+                explanation: reason.clone(),
+                token_trace: Some("content_encoding_bomb".into()),
+            });
+            None
+        }
+        DecompressOutcome::Unsupported(reason) => {
+            findings.push(Finding {
+                layer: Layer::L0Protocol,
+                category: "protocol_limit".into(),
+                rule_id: "L0-CONTENT-ENCODING-UNSUPPORTED".into(),
+                severity: Severity::High,
+                score: 85,
+                location: "headers.content-encoding".into(),
+                matched_sample: truncate(reason, 100),
+                explanation: reason.clone(),
+                token_trace: Some("fail_closed=unsupported_encoding".into()),
+            });
+            None
+        }
+        DecompressOutcome::Invalid(reason) => {
+            findings.push(Finding {
+                layer: Layer::L0Protocol,
+                category: "protocol_limit".into(),
+                rule_id: "L0-CONTENT-ENCODING-INVALID".into(),
+                severity: Severity::High,
+                score: 85,
+                location: "body".into(),
+                matched_sample: truncate(reason, 100),
+                explanation: reason.clone(),
+                token_trace: Some("fail_closed=invalid_encoding".into()),
+            });
+            None
+        }
+    };
 
-    // Fast streaming JSON nesting depth guard (O(N), zero allocation)
+    // Fast streaming JSON nesting depth guard (O(N), zero allocation) on BOTH raw and decompressed body
+    let body_for_json_depth: &[u8] = decompressed_body.unwrap_or(req.body.as_slice());
     let is_json = req
         .header("content-type")
         .map(|ct| ct.to_ascii_lowercase().contains("json"))
         .unwrap_or(false)
-        || req
-            .body
+        || body_for_json_depth
             .iter()
             .find(|b| !b.is_ascii_whitespace())
             .map(|b| *b == b'{' || *b == b'[')
             .unwrap_or(false);
 
-    if is_json && !req.body.is_empty() {
-        if let Some(depth) = exceeds_json_depth(&req.body, cfg.max_json_depth) {
+    if is_json && !body_for_json_depth.is_empty() {
+        if let Some(depth) = exceeds_json_depth(body_for_json_depth, cfg.max_json_depth) {
             findings.push(Finding {
                 layer: Layer::L0Protocol,
                 category: "json_dos".into(),
@@ -413,7 +635,7 @@ fn scan_json_duplicate_keys(json_str: &str) -> (Vec<String>, Vec<(String, String
     let mut extra_pairs = Vec::new();
     let mut expect_key_stack: Vec<bool> = Vec::new();
 
-    while i < len && extra_pairs.len() < 32 {
+    while i < len {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
@@ -477,7 +699,7 @@ fn scan_json_duplicate_keys(json_str: &str) -> (Vec<String>, Vec<(String, String
     if !dup_keys.is_empty() {
         let dup_set: HashSet<&str> = dup_keys.iter().map(|s| s.as_str()).collect();
         let mut j = 0usize;
-        while j < len && extra_pairs.len() < 64 {
+        while j < len && extra_pairs.len() <= MAX_JSON_DUP_PAIRS {
             if bytes[j] == b'"' {
                 let Some((key, after_key)) = read_json_string(json_str, j) else {
                     break;
@@ -1287,78 +1509,425 @@ fn is_hex_object_id(s: &str) -> bool {
         && s.bytes().any(|b| b.is_ascii_digit())
 }
 
-/// Headers that are strictly invariant transport/browser metadata — skip unless they carry active attack markers.
-fn is_invariant_transport_header(kl: &str) -> bool {
-    matches!(
-        kl,
-        "content-length"
-            | "connection"
-            | "keep-alive"
-            | "accept-encoding"
-            | "accept-language"
-            | "accept"
-            | "cache-control"
-            | "pragma"
-            | "upgrade-insecure-requests"
-            | "dnt"
-            | "te"
-            | "upgrade"
-            | "if-modified-since"
-            | "if-none-match"
-            | "if-match"
-            | "if-range"
-            | "range"
-            | "etag"
-            | "date"
-            | "expect"
-            | "priority"
-            | "x-client-data"
-            | "x-csrftoken"
-            | "x-csrf-token"
-            | "x-xsrf-token"
-            | "x-canvas-fingerprint"
-            | "x-requested-with"
-            | "sec-fetch-site"
-            | "sec-fetch-mode"
-            | "sec-fetch-dest"
-            | "sec-fetch-user"
-            | "sec-ch-ua"
-            | "sec-ch-ua-mobile"
-            | "sec-ch-ua-platform"
-            | "sec-ch-ua-arch"
-            | "sec-ch-ua-bitness"
-            | "sec-ch-ua-full-version"
-            | "sec-ch-ua-full-version-list"
-            | "sec-ch-ua-model"
-            | "sec-ch-ua-platform-version"
-            | "sec-purpose"
-            | "purpose"
-            | "origin"
-            | "host"
-            | "content-encoding"
-    )
+/// Positive RFC grammar allowlist for strictly benign transport/browser metadata headers.
+/// Instead of maintaining a leaky attack-keyword denylist inside the normalizer, any header value
+/// that deviates even slightly from its exact benign RFC syntax is forwarded to the full L1 engines.
+/// Application-visible / commonly reflected headers (Origin, Host, X-CSRF-Token, X-XSRF-Token,
+/// X-Requested-With, User-Agent, Referer, Authorization, custom headers) always return `false`.
+fn is_strictly_benign_transport_header(kl: &str, v: &str) -> bool {
+    let trimmed = v.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return false;
+    }
+    if trimmed.contains("..")
+        || trimmed.bytes().any(|b| {
+            b < 0x20
+                || b >= 0x7F
+                || matches!(
+                    b,
+                    b'<' | b'>' | b'\'' | b'`' | b'$' | b'{' | b'}' | b'%' | b'\\' | b'|' | b'&' | b'(' | b')' | b'[' | b']'
+                )
+        })
+    {
+        return false;
+    }
+
+    let is_token = |s: &str| -> bool {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'*'))
+    };
+    let is_q_param = |p: &str| -> bool {
+        if let Some(q) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
+            !q.is_empty() && q.len() <= 5 && q.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        } else if let Some(lv) = p.strip_prefix("level=").or_else(|| p.strip_prefix("v=")) {
+            !lv.is_empty() && lv.len() <= 8 && lv.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+        } else {
+            false
+        }
+    };
+
+    match kl {
+        "content-length" => trimmed.bytes().all(|b| b.is_ascii_digit()),
+        "upgrade-insecure-requests" | "dnt" => matches!(trimmed, "0" | "1"),
+        "connection"
+        | "accept-encoding"
+        | "content-encoding"
+        | "sec-fetch-site"
+        | "sec-fetch-mode"
+        | "sec-fetch-dest"
+        | "sec-purpose"
+        | "purpose"
+        | "te"
+        | "upgrade"
+        | "pragma" => trimmed.split(',').all(|item| is_token(item.trim())),
+        "sec-fetch-user" | "sec-ch-ua-mobile" => matches!(trimmed, "?0" | "?1"),
+        "cache-control" | "keep-alive" | "priority" => trimmed.split(',').all(|item| {
+            let t = item.trim();
+            if let Some((k, val)) = t.split_once('=') {
+                is_token(k.trim())
+                    && !val.trim().is_empty()
+                    && val.trim().bytes().all(|b| b.is_ascii_digit())
+            } else {
+                is_token(t)
+            }
+        }),
+        "accept" | "accept-language" => trimmed.split(',').all(|item| {
+            let mut segs = item.trim().split(';');
+            let Some(head) = segs.next() else {
+                return false;
+            };
+            is_token(head.trim()) && segs.all(|p| is_q_param(p.trim()))
+        }),
+        "sec-ch-ua" | "sec-ch-ua-full-version-list" => trimmed.split(',').all(|item| {
+            let mut segs = item.trim().split(';');
+            let Some(brand_raw) = segs.next().map(str::trim) else {
+                return false;
+            };
+            let Some(brand) = brand_raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                return false;
+            };
+            let brand_ok = !brand.is_empty()
+                && brand
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-' | b'.'));
+            brand_ok
+                && segs.all(|p| {
+                    p.trim()
+                        .strip_prefix("v=\"")
+                        .and_then(|s| s.strip_suffix('"'))
+                        .map(|ver| {
+                            !ver.is_empty()
+                                && ver.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+                        })
+                        .unwrap_or(false)
+                })
+        }),
+        "sec-ch-ua-platform"
+        | "sec-ch-ua-arch"
+        | "sec-ch-ua-bitness"
+        | "sec-ch-ua-full-version"
+        | "sec-ch-ua-model"
+        | "sec-ch-ua-platform-version" => {
+            let inner = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(trimmed);
+            !inner.is_empty()
+                && inner.len() <= 64
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'-' | b'_'))
+        }
+        "etag" | "if-none-match" | "if-match" => {
+            trimmed == "*"
+                || trimmed.split(',').all(|item| {
+                    let t = item.trim().strip_prefix("W/").unwrap_or(item.trim());
+                    t.strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .map(|opaque| {
+                            !opaque.is_empty()
+                                && opaque.bytes().all(|b| {
+                                    b.is_ascii_alphanumeric()
+                                        || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+                                })
+                        })
+                        .unwrap_or(false)
+                })
+        }
+        "range" => trimmed
+            .strip_prefix("bytes=")
+            .map(|r| {
+                !r.is_empty()
+                    && r.bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b',' | b' '))
+            })
+            .unwrap_or(false),
+        "date" | "if-modified-since" | "if-range" => {
+            trimmed.len() <= 40
+                && (trimmed.ends_with("GMT") || trimmed.ends_with("UTC"))
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b',' | b':' | b'-'))
+        }
+        "content-type" => {
+            let mut segs = trimmed.split(';');
+            let Some(mime) = segs.next().map(str::trim) else {
+                return false;
+            };
+            let mime_ok = mime
+                .split_once('/')
+                .map(|(a, b)| is_token(a) && is_token(b) && !a.contains('/') && !b.contains('/'))
+                .unwrap_or(false);
+            mime_ok
+                && segs.all(|p| {
+                    let pt = p.trim();
+                    if let Some((pk, pv)) = pt.split_once('=') {
+                        let pkl = pk.trim().to_ascii_lowercase();
+                        let pv_unq = pv
+                            .trim()
+                            .strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                            .unwrap_or(pv.trim());
+                        matches!(pkl.as_str(), "charset" | "boundary" | "version" | "q")
+                            && !pv_unq.is_empty()
+                            && pv_unq.bytes().all(|b| {
+                                b.is_ascii_alphanumeric()
+                                    || matches!(b, b'-' | b'_' | b'.' | b'+' | b'=' | b':')
+                            })
+                    } else {
+                        false
+                    }
+                })
+        }
+        _ => false,
+    }
 }
 
-fn contains_active_header_trigger(v: &str) -> bool {
-    v.contains("${")
-        || v.contains("%{")
-        || v.contains("{{")
-        || v.contains("<!")
-        || v.contains("<script")
-        || v.contains("../")
-        || v.contains("..\\")
-        || v.contains("..;")
-        || v.contains('\'')
-        || v.contains('`')
-        || v.contains("$(")
+fn looks_like_base64_ident(s: &str) -> bool {
+    s.len() >= 12
+        && s.bytes().any(|b| b.is_ascii_uppercase())
+        && s.bytes().any(|b| b.is_ascii_lowercase())
+        && s.bytes().any(|b| b.is_ascii_digit())
 }
 
-/// Extract structured fields across ALL HTTP surfaces and run the Recursive Decode-Parse-Unwrap DAG.
+/// Unified key-safety check across Query, Form, Cookie, JSON, and Multipart field names.
+/// Only strictly plain alphanumeric/`_`/`-`/`.` identifiers (no `..`, non-Base64) skip key inspection.
+fn is_benign_field_key(key: &str, allow_brackets: bool) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && !key.contains("..")
+        && !looks_like_base64_ident(key)
+        && key.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'-' | b'.')
+                || (allow_brackets && matches!(b, b'[' | b']'))
+        })
+}
+
+/// Unified fail-closed extraction budget shared across Query, Cookie, Form, JSON, Multipart & DAG.
+struct ExtractionBudget<'a> {
+    cfg: &'a ServerConfig,
+    findings: Vec<Finding>,
+    dag_added_fields: usize,
+    dag_decoded_bytes: usize,
+}
+
+impl<'a> ExtractionBudget<'a> {
+    fn new(cfg: &'a ServerConfig) -> Self {
+        Self {
+            cfg,
+            findings: Vec::new(),
+            dag_added_fields: 0,
+            dag_decoded_bytes: 0,
+        }
+    }
+
+    fn push_unique(&mut self, finding: Finding) {
+        if !self.findings.iter().any(|f| f.rule_id == finding.rule_id) {
+            self.findings.push(finding);
+        }
+    }
+
+    fn check_limit(
+        &mut self,
+        count: usize,
+        max: usize,
+        rule_id: &str,
+        location: &str,
+        label: &str,
+    ) -> bool {
+        if count <= max {
+            return false;
+        }
+        self.push_unique(Finding {
+            layer: Layer::L0Protocol,
+            category: "protocol_limit".into(),
+            rule_id: rule_id.into(),
+            severity: Severity::High,
+            score: 85,
+            location: location.into(),
+            matched_sample: format!("{label}>{max}"),
+            explanation: format!(
+                "{label} exceeds inspection limit ({max}) — fail-closed rejection"
+            ),
+            token_trace: Some("fail_closed=limit_exceeded".into()),
+        });
+        true
+    }
+
+    fn record_json_depth(&mut self, location: &str) {
+        let max_depth = self.cfg.max_json_depth.max(1);
+        self.push_unique(Finding {
+            layer: Layer::L0Protocol,
+            category: "json_dos".into(),
+            rule_id: "L0-JSON-DEPTH".into(),
+            severity: Severity::High,
+            score: 85,
+            location: location.into(),
+            matched_sample: format!("depth>{max_depth}"),
+            explanation: format!(
+                "JSON nesting depth exceeds limit ({max_depth}) — fail-closed rejection"
+            ),
+            token_trace: Some("fail_closed=json_depth".into()),
+        });
+    }
+
+    fn record_crlf(&mut self, location: &str, sample: &str, explanation: &str) {
+        self.push_unique(Finding {
+            layer: Layer::L0Protocol,
+            category: "http_smuggling".into(),
+            rule_id: "L0-CRLF-INJ".into(),
+            severity: Severity::Critical,
+            score: 95,
+            location: location.into(),
+            matched_sample: truncate(sample, 100),
+            explanation: explanation.into(),
+            token_trace: Some("crlf_injection".into()),
+        });
+    }
+
+    fn dag_exhausted(&mut self, location: &str) -> bool {
+        if self.dag_added_fields < MAX_DAG_NEW_FIELDS
+            && self.dag_decoded_bytes < MAX_DAG_DECODE_BYTES
+        {
+            return false;
+        }
+        self.push_unique(Finding {
+            layer: Layer::L0Protocol,
+            category: "protocol_limit".into(),
+            rule_id: "L0-LIMIT-DAG".into(),
+            severity: Severity::High,
+            score: 85,
+            location: location.into(),
+            matched_sample: format!(
+                "dag_fields={} bytes={}",
+                self.dag_added_fields, self.dag_decoded_bytes
+            ),
+            explanation:
+                "Recursive canonicalization DAG budget exceeded while nested payloads remain — fail-closed rejection"
+                    .into(),
+            token_trace: Some("fail_closed=limit_exceeded".into()),
+        });
+        true
+    }
+}
+
+/// Detect HTTP response splitting / header injection sequences following `\r` or `\n` inside body/text fields,
+/// using RFC 9110 response-header grammar + generic `X-<Token>:` headers (zero FP on normal multiline prose).
+fn has_crlf_header_injection(s: &str) -> bool {
+    if !s.contains('\r') && !s.contains('\n') {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(pos) = lower.find("\r\n\r\n") {
+        let after = lower[pos + 4..].trim_start();
+        if after.starts_with("<script")
+            || after.starts_with("<svg")
+            || after.starts_with("<img")
+            || after.starts_with("<iframe")
+            || after.starts_with("<html")
+            || after.starts_with("<body")
+            || after.starts_with("<!doctype")
+            || after.starts_with("http/1.")
+            || after.starts_with("http/2")
+        {
+            return true;
+        }
+    }
+
+    const RFC_RESPONSE_HEADERS: &[&str] = &[
+        "set-cookie",
+        "location",
+        "content-type",
+        "content-length",
+        "transfer-encoding",
+        "access-control-allow-origin",
+        "access-control-allow-credentials",
+        "access-control-expose-headers",
+        "access-control-allow-methods",
+        "access-control-allow-headers",
+        "content-disposition",
+        "content-security-policy",
+        "strict-transport-security",
+        "cache-control",
+        "refresh",
+        "www-authenticate",
+        "proxy-authenticate",
+        "pragma",
+        "expires",
+        "vary",
+        "link",
+        "server",
+        "host",
+    ];
+
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' || bytes[i] == b'\n' {
+            while i < bytes.len() && (bytes[i] == b'\r' || bytes[i] == b'\n') {
+                i += 1;
+            }
+            let line = lower[i..]
+                .split(['\r', '\n'])
+                .next()
+                .unwrap_or("")
+                .trim_start_matches([' ', '\t']);
+            if line.starts_with("http/1.") || line.starts_with("http/2") {
+                return true;
+            }
+            if let Some((raw_name, raw_val)) = line.split_once(':') {
+                let name = raw_name.trim_end_matches([' ', '\t']);
+                let val = raw_val.trim();
+                if !val.is_empty() && RFC_RESPONSE_HEADERS.contains(&name) {
+                    return true;
+                }
+                // Generic `X-<Header-Token>: <value>` HTTP header injection (excluding prose terms like `x-axis:`)
+                if !val.is_empty()
+                    && name.starts_with("x-")
+                    && name.len() >= 4
+                    && name.len() <= 40
+                    && !matches!(
+                        name,
+                        "x-axis" | "x-ray" | "x-rays" | "x-coord" | "x-coordinate" | "x-value" | "x-pos" | "x-scale"
+                    )
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return true;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Extract structured fields across ALL HTTP surfaces and run the Recursive Decode-Parse-Unwrap DAG
+/// using default protocol limits.
 pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
+    extract_fields_with_limits(req, &ServerConfig::default())
+}
+
+/// Extract structured fields across ALL HTTP surfaces with unified protocol limits (fail-closed on overflow).
+pub fn extract_fields_with_limits(req: &RequestContext, cfg: &ServerConfig) -> ExtractionResult {
+    let decompressed = decompress_body(req, cfg.max_body_bytes);
+    extract_fields_inner(req, cfg, decompressed)
+}
+
+fn extract_fields_inner(
+    req: &RequestContext,
+    cfg: &ServerConfig,
+    decompressed: DecompressOutcome,
+) -> ExtractionResult {
     let canonical_path = canonicalize_path(&req.path);
     let (route_template, extracted_ids) = normalize_route_template(&canonical_path);
     let mut fields = Vec::with_capacity(20);
     let mut differentials = ParserDifferentials::default();
+    let mut budget = ExtractionBudget::new(cfg);
 
     // 1. URI Path + Proxy-Origin path desync differential check
     if !req.path.is_empty() && req.path != "/" {
@@ -1382,22 +1951,29 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
         });
     }
 
-    // 2. Query string: ALL keys (including bare queries with no `=`), full pair when key is abnormal, ALL values, + HPP merged view!
+    // 2. Query string: ALL keys & values up to `cfg.max_query_params` (fail-closed on overflow) + HPP merged views
     if !req.query.is_empty() {
         let mut hpp_groups: HashMap<String, Vec<String>> = HashMap::new();
-        for pair in req.query.split('&').filter(|p| !p.is_empty()).take(200) {
+        let mut query_param_count = 0usize;
+        for pair in req.query.split('&').filter(|p| !p.is_empty()) {
+            query_param_count += 1;
+            if budget.check_limit(
+                query_param_count,
+                cfg.max_query_params,
+                "L0-LIMIT-QUERY",
+                "query",
+                "query_params",
+            ) {
+                break;
+            }
             let (k, v, has_eq) = match pair.split_once('=') {
                 Some((k, v)) => (k, v, true),
                 None => (pair, "", false),
             };
             let norm_k = normalize_value(k, true);
-            let key_is_plain_ident = has_eq
-                && norm_k.normalized.len() <= 40
-                && norm_k.normalized.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'[' | b']')
-                });
-            if !norm_k.normalized.is_empty() && !key_is_plain_ident {
-                // Emit the full `pair` (e.g. `?%3CSVG%20ONLOAD=%26%2397...` isn't sliced in half at `=`!)
+            let key_benign = has_eq && is_benign_field_key(&norm_k.normalized, true);
+            if !norm_k.normalized.is_empty() && !key_benign {
+                // Emit BOTH full `pair` (prevents `=` splitting `<img src=x onerror=...>`) and standalone key
                 let full_pair_norm = if has_eq {
                     normalize_value(pair, true)
                 } else {
@@ -1411,6 +1987,16 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
                     decode_chain: vec!["query_key"],
                     parsed_into_children: false,
                 });
+                if has_eq {
+                    fields.push(ExtractedField {
+                        location: format!("query.key_only({})", truncate(&norm_k.normalized, 32)),
+                        kind: FieldKind::QueryKey,
+                        value: norm_k.clone(),
+                        decode_depth: 0,
+                        decode_chain: vec!["query_key"],
+                        parsed_into_children: false,
+                    });
+                }
             }
             if !v.is_empty() {
                 let norm_v = normalize_value(v, true);
@@ -1431,13 +2017,12 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
             }
         }
 
-        // HPP (HTTP Parameter Pollution) merged views for duplicate keys
         for (key, vals) in hpp_groups {
             if vals.len() >= 2 {
                 differentials.duplicate_query_keys.push(key.clone());
                 let comma_joined = vals.join(",");
                 let space_joined = vals.join(" ");
-                if comma_joined.len() <= 4096 {
+                if comma_joined.len() <= MAX_HPP_JOIN_BYTES {
                     fields.push(ExtractedField {
                         location: format!("query.hpp_comma.{key}"),
                         kind: FieldKind::QueryHppMerged,
@@ -1461,26 +2046,65 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
         }
     }
 
-    // 3. Full HTTP Header Extraction (no 6-header blind spot!)
+    // 3. Full HTTP Header & Cookie Extraction (positive RFC fast-skip only; all other headers inspected)
+    let mut cookie_count = 0usize;
     for (raw_k, raw_v) in &req.headers {
         if raw_v.is_empty() {
             continue;
         }
         let kl = raw_k.to_ascii_lowercase();
         if kl == "cookie" {
-            for pair in raw_v.split(';').take(48) {
-                if let Some((ck, cv)) = pair.trim().split_once('=') {
-                    let cv_t = cv.trim();
-                    if !cv_t.is_empty() {
+            for raw_pair in raw_v.split(';') {
+                let trimmed_pair = raw_pair.trim();
+                if trimmed_pair.is_empty() {
+                    continue;
+                }
+                cookie_count += 1;
+                if budget.check_limit(
+                    cookie_count,
+                    cfg.max_cookies,
+                    "L0-LIMIT-COOKIES",
+                    "headers.cookie",
+                    "cookies",
+                ) {
+                    break;
+                }
+                let (ck, cv, has_eq) = match trimmed_pair.split_once('=') {
+                    Some((k, v)) => (k.trim(), v.trim(), true),
+                    None => (trimmed_pair, "", false),
+                };
+                if !ck.is_empty() {
+                    let norm_ck = normalize_value(ck, false);
+                    if !has_eq || !is_benign_field_key(&norm_ck.normalized, false) {
                         fields.push(ExtractedField {
-                            location: format!("cookie.{}", truncate(ck.trim(), 32)),
+                            location: format!("cookie.name({})", truncate(&norm_ck.normalized, 32)),
                             kind: FieldKind::Cookie,
-                            value: normalize_value(cv_t, false),
+                            value: norm_ck.clone(),
                             decode_depth: 0,
-                            decode_chain: vec!["cookie"],
+                            decode_chain: vec!["cookie_name"],
                             parsed_into_children: false,
                         });
+                        if has_eq {
+                            fields.push(ExtractedField {
+                                location: format!("cookie.pair({})", truncate(&norm_ck.normalized, 32)),
+                                kind: FieldKind::Cookie,
+                                value: normalize_value(trimmed_pair, false),
+                                decode_depth: 0,
+                                decode_chain: vec!["cookie_pair"],
+                                parsed_into_children: false,
+                            });
+                        }
                     }
+                }
+                if !cv.is_empty() {
+                    fields.push(ExtractedField {
+                        location: format!("cookie.{}", truncate(ck, 32)),
+                        kind: FieldKind::Cookie,
+                        value: normalize_value(cv, false),
+                        decode_depth: 0,
+                        decode_chain: vec!["cookie"],
+                        parsed_into_children: false,
+                    });
                 }
             }
             continue;
@@ -1499,63 +2123,68 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
         }
 
         if kl == "authorization" {
-            if let Some(b64_cred) = raw_v.strip_prefix("Basic ").or_else(|| raw_v.strip_prefix("basic ")) {
+            if let Some(b64_cred) = raw_v
+                .strip_prefix("Basic ")
+                .or_else(|| raw_v.strip_prefix("basic "))
+            {
                 if let Some(decoded) = decode_b64_to_printable_utf8(b64_cred.trim()) {
-                    if contains_active_header_trigger(&decoded) {
-                        fields.push(ExtractedField {
-                            location: "header.authorization[basic]".into(),
-                            kind: FieldKind::HeaderStandard,
-                            value: normalize_value(&decoded, false),
-                            decode_depth: 1,
-                            decode_chain: vec!["header", "basic_auth"],
-                            parsed_into_children: false,
-                        });
-                    }
+                    fields.push(ExtractedField {
+                        location: "header.authorization[basic]".into(),
+                        kind: FieldKind::HeaderStandard,
+                        value: normalize_value(&decoded, false),
+                        decode_depth: 1,
+                        decode_chain: vec!["header", "basic_auth"],
+                        parsed_into_children: false,
+                    });
+                } else {
+                    fields.push(ExtractedField {
+                        location: "header.authorization".into(),
+                        kind: FieldKind::HeaderStandard,
+                        value: normalize_value(raw_v, false),
+                        decode_depth: 0,
+                        decode_chain: vec!["header"],
+                        parsed_into_children: false,
+                    });
                 }
-            } else if contains_active_header_trigger(raw_v) {
-                fields.push(ExtractedField {
-                    location: "header.authorization".into(),
-                    kind: FieldKind::HeaderStandard,
-                    value: normalize_value(raw_v, false),
-                    decode_depth: 0,
-                    decode_chain: vec!["header"],
-                    parsed_into_children: false,
-                });
+            } else {
+                let is_compact_bearer = raw_v
+                    .strip_prefix("Bearer ")
+                    .or_else(|| raw_v.strip_prefix("bearer "))
+                    .map(|tok| {
+                        let t = tok.trim();
+                        !t.is_empty()
+                            && t.len() <= 4096
+                            && !t.contains("..")
+                            && t.bytes().all(|b| {
+                                b.is_ascii_alphanumeric()
+                                    || matches!(b, b'.' | b'-' | b'_' | b'~' | b'+' | b'/' | b'=')
+                            })
+                    })
+                    .unwrap_or(false);
+                if !is_compact_bearer {
+                    fields.push(ExtractedField {
+                        location: "header.authorization".into(),
+                        kind: FieldKind::HeaderStandard,
+                        value: normalize_value(raw_v, false),
+                        decode_depth: 0,
+                        decode_chain: vec!["header"],
+                        parsed_into_children: false,
+                    });
+                }
             }
             continue;
         }
 
-        if kl == "content-type" {
-            if contains_active_header_trigger(raw_v) {
-                fields.push(ExtractedField {
-                    location: "header.content-type".into(),
-                    kind: FieldKind::HeaderStandard,
-                    value: normalize_value(raw_v, false),
-                    decode_depth: 0,
-                    decode_chain: vec!["header"],
-                    parsed_into_children: false,
-                });
-            }
-            continue;
-        }
-
-        if is_invariant_transport_header(&kl) {
-            if contains_active_header_trigger(raw_v) {
-                fields.push(ExtractedField {
-                    location: format!("header.{kl}"),
-                    kind: FieldKind::HeaderStandard,
-                    value: normalize_value(raw_v, false),
-                    decode_depth: 0,
-                    decode_chain: vec!["header"],
-                    parsed_into_children: false,
-                });
-            }
+        if is_strictly_benign_transport_header(&kl, raw_v) {
             continue;
         }
 
         let kind = if matches!(
             kl.as_str(),
             "user-agent"
+                | "origin"
+                | "host"
+                | "content-type"
                 | "x-forwarded-for"
                 | "x-forwarded-host"
                 | "x-original-url"
@@ -1577,39 +2206,79 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
         });
     }
 
-    // 4. Body Extraction (with optional Content-Encoding gzip/deflate decompression!)
+    // 4. Body Extraction (reuses the single-pass decompressed body; never runs L1 on failed/partial decoding)
     let mut json_body: Option<Value> = None;
-    let effective_body_owned: Option<Vec<u8>> = match try_decompress_body(req, MAX_DECOMPRESS_BYTES)
-    {
-        Ok(Some(dec)) => {
+    let effective_body_slice: Option<&[u8]> = match &decompressed {
+        DecompressOutcome::None => Some(req.body.as_slice()),
+        DecompressOutcome::Decoded(buf) => {
             differentials.body_decompressed = true;
-            Some(dec)
+            Some(buf.as_slice())
         }
-        _ => None,
+        DecompressOutcome::Bomb(reason) => {
+            budget.push_unique(Finding {
+                layer: Layer::L0Protocol,
+                category: "protocol_anomaly".into(),
+                rule_id: "L0-DECOMPRESS-BOMB".into(),
+                severity: Severity::Critical,
+                score: 95,
+                location: "body".into(),
+                matched_sample: truncate(reason, 100),
+                explanation: reason.clone(),
+                token_trace: Some("content_encoding_bomb".into()),
+            });
+            None
+        }
+        DecompressOutcome::Unsupported(reason) => {
+            budget.push_unique(Finding {
+                layer: Layer::L0Protocol,
+                category: "protocol_limit".into(),
+                rule_id: "L0-CONTENT-ENCODING-UNSUPPORTED".into(),
+                severity: Severity::High,
+                score: 85,
+                location: "headers.content-encoding".into(),
+                matched_sample: truncate(reason, 100),
+                explanation: reason.clone(),
+                token_trace: Some("fail_closed=unsupported_encoding".into()),
+            });
+            None
+        }
+        DecompressOutcome::Invalid(reason) => {
+            budget.push_unique(Finding {
+                layer: Layer::L0Protocol,
+                category: "protocol_limit".into(),
+                rule_id: "L0-CONTENT-ENCODING-INVALID".into(),
+                severity: Severity::High,
+                score: 85,
+                location: "body".into(),
+                matched_sample: truncate(reason, 100),
+                explanation: reason.clone(),
+                token_trace: Some("fail_closed=invalid_encoding".into()),
+            });
+            None
+        }
     };
-    let effective_body: &[u8] = effective_body_owned
-        .as_deref()
-        .unwrap_or(req.body.as_slice());
 
-    // Detect raw binary Java serialization magic (0xAC 0xED 0x00 0x05) even in binary bodies!
-    if effective_body.len() >= 4
-        && effective_body.windows(4).take(64).any(|w| w == [0xAC, 0xED, 0x00, 0x05])
-    {
-        fields.push(ExtractedField {
-            location: "body.binary".into(),
-            kind: FieldKind::RawBody,
-            value: normalize_value("aced0005", false),
-            decode_depth: 0,
-            decode_chain: vec!["body_magic"],
-            parsed_into_children: false,
-        });
-    }
+    if let Some(effective_body) = effective_body_slice {
+        // Detect raw binary Java serialization magic (0xAC 0xED 0x00 0x05) even in binary bodies!
+        if effective_body.len() >= 4
+            && effective_body
+                .windows(4)
+                .take(64)
+                .any(|w| w == [0xAC, 0xED, 0x00, 0x05])
+        {
+            fields.push(ExtractedField {
+                location: "body.binary".into(),
+                kind: FieldKind::RawBody,
+                value: normalize_value("aced0005", false),
+                decode_depth: 0,
+                decode_chain: vec!["body_magic"],
+                parsed_into_children: false,
+            });
+        }
 
-    if !effective_body.is_empty() {
-        let ct = req
-            .header("content-type")
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        if !effective_body.is_empty() {
+        let raw_ct = req.header("content-type").unwrap_or("");
+        let ct = raw_ct.to_ascii_lowercase();
         let body_str: Cow<'_, str> = String::from_utf8_lossy(effective_body);
         let body_trimmed = body_str.trim_start();
 
@@ -1618,20 +2287,24 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
             && !ct.contains("multipart")
             && body_trimmed.contains('=')
             && body_trimmed.contains('&')
-            && body_trimmed.lines().filter(|l| !l.trim().is_empty()).take(4).all(|line| {
-                line.split('&').take(3).all(|p| {
-                    p.split_once('=')
-                        .map(|(k, _)| {
-                            !k.is_empty()
-                                && k.len() <= 48
-                                && k.bytes().all(|b| {
-                                    b.is_ascii_alphanumeric()
-                                        || matches!(b, b'_' | b'-' | b'.' | b'[' | b']')
-                                })
-                        })
-                        .unwrap_or(false)
-                })
-            });
+            && body_trimmed
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .take(4)
+                .all(|line| {
+                    line.split('&').take(3).all(|p| {
+                        p.split_once('=')
+                            .map(|(k, _)| {
+                                !k.is_empty()
+                                    && k.len() <= 48
+                                    && k.bytes().all(|b| {
+                                        b.is_ascii_alphanumeric()
+                                            || matches!(b, b'_' | b'-' | b'.' | b'[' | b']')
+                                    })
+                            })
+                            .unwrap_or(false)
+                    })
+                });
 
         if ct.contains("application/json")
             || ct.contains("+json")
@@ -1641,8 +2314,16 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
             if let Ok(parsed) = serde_json::from_str::<Value>(&body_str) {
                 let (dups, extra_pairs) = scan_json_duplicate_keys(&body_str);
                 if !dups.is_empty() {
+                    budget.check_limit(
+                        extra_pairs.len(),
+                        MAX_JSON_DUP_PAIRS,
+                        "L0-LIMIT-JSON-DUP",
+                        "json.keys",
+                        "duplicate_json_pairs",
+                    );
                     differentials.duplicate_json_keys = dups;
-                    for (idx, (dk, dv)) in extra_pairs.into_iter().enumerate() {
+                    for (idx, (dk, dv)) in extra_pairs.into_iter().take(MAX_JSON_DUP_PAIRS).enumerate()
+                    {
                         if !dv.is_empty() {
                             fields.push(ExtractedField {
                                 location: format!("json.dup.{dk}[{idx}]"),
@@ -1655,7 +2336,18 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
                         }
                     }
                 }
-                extract_json_leaves(&parsed, "json", &mut fields, 0, 0, FieldKind::JsonField, &["json"]);
+                let mut jstate = JsonWalkState::new(cfg.max_json_nodes, cfg.max_json_fields);
+                extract_json_leaves(
+                    &parsed,
+                    "json",
+                    &mut fields,
+                    0,
+                    0,
+                    FieldKind::JsonField,
+                    &["json"],
+                    &mut jstate,
+                    &mut budget,
+                );
                 json_body = Some(parsed);
             } else {
                 fields.push(ExtractedField {
@@ -1668,35 +2360,42 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
                 });
             }
         } else if ct.contains("application/x-www-form-urlencoded") || looks_like_form_kv {
+            if has_crlf_header_injection(&body_str) {
+                budget.record_crlf(
+                    "body.form",
+                    &body_str,
+                    "CRLF header injection detected inside form body",
+                );
+            }
             let mut form_hpp: HashMap<String, Vec<String>> = HashMap::new();
+            let mut form_field_count = 0usize;
             for pair in body_str
                 .split(|c| c == '&' || c == '\n' || c == '\r')
                 .filter(|p| !p.is_empty())
-                .take(200)
             {
+                form_field_count += 1;
+                if budget.check_limit(
+                    form_field_count,
+                    cfg.max_form_fields,
+                    "L0-LIMIT-FORM",
+                    "body.form",
+                    "form_fields",
+                ) {
+                    break;
+                }
                 if let Some((k, v)) = pair.split_once('=') {
                     let nk = normalize_value(k, true);
-                    let fkey_is_plain = nk.normalized.len() <= 40
-                        && nk.normalized.bytes().all(|b| {
-                            b.is_ascii_alphanumeric()
-                                || matches!(b, b'_' | b'-' | b'.' | b'[' | b']')
-                        });
-                    if !nk.normalized.is_empty()
-                        && (!fkey_is_plain
-                            || nk.normalized.contains("#post_render")
-                            || nk.normalized.contains("#pre_render")
-                            || nk.normalized.contains("#lazy_builder")
-                            || nk.normalized.contains("#access_callback")
-                            || nk.normalized.contains("class.module"))
-                    {
-                        let key_val_payload = if nk.normalized.contains("#post_render")
-                            || nk.normalized.contains("#pre_render")
-                            || nk.normalized.contains("#lazy_builder")
-                            || nk.normalized.contains("#access_callback")
-                        {
+                    let fkey_benign = is_benign_field_key(&nk.normalized, true);
+                    let has_framework_key = nk.normalized.contains("#post_render")
+                        || nk.normalized.contains("#pre_render")
+                        || nk.normalized.contains("#lazy_builder")
+                        || nk.normalized.contains("#access_callback")
+                        || nk.normalized.contains("class.module");
+                    if !nk.normalized.is_empty() && (!fkey_benign || has_framework_key) {
+                        let key_val_payload = if has_framework_key {
                             normalize_value(&format!("{}={}", nk.normalized, v), true)
                         } else {
-                            nk.clone()
+                            normalize_value(pair, true)
                         };
                         fields.push(ExtractedField {
                             location: format!("form.key({})", truncate(&nk.normalized, 48)),
@@ -1706,6 +2405,16 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
                             decode_chain: vec!["form_key"],
                             parsed_into_children: false,
                         });
+                        if !fkey_benign {
+                            fields.push(ExtractedField {
+                                location: format!("form.key_only({})", truncate(&nk.normalized, 48)),
+                                kind: FieldKind::FormField,
+                                value: nk.clone(),
+                                decode_depth: 0,
+                                decode_chain: vec!["form_key"],
+                                parsed_into_children: false,
+                            });
+                        }
                     }
                     if !v.is_empty() {
                         let nv = normalize_value(v, true);
@@ -1736,7 +2445,7 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
             for (k, vals) in form_hpp {
                 if vals.len() >= 2 {
                     let joined = vals.join(",");
-                    if joined.len() <= 4096 {
+                    if joined.len() <= MAX_HPP_JOIN_BYTES {
                         fields.push(ExtractedField {
                             location: format!("form.hpp.{k}"),
                             kind: FieldKind::QueryHppMerged,
@@ -1749,10 +2458,20 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
                 }
             }
         } else if ct.contains("multipart/form-data")
-            || (body_trimmed.starts_with("--") && body_str.chars().take(512).collect::<String>().to_ascii_lowercase().contains("content-disposition:"))
+            || (body_trimmed.starts_with("--")
+                && body_str
+                    .chars()
+                    .take(512)
+                    .collect::<String>()
+                    .to_ascii_lowercase()
+                    .contains("content-disposition:"))
         {
-            extract_multipart_fields(&body_str, &ct, &mut fields);
-        } else if ct.contains("xml") || body_trimmed.starts_with("<?xml") || body_trimmed.starts_with("<!DOCTYPE") || body_trimmed.starts_with("<!doctype") {
+            extract_multipart_fields(&body_str, raw_ct, &mut fields, &mut budget);
+        } else if ct.contains("xml")
+            || body_trimmed.starts_with("<?xml")
+            || body_trimmed.starts_with("<!DOCTYPE")
+            || body_trimmed.starts_with("<!doctype")
+        {
             fields.push(ExtractedField {
                 location: "body.xml".into(),
                 kind: FieldKind::XmlBody,
@@ -1761,36 +2480,27 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
                 decode_chain: vec!["xml"],
                 parsed_into_children: false,
             });
+        } else if !looks_actually_binary_bytes(effective_body) {
+            // Never skip inspection based on client-declared Content-Type; inspect actual payload bytes!
+            fields.push(ExtractedField {
+                location: "body.raw".into(),
+                kind: FieldKind::RawBody,
+                value: normalize_value(&body_str, false),
+                decode_depth: 0,
+                decode_chain: vec!["body"],
+                parsed_into_children: false,
+            });
         } else {
-            let is_binary_ct = ct.contains("octet-stream")
-                || ct.contains("protobuf")
-                || ct.contains("image/")
-                || ct.contains("video/")
-                || ct.contains("audio/")
-                || ct.contains("gzip")
-                || ct.contains("font/");
-            let non_printable_bytes = effective_body
-                .iter()
-                .take(512)
-                .filter(|&&b| b < 0x09 || (b > 0x0D && b < 0x20))
-                .count();
-            let sample_len = effective_body.len().min(512).max(1);
-            let looks_binary = is_binary_ct || (non_printable_bytes * 100 / sample_len) > 15;
-            if !looks_binary {
-                fields.push(ExtractedField {
-                    location: "body.raw".into(),
-                    kind: FieldKind::RawBody,
-                    value: normalize_value(&body_str, false),
-                    decode_depth: 0,
-                    decode_chain: vec!["body"],
-                    parsed_into_children: false,
-                });
-            }
+            extract_binary_printable_runs(effective_body, "body.binary", &mut fields, &mut budget);
+        }
         }
     }
 
     // 5. Recursive Decode-Parse-Unwrap DAG (BFS over extracted fields)
-    run_canonicalization_dag(&mut fields);
+    run_canonicalization_dag(&mut fields, &mut budget);
+
+    // 6. L0 Decoded CRLF Injection Check across path, query, cookies, headers, filenames & body fields
+    check_extracted_crlf(&fields, &mut budget);
 
     ExtractionResult {
         canonical_path,
@@ -1799,17 +2509,213 @@ pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
         fields,
         json_body,
         differentials,
+        protocol_findings: budget.findings,
     }
 }
 
-fn run_canonicalization_dag(fields: &mut Vec<ExtractedField>) {
-    let mut queue: VecDeque<usize> = (0..fields.len()).collect();
-    let mut total_decoded_bytes: usize = 0;
+fn check_extracted_crlf(fields: &[ExtractedField], budget: &mut ExtractionBudget<'_>) {
+    for field in fields {
+        let norm = &field.value.normalized;
+        if !norm.contains('\r') && !norm.contains('\n') {
+            continue;
+        }
+        let hit = match field.kind {
+            FieldKind::UriPath | FieldKind::MultipartFilename => true,
+            FieldKind::QueryKey
+            | FieldKind::QueryVal
+            | FieldKind::QueryHppMerged
+            | FieldKind::Cookie
+            | FieldKind::HeaderStandard
+            | FieldKind::HeaderCustom
+            | FieldKind::HeaderReferer => {
+                norm.contains("\r\n") || has_crlf_header_injection(norm)
+            }
+            FieldKind::FormField
+            | FieldKind::JsonField
+            | FieldKind::XmlBody
+            | FieldKind::MultipartText
+            | FieldKind::MultipartPolyglot
+            | FieldKind::RawBody
+            | FieldKind::DecodedNested => has_crlf_header_injection(norm),
+        };
+        if hit {
+            budget.record_crlf(
+                &field.location,
+                norm,
+                "Decoded CRLF header injection / response splitting sequence detected",
+            );
+            return;
+        }
+    }
+}
 
-    while let Some(idx) = queue.pop_front() {
-        if fields.len() >= MAX_DAG_FIELDS || total_decoded_bytes >= MAX_DAG_DECODE_BYTES {
+fn looks_actually_binary_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let check_slice = |s: &[u8]| -> (usize, usize) {
+        let mut bad = 0usize;
+        for &b in s {
+            if b < 0x09 || (b > 0x0D && b < 0x20) || b == 0x7F {
+                bad += 1;
+            }
+        }
+        if std::str::from_utf8(s).is_err() {
+            let lossy = String::from_utf8_lossy(s);
+            bad += lossy.chars().filter(|&c| c == '\u{FFFD}').count();
+        }
+        (bad, s.len())
+    };
+    let (head_bad, head_len) = check_slice(&bytes[..bytes.len().min(1024)]);
+    let (tail_bad, tail_len) = if bytes.len() > 1024 {
+        check_slice(&bytes[bytes.len() - 1024..])
+    } else {
+        (0, 0)
+    };
+    let total_bad = head_bad + tail_bad;
+    let total_len = (head_len + tail_len).max(1);
+    (total_bad * 100 / total_len) > 15
+}
+
+fn looks_actually_binary_str(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut bad = 0usize;
+    let mut sampled = 0usize;
+    for ch in s.chars().take(1024) {
+        sampled += 1;
+        let cp = ch as u32;
+        if ch == '\u{FFFD}' || cp < 0x09 || (cp > 0x0D && cp < 0x20) || cp == 0x7F {
+            bad += 1;
+        }
+    }
+    if s.len() > 2048 {
+        let mut tail_start = s.len().saturating_sub(1024);
+        while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        for ch in s[tail_start..].chars() {
+            sampled += 1;
+            let cp = ch as u32;
+            if ch == '\u{FFFD}' || cp < 0x09 || (cp > 0x0D && cp < 0x20) || cp == 0x7F {
+                bad += 1;
+            }
+        }
+    }
+    (bad * 100 / sampled.max(1)) > 15
+}
+
+/// Content-driven printable string extractor for genuinely binary payloads (top-level or multipart).
+/// Scans the ENTIRE binary stream (no blind middle gap, no hardcoded mini-WAF signature list) to lift
+/// embedded ASCII/text spans directly into the real L1 semantic engines; fails closed if flooded.
+fn extract_binary_printable_runs(
+    bytes: &[u8],
+    location_prefix: &str,
+    out: &mut Vec<ExtractedField>,
+    budget: &mut ExtractionBudget<'_>,
+) {
+    let is_printable =
+        |b: u8| (0x20..=0x7E).contains(&b) || matches!(b, b'\t' | b'\r' | b'\n' | 0x0B | 0x0C);
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut emitted_runs = 0usize;
+    let mut emitted_bytes = 0usize;
+
+    while i < len {
+        if !is_printable(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < len && is_printable(bytes[i]) {
+            i += 1;
+        }
+        let end = i;
+        let Ok(raw_run) = std::str::from_utf8(&bytes[start..end]) else {
+            continue;
+        };
+        let run = raw_run.trim();
+        if run.len() < 5 {
+            continue;
+        }
+
+        let at_boundary = start == 0 || end == len;
+        let padded_before = start >= 4
+            && bytes[start - 4..start]
+                .iter()
+                .all(|&b| b == bytes[start - 1]);
+        let padded_after = end + 4 <= len
+            && bytes[end..end + 4].iter().all(|&b| b == bytes[end]);
+        let has_structural_syntax = run.contains("<?")
+            || run.contains("<%")
+            || run.contains("<#")
+            || run.contains("{{")
+            || run.contains("${")
+            || run.contains("$(")
+            || run.contains("$'")
+            || run.contains("<script")
+            || run.contains("<svg")
+            || run.contains("<img")
+            || run.contains("<iframe")
+            || run.to_ascii_lowercase().contains("{php}");
+        let has_metachar = run.bytes().any(|b| {
+            matches!(
+                b,
+                b'\'' | b'"' | b'<' | b'>' | b';' | b'|' | b'&' | b'$' | b'`' | b'(' | b')' | b'{' | b'}' | b'/' | b'=' | b'?'
+            )
+        });
+        if !has_metachar {
+            continue;
+        }
+
+        let min_len = if at_boundary || has_structural_syntax || padded_before || padded_after {
+            5
+        } else {
+            8
+        };
+        if run.len() < min_len {
+            continue;
+        }
+
+        emitted_runs += 1;
+        if budget.check_limit(
+            emitted_runs,
+            MAX_BINARY_EXTRACTED_RUNS,
+            "L0-LIMIT-BINARY",
+            location_prefix,
+            "binary_printable_runs",
+        ) {
             break;
         }
+
+        let take_len = run.len().min(4096);
+        emitted_bytes += take_len;
+        if budget.check_limit(
+            emitted_bytes,
+            MAX_BINARY_EXTRACTED_BYTES,
+            "L0-LIMIT-BINARY",
+            location_prefix,
+            "binary_printable_bytes",
+        ) {
+            break;
+        }
+
+        out.push(ExtractedField {
+            location: format!("{location_prefix}.strings[{emitted_runs}]"),
+            kind: FieldKind::MultipartPolyglot,
+            value: normalize_value(&run[..take_len], false),
+            decode_depth: 0,
+            decode_chain: vec!["binary", "strings"],
+            parsed_into_children: false,
+        });
+    }
+}
+
+fn run_canonicalization_dag(fields: &mut Vec<ExtractedField>, budget: &mut ExtractionBudget<'_>) {
+    let mut queue: VecDeque<usize> = (0..fields.len()).collect();
+
+    'dag: while let Some(idx) = queue.pop_front() {
         let depth = fields[idx].decode_depth;
         if depth >= MAX_DAG_DEPTH {
             continue;
@@ -1824,7 +2730,6 @@ fn run_canonicalization_dag(fields: &mut Vec<ExtractedField>) {
         let had_null = fields[idx].value.had_null_byte;
 
         // A. Embedded JSON inside any string field (try raw BEFORE \u0022 unescaping, then normalized!)
-        // Note: also handle URL-decoded query JSON with leading `?` (e.g. `?{"projectid":...}`)
         if !fields[idx].parsed_into_children {
             let try_parse = |s: &str| -> Option<Value> {
                 let t = s.trim().strip_prefix('?').unwrap_or(s.trim()).trim();
@@ -1839,9 +2744,17 @@ fn run_canonicalization_dag(fields: &mut Vec<ExtractedField>) {
             };
             let json_candidate = try_parse(&raw_text).or_else(|| try_parse(&norm_text));
             if let Some(parsed) = json_candidate {
+                if budget.dag_exhausted(&loc) {
+                    break 'dag;
+                }
                 let before = fields.len();
                 let mut next_chain = chain.clone();
                 next_chain.push("json");
+                let remaining_dag = MAX_DAG_NEW_FIELDS - budget.dag_added_fields;
+                let mut jstate = JsonWalkState::new(
+                    budget.cfg.max_json_nodes,
+                    remaining_dag.min(budget.cfg.max_json_fields),
+                );
                 extract_json_leaves(
                     &parsed,
                     &format!("{loc}[json]"),
@@ -1850,27 +2763,33 @@ fn run_canonicalization_dag(fields: &mut Vec<ExtractedField>) {
                     depth + 1,
                     FieldKind::DecodedNested,
                     &next_chain,
+                    &mut jstate,
+                    budget,
                 );
                 if fields.len() > before {
-                    // Mark container as parsed so L1 inspects its clean leaves instead of raw JSON quotes!
                     fields[idx].parsed_into_children = true;
+                    budget.dag_added_fields += fields.len() - before;
                     for new_i in before..fields.len() {
-                        total_decoded_bytes += fields[new_i].value.normalized.len();
+                        budget.dag_decoded_bytes += fields[new_i].value.normalized.len();
                         queue.push_back(new_i);
                     }
                 }
             }
         }
 
-        // B. Null-byte-as-space variant (catches `AND\x001=1` -> `AND 1=1` in addition to null-stripped `s\0cript`!)
-        if had_null && !fields[idx].parsed_into_children && !chain.ends_with(&["null_ws"]) && fields.len() < MAX_DAG_FIELDS {
+        // B. Null-byte-as-space variant (catches `AND\x001=1` -> `AND 1=1`)
+        if had_null && !fields[idx].parsed_into_children && !chain.ends_with(&["null_ws"]) {
+            if budget.dag_exhausted(&loc) {
+                break 'dag;
+            }
             let raw_url_dec = url_decode_lossy(&raw_text, false);
             let spaced = raw_url_dec.replace('\0', " ");
             if spaced != norm_text {
                 let mut next_chain = chain.clone();
                 next_chain.push("null_ws");
                 let norm_sp = normalize_value(&spaced, false);
-                total_decoded_bytes += norm_sp.normalized.len();
+                budget.dag_decoded_bytes += norm_sp.normalized.len();
+                budget.dag_added_fields += 1;
                 fields.push(ExtractedField {
                     location: format!("{loc}[null_ws]"),
                     kind: FieldKind::DecodedNested,
@@ -1884,11 +2803,15 @@ fn run_canonicalization_dag(fields: &mut Vec<ExtractedField>) {
         }
 
         // C. Hidden Unicode Tag smuggling payload -> enqueue into DAG
-        if !hidden_tags.is_empty() && fields.len() < MAX_DAG_FIELDS {
+        if !hidden_tags.is_empty() {
+            if budget.dag_exhausted(&loc) {
+                break 'dag;
+            }
             let mut next_chain = chain.clone();
             next_chain.push("unicode_tags");
             let norm_hidden = normalize_value(&hidden_tags, false);
-            total_decoded_bytes += norm_hidden.normalized.len();
+            budget.dag_decoded_bytes += norm_hidden.normalized.len();
+            budget.dag_added_fields += 1;
             fields.push(ExtractedField {
                 location: format!("{loc}[unicode_tags]"),
                 kind: FieldKind::DecodedNested,
@@ -1900,16 +2823,17 @@ fn run_canonicalization_dag(fields: &mut Vec<ExtractedField>) {
             queue.push_back(fields.len() - 1);
         }
 
-        // D. Decoded Base64 segments -> normalize escapes (\uXXXX / \xXX / URL / HTML5) & re-enqueue!
+        // D. Decoded Base64 segments -> normalize escapes & re-enqueue!
         for (b_idx, b64_plain) in b64_segs.into_iter().enumerate() {
-            if fields.len() >= MAX_DAG_FIELDS || total_decoded_bytes >= MAX_DAG_DECODE_BYTES {
-                break;
+            if budget.dag_exhausted(&loc) {
+                break 'dag;
             }
             if b64_plain.len() > MAX_B64_TOKEN_LEN {
                 continue;
             }
             let inner_norm = normalize_value(&b64_plain, false);
-            total_decoded_bytes += inner_norm.normalized.len();
+            budget.dag_decoded_bytes += inner_norm.normalized.len();
+            budget.dag_added_fields += 1;
             let mut next_chain = chain.clone();
             next_chain.push("base64");
             let b64_loc = format!("{loc}[base64#{b_idx}]");
@@ -1926,6 +2850,42 @@ fn run_canonicalization_dag(fields: &mut Vec<ExtractedField>) {
     }
 }
 
+struct JsonWalkState {
+    max_nodes: usize,
+    max_fields: usize,
+    nodes_visited: usize,
+    fields_extracted: usize,
+    aborted: bool,
+}
+
+impl JsonWalkState {
+    fn new(max_nodes: usize, max_fields: usize) -> Self {
+        Self {
+            max_nodes,
+            max_fields,
+            nodes_visited: 0,
+            fields_extracted: 0,
+            aborted: false,
+        }
+    }
+
+    fn consume_field(&mut self, location: &str, budget: &mut ExtractionBudget<'_>) -> bool {
+        self.fields_extracted += 1;
+        if budget.check_limit(
+            self.fields_extracted,
+            self.max_fields,
+            "L0-LIMIT-JSON",
+            location,
+            "json_fields",
+        ) {
+            self.aborted = true;
+            return false;
+        }
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_json_leaves(
     val: &Value,
     prefix: &str,
@@ -1934,12 +2894,33 @@ fn extract_json_leaves(
     dag_depth: u8,
     kind: FieldKind,
     chain: &[&'static str],
+    state: &mut JsonWalkState,
+    budget: &mut ExtractionBudget<'_>,
 ) {
-    if json_depth > 24 || out.len() >= MAX_DAG_FIELDS {
+    if state.aborted {
+        return;
+    }
+    if json_depth > budget.cfg.max_json_depth.max(1) {
+        budget.record_json_depth(prefix);
+        state.aborted = true;
+        return;
+    }
+    state.nodes_visited += 1;
+    if budget.check_limit(
+        state.nodes_visited,
+        state.max_nodes,
+        "L0-LIMIT-JSON",
+        prefix,
+        "json_nodes",
+    ) {
+        state.aborted = true;
         return;
     }
     match val {
         Value::String(s) if !s.is_empty() => {
+            if !state.consume_field(prefix, budget) {
+                return;
+            }
             out.push(ExtractedField {
                 location: prefix.to_string(),
                 kind,
@@ -1951,11 +2932,14 @@ fn extract_json_leaves(
         }
         Value::Object(map) => {
             for (k, v) in map {
-                if out.len() >= MAX_DAG_FIELDS {
+                if state.aborted {
                     break;
                 }
                 if k == "@type" {
                     if let Value::String(cls) = v {
+                        if !state.consume_field(prefix, budget) {
+                            break;
+                        }
                         out.push(ExtractedField {
                             location: format!("{prefix}.@type"),
                             kind,
@@ -1971,6 +2955,9 @@ fn extract_json_leaves(
                     k.as_str(),
                     "$ne" | "$gt" | "$gte" | "$lt" | "$lte" | "$regex" | "$where" | "$nin" | "$exists"
                 ) {
+                    if !state.consume_field(prefix, budget) {
+                        break;
+                    }
                     out.push(ExtractedField {
                         location: format!("{prefix}.{k}"),
                         kind,
@@ -1980,8 +2967,10 @@ fn extract_json_leaves(
                         parsed_into_children: false,
                     });
                 }
-                // Inspect abnormal JSON keys containing active injection syntax
-                if k.len() > 2 && (k.contains('\'') || k.contains('<') || k.contains("${") || k.contains("%{") || k.contains("../")) {
+                if !is_benign_field_key(k, false) {
+                    if !state.consume_field(prefix, budget) {
+                        break;
+                    }
                     out.push(ExtractedField {
                         location: format!("{prefix}.key({})", truncate(k, 24)),
                         kind,
@@ -1992,34 +2981,121 @@ fn extract_json_leaves(
                     });
                 }
                 let next_prefix = format!("{prefix}.{k}");
-                extract_json_leaves(v, &next_prefix, out, json_depth + 1, dag_depth, kind, chain);
+                extract_json_leaves(
+                    v,
+                    &next_prefix,
+                    out,
+                    json_depth + 1,
+                    dag_depth,
+                    kind,
+                    chain,
+                    state,
+                    budget,
+                );
             }
         }
         Value::Array(arr) => {
-            for (idx, item) in arr.iter().enumerate().take(128) {
-                if out.len() >= MAX_DAG_FIELDS {
+            for (idx, item) in arr.iter().enumerate() {
+                if state.aborted {
                     break;
                 }
                 let next_prefix = format!("{prefix}[{idx}]");
-                extract_json_leaves(item, &next_prefix, out, json_depth + 1, dag_depth, kind, chain);
+                extract_json_leaves(
+                    item,
+                    &next_prefix,
+                    out,
+                    json_depth + 1,
+                    dag_depth,
+                    kind,
+                    chain,
+                    state,
+                    budget,
+                );
             }
         }
         _ => {}
     }
 }
 
-fn extract_multipart_fields(body: &str, content_type: &str, out: &mut Vec<ExtractedField>) {
-    let header_boundary = content_type
+/// Parse quote-aware `;`-separated parameters from a `Content-Disposition` header line
+/// without letting `filename="..."` collide with `name="..."`.
+fn parse_content_disposition_params(line: &str) -> Vec<(String, String)> {
+    let mut params = Vec::new();
+    let Some((_, rest)) = line.split_once(':') else {
+        return params;
+    };
+    let bytes = rest.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && (bytes[i] == b';' || bytes[i].is_ascii_whitespace()) {
+            i += 1;
+        }
+        let k_start = i;
+        while i < len && bytes[i] != b'=' && bytes[i] != b';' {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b';' {
+            continue;
+        }
+        let key = rest[k_start..i].trim().to_ascii_lowercase();
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            let mut v = String::new();
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    v.push(bytes[i + 1] as char);
+                    i += 2;
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                } else {
+                    let ch = rest[i..].chars().next().unwrap();
+                    v.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            while i < len && bytes[i] != b';' {
+                i += 1;
+            }
+            v
+        } else {
+            let v_start = i;
+            while i < len && bytes[i] != b';' {
+                i += 1;
+            }
+            rest[v_start..i].trim().to_string()
+        };
+        if !key.is_empty() {
+            params.push((key, val));
+        }
+    }
+    params
+}
+
+fn extract_multipart_fields(
+    body: &str,
+    raw_content_type: &str,
+    out: &mut Vec<ExtractedField>,
+    budget: &mut ExtractionBudget<'_>,
+) {
+    let header_boundary = raw_content_type
         .split(';')
         .find_map(|p| {
             let trimmed = p.trim();
-            trimmed
-                .strip_prefix("boundary=")
-                .map(|b| b.trim_matches('"').to_string())
+            if trimmed.len() > 9 && trimmed[..9].eq_ignore_ascii_case("boundary=") {
+                Some(trimmed[9..].trim().trim_matches('"').to_string())
+            } else {
+                None
+            }
         })
         .unwrap_or_default();
 
-    // Fallback: infer boundary from leading `--<boundary>` line when Content-Type omitted/mangled!
     let boundary = if !header_boundary.is_empty() {
         header_boundary
     } else {
@@ -2036,8 +3112,19 @@ fn extract_multipart_fields(body: &str, content_type: &str, out: &mut Vec<Extrac
     }
 
     let delimiter = format!("--{boundary}");
-    for part in body.split(&delimiter).skip(1).take(64) {
-        if part.starts_with("--") || out.len() >= MAX_DAG_FIELDS {
+    let mut part_count = 0usize;
+    for part in body.split(&delimiter).skip(1) {
+        if part.starts_with("--") {
+            break;
+        }
+        part_count += 1;
+        if budget.check_limit(
+            part_count,
+            budget.cfg.max_multipart_parts,
+            "L0-LIMIT-MULTIPART",
+            "body.multipart",
+            "multipart_parts",
+        ) {
             break;
         }
         let split = part.split_once("\r\n\r\n").or_else(|| part.split_once("\n\n"));
@@ -2045,62 +3132,84 @@ fn extract_multipart_fields(body: &str, content_type: &str, out: &mut Vec<Extrac
             continue;
         };
         let mut field_name = "part".to_string();
-        let mut is_binary = false;
         for line in headers.lines() {
             let lower = line.to_ascii_lowercase();
-            if lower.contains("content-type:")
-                && (lower.contains("image/")
-                    || lower.contains("application/octet-stream")
-                    || lower.contains("video/")
-                    || lower.contains("audio/"))
-            {
-                is_binary = true;
-            }
-            if let Some(pos) = line.find("name=\"") {
-                if let Some(end) = line[pos + 6..].find('"') {
-                    field_name = line[pos + 6..pos + 6 + end].to_string();
-                }
-            }
-            if let Some(pos) = line.find("filename=\"") {
-                if let Some(end) = line[pos + 10..].find('"') {
-                    let filename = &line[pos + 10..pos + 10 + end];
-                    out.push(ExtractedField {
-                        location: format!("multipart.filename.{field_name}"),
-                        kind: FieldKind::MultipartFilename,
-                        value: normalize_value(filename, false),
-                        decode_depth: 0,
-                        decode_chain: vec!["multipart"],
-                        parsed_into_children: false,
-                    });
-                }
-            }
-            // RFC 2231 / RFC 5987 `filename*=UTF-8''...` bypass defense!
-            if let Some(pos) = lower.find("filename*=") {
-                let raw_ext = line[pos + 10..]
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_matches('"');
-                let decoded_fn = raw_ext
-                    .rsplit_once("''")
-                    .map(|(_, r)| r)
-                    .unwrap_or(raw_ext);
-                if !decoded_fn.is_empty() {
-                    out.push(ExtractedField {
-                        location: format!("multipart.filename_ext.{field_name}"),
-                        kind: FieldKind::MultipartFilename,
-                        value: normalize_value(decoded_fn, false),
-                        decode_depth: 0,
-                        decode_chain: vec!["multipart", "rfc2231"],
-                        parsed_into_children: false,
-                    });
+            if lower.trim_start().starts_with("content-disposition:") {
+                for (pk, pv) in parse_content_disposition_params(line) {
+                    match pk.as_str() {
+                        "name" => {
+                            if !pv.is_empty() {
+                                field_name = pv.clone();
+                                if !is_benign_field_key(&pv, false) {
+                                    out.push(ExtractedField {
+                                        location: format!(
+                                            "multipart.name({})",
+                                            truncate(&pv, 32)
+                                        ),
+                                        kind: FieldKind::MultipartText,
+                                        value: normalize_value(&pv, false),
+                                        decode_depth: 0,
+                                        decode_chain: vec!["multipart", "name"],
+                                        parsed_into_children: false,
+                                    });
+                                }
+                            }
+                        }
+                        "name*" => {
+                            let decoded_name =
+                                pv.rsplit_once("''").map(|(_, r)| r).unwrap_or(&pv);
+                            if !decoded_name.is_empty() {
+                                field_name = decoded_name.to_string();
+                                out.push(ExtractedField {
+                                    location: format!(
+                                        "multipart.name_ext({})",
+                                        truncate(decoded_name, 32)
+                                    ),
+                                    kind: FieldKind::MultipartText,
+                                    value: normalize_value(decoded_name, false),
+                                    decode_depth: 0,
+                                    decode_chain: vec!["multipart", "rfc2231"],
+                                    parsed_into_children: false,
+                                });
+                            }
+                        }
+                        "filename" => {
+                            if !pv.is_empty() {
+                                out.push(ExtractedField {
+                                    location: format!("multipart.filename.{field_name}"),
+                                    kind: FieldKind::MultipartFilename,
+                                    value: normalize_value(&pv, false),
+                                    decode_depth: 0,
+                                    decode_chain: vec!["multipart"],
+                                    parsed_into_children: false,
+                                });
+                            }
+                        }
+                        "filename*" => {
+                            let decoded_fn =
+                                pv.rsplit_once("''").map(|(_, r)| r).unwrap_or(&pv);
+                            if !decoded_fn.is_empty() {
+                                out.push(ExtractedField {
+                                    location: format!("multipart.filename_ext.{field_name}"),
+                                    kind: FieldKind::MultipartFilename,
+                                    value: normalize_value(decoded_fn, false),
+                                    decode_depth: 0,
+                                    decode_chain: vec!["multipart", "rfc2231"],
+                                    parsed_into_children: false,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
         let trimmed = content.trim_end_matches(&['\r', '\n'][..]);
-        if !is_binary {
-            if !trimmed.is_empty() && trimmed.len() <= 131_072 {
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !looks_actually_binary_str(trimmed) {
+            if trimmed.len() <= MAX_MULTIPART_FIELD_BYTES {
                 out.push(ExtractedField {
                     location: format!("multipart.{field_name}"),
                     kind: FieldKind::MultipartText,
@@ -2109,46 +3218,46 @@ fn extract_multipart_fields(body: &str, content_type: &str, out: &mut Vec<Extrac
                     decode_chain: vec!["multipart"],
                     parsed_into_children: false,
                 });
-            }
-        } else if !trimmed.is_empty() {
-            // Full-stream polyglot scan up to 64KB (defeats >1KB binary header padding bypass!)
-            let scan_limit = trimmed.len().min(65_536);
-            let mut slice_end = scan_limit;
-            while slice_end > 0 && !trimmed.is_char_boundary(slice_end) {
-                slice_end -= 1;
-            }
-            let scan_slice = &trimmed[..slice_end];
-            let lower_scan = scan_slice.to_ascii_lowercase();
-            for marker in [
-                "<?php",
-                "<?=",
-                "<script",
-                "<svg",
-                "<%eval",
-                "<%=",
-                "runtime.getruntime",
-                "eval($_",
-            ] {
-                if let Some(pos) = lower_scan.find(marker) {
-                    let mut end = (pos + 1024).min(scan_slice.len());
-                    while end > pos && !scan_slice.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    let mut start = pos;
-                    while start > 0 && !scan_slice.is_char_boundary(start) {
-                        start -= 1;
-                    }
-                    out.push(ExtractedField {
-                        location: format!("multipart.polyglot.{field_name}"),
-                        kind: FieldKind::MultipartPolyglot,
-                        value: normalize_value(&scan_slice[start..end], false),
-                        decode_depth: 0,
-                        decode_chain: vec!["multipart", "polyglot"],
-                        parsed_into_children: false,
-                    });
-                    break;
+            } else {
+                budget.check_limit(
+                    trimmed.len(),
+                    MAX_MULTIPART_FIELD_BYTES,
+                    "L0-LIMIT-MULTIPART-FIELD",
+                    &format!("multipart.{field_name}"),
+                    "multipart_field_bytes",
+                );
+                let mut head_end = 65_536.min(trimmed.len());
+                while head_end > 0 && !trimmed.is_char_boundary(head_end) {
+                    head_end -= 1;
                 }
+                let mut tail_start = trimmed.len().saturating_sub(65_536);
+                while tail_start < trimmed.len() && !trimmed.is_char_boundary(tail_start) {
+                    tail_start += 1;
+                }
+                out.push(ExtractedField {
+                    location: format!("multipart.{field_name}[head]"),
+                    kind: FieldKind::MultipartText,
+                    value: normalize_value(&trimmed[..head_end], false),
+                    decode_depth: 0,
+                    decode_chain: vec!["multipart"],
+                    parsed_into_children: false,
+                });
+                out.push(ExtractedField {
+                    location: format!("multipart.{field_name}[tail]"),
+                    kind: FieldKind::MultipartText,
+                    value: normalize_value(&trimmed[tail_start..], false),
+                    decode_depth: 0,
+                    decode_chain: vec!["multipart"],
+                    parsed_into_children: false,
+                });
             }
+        } else {
+            extract_binary_printable_runs(
+                trimmed.as_bytes(),
+                &format!("multipart.{field_name}"),
+                out,
+                budget,
+            );
         }
     }
 }

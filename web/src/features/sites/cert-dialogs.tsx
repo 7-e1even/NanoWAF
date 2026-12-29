@@ -1,0 +1,209 @@
+import { useState } from 'react'
+import { toast } from 'sonner'
+import { api } from '@/lib/api'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
+
+interface CertDialogProps {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  onCreated: () => void
+}
+
+export function UploadCertDialog({
+  open,
+  onOpenChange,
+  onCreated,
+}: CertDialogProps) {
+  const [name, setName] = useState('')
+  const [domains, setDomains] = useState('')
+  const [certPem, setCertPem] = useState('')
+  const [keyPem, setKeyPem] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const handleSubmit = async () => {
+    const domList = domains
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (!name.trim() || !certPem.trim() || !keyPem.trim()) {
+      setError('请完整填写证书名称、证书 PEM 和私钥 PEM')
+      return
+    }
+    setSaving(true)
+    setError(null)
+    try {
+      await api.uploadCert({
+        name: name.trim(),
+        domains: domList,
+        cert_pem: certPem.trim(),
+        key_pem: keyPem.trim(),
+      })
+      toast.success('SSL 证书已上传并热加载')
+      setName('')
+      setDomains('')
+      setCertPem('')
+      setKeyPem('')
+      onCreated()
+      onOpenChange(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '证书校验失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className='sm:max-w-2xl'>
+        <DialogHeader>
+          <DialogTitle>上传 PEM 证书</DialogTitle>
+          <DialogDescription>
+            支持 X.509 证书链与 PKCS#8 / RSA / ECDSA 私钥，上传后即时生效
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className='space-y-4'>
+          <div className='grid gap-4 sm:grid-cols-2'>
+            <div className='grid gap-2'>
+              <Label>证书名称 *</Label>
+              <Input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder='例如：example.com 泛域名'
+              />
+            </div>
+            <div className='grid gap-2'>
+              <Label>匹配域名（逗号分隔）</Label>
+              <Input
+                value={domains}
+                onChange={(e) => setDomains(e.target.value)}
+                placeholder='example.com, *.example.com'
+                className='font-mono text-xs'
+              />
+            </div>
+          </div>
+          <div className='grid gap-2'>
+            <Label>证书公钥 (PEM) *</Label>
+            <Textarea
+              rows={5}
+              value={certPem}
+              onChange={(e) => setCertPem(e.target.value)}
+              placeholder='-----BEGIN CERTIFICATE-----'
+              className='font-mono text-xs'
+            />
+          </div>
+          <div className='grid gap-2'>
+            <Label>证书私钥 (PEM) *</Label>
+            <Textarea
+              rows={5}
+              value={keyPem}
+              onChange={(e) => setKeyPem(e.target.value)}
+              placeholder='-----BEGIN PRIVATE KEY-----'
+              className='font-mono text-xs'
+            />
+          </div>
+        </div>
+
+        <DialogFooter className='sm:justify-between'>
+          <span className='self-center text-xs text-destructive'>{error}</span>
+          <div className='flex items-center gap-2'>
+            <Button variant='outline' onClick={() => onOpenChange(false)}>
+              取消
+            </Button>
+            <Button onClick={handleSubmit} disabled={saving}>
+              {saving ? '校验中...' : '上传证书'}
+            </Button>
+          </div>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export function SelfSignedCertDialog({
+  open,
+  onOpenChange,
+  onCreated,
+}: CertDialogProps) {
+  const [name, setName] = useState('Local Self-Signed TLS')
+  const [domains, setDomains] = useState('localhost, 127.0.0.1')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const handleSubmit = async () => {
+    const domList = domains
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (!name.trim() || domList.length === 0) {
+      setError('请填写证书名称与至少一个域名或 IP')
+      return
+    }
+    setSaving(true)
+    setError(null)
+    try {
+      await api.generateSelfSignedCert({ name: name.trim(), domains: domList })
+      toast.success('自签名证书已签发', { description: domList.join(', ') })
+      onCreated()
+      onOpenChange(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '签发失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className='sm:max-w-md'>
+        <DialogHeader>
+          <DialogTitle>一键签发自签名证书</DialogTitle>
+          <DialogDescription>
+            生成测试或内网环境 HTTPS 证书并立即热加载至 SNI 解析器
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className='space-y-4'>
+          <div className='grid gap-2'>
+            <Label>证书名称</Label>
+            <Input value={name} onChange={(e) => setName(e.target.value)} />
+          </div>
+          <div className='grid gap-2'>
+            <Label>SAN 域名或 IP（逗号或换行分隔）</Label>
+            <Textarea
+              rows={3}
+              value={domains}
+              onChange={(e) => setDomains(e.target.value)}
+              placeholder='example.local, *.example.local, 127.0.0.1'
+              className='font-mono text-xs'
+            />
+          </div>
+        </div>
+
+        <DialogFooter className='sm:justify-between'>
+          <span className='self-center text-xs text-destructive'>{error}</span>
+          <div className='flex items-center gap-2'>
+            <Button variant='outline' onClick={() => onOpenChange(false)}>
+              取消
+            </Button>
+            <Button onClick={handleSubmit} disabled={saving}>
+              {saving ? '签发中...' : '立即签发'}
+            </Button>
+          </div>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}

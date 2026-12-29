@@ -154,4 +154,22 @@ pub struct SecurityEvent {
     pub latency_us: u64,
     pub reason: String,
     pub findings: Vec<Finding>,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub user_agent: String,
+    #[serde(default)]
+    pub referer: String,
+    #[serde(default)]
+    pub req_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub req_body_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ja4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nanoscore: Option<u32>,
+    #[serde(default)]
+    pub nanoscore_top: Vec<(String, f32)>,
 }

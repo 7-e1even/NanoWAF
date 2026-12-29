@@ -2,10 +2,11 @@ use crate::deception::{CompiledDeceptionPack, HoneypotPackFile, LureDef, TrapDef
 use crate::normalize::{truncate, ExtractionResult};
 use crate::types::{Action, Finding, Layer, RequestContext, Severity};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
-use anyhow::Result;
-use parking_lot::RwLock;
+use anyhow::{bail, Result};
+use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -68,7 +69,7 @@ fn default_logic() -> String {
     "all".into()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct WebPatchesFile {
     #[serde(default)]
     rules: Vec<DeclarativeRule>,
@@ -81,7 +82,7 @@ pub struct AgentUaSigDef {
     pub label: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct AgentSigFile {
     #[serde(default)]
     ua_signatures: Vec<AgentUaSigDef>,
@@ -120,8 +121,10 @@ pub struct CompiledDictionaries {
 pub struct CompiledRuleBundle {
     pub version: u64,
     pub source_dir: Option<PathBuf>,
+    pub all_web_rules: Vec<DeclarativeRule>,
     pub web_rules: Vec<CompiledWebRule>,
     pub agent_sigs: CompiledAgentSigs,
+    pub honeypot_pack: HoneypotPackFile,
     pub deception: CompiledDeceptionPack,
     pub dictionaries: CompiledDictionaries,
 }
@@ -142,6 +145,7 @@ pub struct RuleStore {
     rules_dir: Option<PathBuf>,
     current: RwLock<Arc<CompiledRuleBundle>>,
     last_fingerprint: RwLock<u64>,
+    edit_lock: Mutex<()>,
 }
 
 impl RuleStore {
@@ -155,7 +159,12 @@ impl RuleStore {
             rules_dir,
             current: RwLock::new(Arc::new(bundle)),
             last_fingerprint: RwLock::new(fp),
+            edit_lock: Mutex::new(()),
         }))
+    }
+
+    pub fn rules_dir(&self) -> Option<&Path> {
+        self.rules_dir.as_deref()
     }
 
     pub fn snapshot(&self) -> Arc<CompiledRuleBundle> {
@@ -177,28 +186,24 @@ impl RuleStore {
     }
 
     pub fn list_web_rules(&self) -> Vec<DeclarativeRule> {
-        self.snapshot()
-            .web_rules
-            .iter()
-            .map(|r| r.meta.clone())
-            .collect()
+        self.snapshot().all_web_rules.clone()
+    }
+
+    pub fn list_agent_sigs(&self) -> Vec<AgentUaSigDef> {
+        self.snapshot().agent_sigs.defs.clone()
     }
 
     pub fn list_lures(&self) -> Vec<LureDef> {
-        self.snapshot().deception.lures.clone()
+        self.snapshot().honeypot_pack.lures.clone()
     }
 
     pub fn list_traps(&self) -> Vec<TrapDef> {
-        self.snapshot()
-            .deception
-            .traps
-            .iter()
-            .map(|t| t.raw.clone())
-            .collect()
+        self.snapshot().honeypot_pack.traps.clone()
     }
 
     /// Atomically reload all rule packs from disk (zero request interruption).
     pub fn reload(&self) -> Result<RuleBundleSummary> {
+        let _guard = self.edit_lock.lock();
         let next_ver = self.snapshot().version + 1;
         let bundle = compile_bundle(self.rules_dir.as_deref(), next_ver)?;
         *self.current.write() = Arc::new(bundle);
@@ -206,6 +211,317 @@ impl RuleStore {
             *self.last_fingerprint.write() = dir_mtime_fingerprint(dir);
         }
         Ok(self.summary())
+    }
+
+    fn persist_and_swap(
+        &self,
+        new_bundle: CompiledRuleBundle,
+        toml_write: Option<(&str, String)>,
+    ) -> Result<RuleBundleSummary> {
+        if let (Some(dir), Some((filename, content))) = (self.rules_dir.as_deref(), toml_write) {
+            write_toml_atomic(dir, filename, &content)?;
+            *self.last_fingerprint.write() = dir_mtime_fingerprint(dir);
+        }
+        *self.current.write() = Arc::new(new_bundle);
+        Ok(self.summary())
+    }
+
+    pub fn upsert_web_rule(
+        &self,
+        mut rule: DeclarativeRule,
+    ) -> Result<(DeclarativeRule, RuleBundleSummary)> {
+        validate_web_rule(&mut rule)?;
+        let _guard = self.edit_lock.lock();
+        let snap = self.snapshot();
+        let mut all_web = snap.all_web_rules.clone();
+        if let Some(existing) = all_web.iter_mut().find(|r| r.id == rule.id) {
+            *existing = rule.clone();
+        } else {
+            all_web.push(rule.clone());
+        }
+        let toml_body = toml::to_string_pretty(&WebPatchesFile {
+            rules: all_web.clone(),
+        })?;
+        let next_bundle = compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            all_web,
+            snap.agent_sigs.defs.clone(),
+            snap.honeypot_pack.clone(),
+            snap.dictionaries.raw.clone(),
+        )?;
+        let summary =
+            self.persist_and_swap(next_bundle, Some(("web_patches.toml", toml_body)))?;
+        Ok((rule, summary))
+    }
+
+    pub fn toggle_web_rule(&self, id: &str, enabled: bool) -> Result<Option<RuleBundleSummary>> {
+        let _guard = self.edit_lock.lock();
+        let snap = self.snapshot();
+        let mut all_web = snap.all_web_rules.clone();
+        let Some(target) = all_web.iter_mut().find(|r| r.id == id) else {
+            return Ok(None);
+        };
+        target.enabled = enabled;
+        let toml_body = toml::to_string_pretty(&WebPatchesFile {
+            rules: all_web.clone(),
+        })?;
+        let next_bundle = compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            all_web,
+            snap.agent_sigs.defs.clone(),
+            snap.honeypot_pack.clone(),
+            snap.dictionaries.raw.clone(),
+        )?;
+        let summary =
+            self.persist_and_swap(next_bundle, Some(("web_patches.toml", toml_body)))?;
+        Ok(Some(summary))
+    }
+
+    pub fn delete_web_rule(&self, id: &str) -> Result<(bool, RuleBundleSummary)> {
+        let _guard = self.edit_lock.lock();
+        let snap = self.snapshot();
+        let mut all_web = snap.all_web_rules.clone();
+        let before = all_web.len();
+        all_web.retain(|r| r.id != id);
+        if all_web.len() == before {
+            return Ok((false, self.summary()));
+        }
+        let toml_body = toml::to_string_pretty(&WebPatchesFile {
+            rules: all_web.clone(),
+        })?;
+        let next_bundle = compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            all_web,
+            snap.agent_sigs.defs.clone(),
+            snap.honeypot_pack.clone(),
+            snap.dictionaries.raw.clone(),
+        )?;
+        let summary =
+            self.persist_and_swap(next_bundle, Some(("web_patches.toml", toml_body)))?;
+        Ok((true, summary))
+    }
+
+    pub fn upsert_agent_sig(
+        &self,
+        original_pattern: Option<&str>,
+        mut sig: AgentUaSigDef,
+    ) -> Result<(AgentUaSigDef, RuleBundleSummary)> {
+        sig.pattern = sig.pattern.trim().to_string();
+        sig.label = sig.label.trim().to_string();
+        if sig.pattern.is_empty() {
+            bail!("UA signature pattern cannot be empty");
+        }
+        if sig.label.is_empty() {
+            sig.label = sig.pattern.clone();
+        }
+        sig.score = sig.score.min(100);
+        let _guard = self.edit_lock.lock();
+        let snap = self.snapshot();
+        let mut defs = snap.agent_sigs.defs.clone();
+        let lookup = original_pattern
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&sig.pattern);
+        if let Some(pos) = defs
+            .iter()
+            .position(|d| d.pattern.eq_ignore_ascii_case(lookup))
+        {
+            // If renaming into another existing pattern, drop the duplicate first.
+            let target_pat = sig.pattern.clone();
+            defs[pos] = sig.clone();
+            let mut seen = false;
+            defs.retain(|d| {
+                if d.pattern.eq_ignore_ascii_case(&target_pat) {
+                    if seen {
+                        return false;
+                    }
+                    seen = true;
+                }
+                true
+            });
+        } else if let Some(existing) = defs
+            .iter_mut()
+            .find(|d| d.pattern.eq_ignore_ascii_case(&sig.pattern))
+        {
+            *existing = sig.clone();
+        } else {
+            defs.push(sig.clone());
+        }
+        let toml_body = toml::to_string_pretty(&AgentSigFile {
+            ua_signatures: defs.clone(),
+        })?;
+        let next_bundle = compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            snap.all_web_rules.clone(),
+            defs,
+            snap.honeypot_pack.clone(),
+            snap.dictionaries.raw.clone(),
+        )?;
+        let summary =
+            self.persist_and_swap(next_bundle, Some(("agent_signatures.toml", toml_body)))?;
+        Ok((sig, summary))
+    }
+
+    pub fn delete_agent_sig(&self, pattern: &str) -> Result<(bool, RuleBundleSummary)> {
+        let pat = pattern.trim();
+        let _guard = self.edit_lock.lock();
+        let snap = self.snapshot();
+        let mut defs = snap.agent_sigs.defs.clone();
+        let before = defs.len();
+        defs.retain(|d| !d.pattern.eq_ignore_ascii_case(pat));
+        if defs.len() == before {
+            return Ok((false, self.summary()));
+        }
+        let toml_body = toml::to_string_pretty(&AgentSigFile {
+            ua_signatures: defs.clone(),
+        })?;
+        let next_bundle = compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            snap.all_web_rules.clone(),
+            defs,
+            snap.honeypot_pack.clone(),
+            snap.dictionaries.raw.clone(),
+        )?;
+        let summary =
+            self.persist_and_swap(next_bundle, Some(("agent_signatures.toml", toml_body)))?;
+        Ok((true, summary))
+    }
+
+    pub fn upsert_lure(&self, mut lure: LureDef) -> Result<(LureDef, RuleBundleSummary)> {
+        validate_lure(&mut lure)?;
+        let _guard = self.edit_lock.lock();
+        let snap = self.snapshot();
+        let mut hp = snap.honeypot_pack.clone();
+        if let Some(existing) = hp.lures.iter_mut().find(|l| l.id == lure.id) {
+            *existing = lure.clone();
+        } else {
+            hp.lures.push(lure.clone());
+        }
+        let toml_body = toml::to_string_pretty(&hp)?;
+        let next_bundle = compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            snap.all_web_rules.clone(),
+            snap.agent_sigs.defs.clone(),
+            hp,
+            snap.dictionaries.raw.clone(),
+        )?;
+        let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
+        Ok((lure, summary))
+    }
+
+    pub fn toggle_lure(&self, id: &str, enabled: bool) -> Result<Option<RuleBundleSummary>> {
+        let _guard = self.edit_lock.lock();
+        let snap = self.snapshot();
+        let mut hp = snap.honeypot_pack.clone();
+        let Some(target) = hp.lures.iter_mut().find(|l| l.id == id) else {
+            return Ok(None);
+        };
+        target.enabled = enabled;
+        let toml_body = toml::to_string_pretty(&hp)?;
+        let next_bundle = compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            snap.all_web_rules.clone(),
+            snap.agent_sigs.defs.clone(),
+            hp,
+            snap.dictionaries.raw.clone(),
+        )?;
+        let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
+        Ok(Some(summary))
+    }
+
+    pub fn delete_lure(&self, id: &str) -> Result<(bool, RuleBundleSummary)> {
+        let _guard = self.edit_lock.lock();
+        let snap = self.snapshot();
+        let mut hp = snap.honeypot_pack.clone();
+        let before = hp.lures.len();
+        hp.lures.retain(|l| l.id != id);
+        if hp.lures.len() == before {
+            return Ok((false, self.summary()));
+        }
+        let toml_body = toml::to_string_pretty(&hp)?;
+        let next_bundle = compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            snap.all_web_rules.clone(),
+            snap.agent_sigs.defs.clone(),
+            hp,
+            snap.dictionaries.raw.clone(),
+        )?;
+        let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
+        Ok((true, summary))
+    }
+
+    pub fn upsert_trap(&self, mut trap: TrapDef) -> Result<(TrapDef, RuleBundleSummary)> {
+        validate_trap(&mut trap)?;
+        let _guard = self.edit_lock.lock();
+        let snap = self.snapshot();
+        let mut hp = snap.honeypot_pack.clone();
+        if let Some(existing) = hp.traps.iter_mut().find(|t| t.id == trap.id) {
+            *existing = trap.clone();
+        } else {
+            hp.traps.push(trap.clone());
+        }
+        let toml_body = toml::to_string_pretty(&hp)?;
+        let next_bundle = compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            snap.all_web_rules.clone(),
+            snap.agent_sigs.defs.clone(),
+            hp,
+            snap.dictionaries.raw.clone(),
+        )?;
+        let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
+        Ok((trap, summary))
+    }
+
+    pub fn toggle_trap(&self, id: &str, enabled: bool) -> Result<Option<RuleBundleSummary>> {
+        let _guard = self.edit_lock.lock();
+        let snap = self.snapshot();
+        let mut hp = snap.honeypot_pack.clone();
+        let Some(target) = hp.traps.iter_mut().find(|t| t.id == id) else {
+            return Ok(None);
+        };
+        target.enabled = enabled;
+        let toml_body = toml::to_string_pretty(&hp)?;
+        let next_bundle = compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            snap.all_web_rules.clone(),
+            snap.agent_sigs.defs.clone(),
+            hp,
+            snap.dictionaries.raw.clone(),
+        )?;
+        let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
+        Ok(Some(summary))
+    }
+
+    pub fn delete_trap(&self, id: &str) -> Result<(bool, RuleBundleSummary)> {
+        let _guard = self.edit_lock.lock();
+        let snap = self.snapshot();
+        let mut hp = snap.honeypot_pack.clone();
+        let before = hp.traps.len();
+        hp.traps.retain(|t| t.id != id);
+        if hp.traps.len() == before {
+            return Ok((false, self.summary()));
+        }
+        let toml_body = toml::to_string_pretty(&hp)?;
+        let next_bundle = compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            snap.all_web_rules.clone(),
+            snap.agent_sigs.defs.clone(),
+            hp,
+            snap.dictionaries.raw.clone(),
+        )?;
+        let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
+        Ok((true, summary))
     }
 
     /// Background watcher: auto-reloads whenever `rules/*.toml` changes on disk.
@@ -284,30 +600,213 @@ fn load_or_default(dir: Option<&Path>, filename: &str, fallback: &str) -> String
     fallback.to_string()
 }
 
+fn write_toml_atomic(dir: &Path, filename: &str, content: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let target = dir.join(filename);
+    let tmp = dir.join(format!(".{filename}.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, &target)?;
+    Ok(())
+}
+
+fn validate_web_rule(rule: &mut DeclarativeRule) -> Result<()> {
+    rule.id = rule.id.trim().to_string();
+    rule.name = rule.name.trim().to_string();
+    rule.category = rule.category.trim().to_string();
+    rule.action = rule.action.trim().to_ascii_lowercase();
+    rule.match_logic = rule.match_logic.trim().to_ascii_lowercase();
+    if rule.id.is_empty() {
+        bail!("Rule ID cannot be empty");
+    }
+    if rule.name.is_empty() {
+        bail!("Rule name cannot be empty");
+    }
+    if rule.category.is_empty() {
+        rule.category = "virtual_patch".into();
+    }
+    if !matches!(rule.action.as_str(), "block" | "deceive" | "monitor" | "allow") {
+        bail!("Unsupported rule action '{}'", rule.action);
+    }
+    if !matches!(rule.match_logic.as_str(), "all" | "any") {
+        bail!("Unsupported match_logic '{}'", rule.match_logic);
+    }
+    rule.score = rule.score.min(100);
+    if rule.conditions.is_empty() {
+        bail!("Rule must contain at least one match condition");
+    }
+    for cond in &mut rule.conditions {
+        cond.target = cond.target.trim().to_ascii_lowercase();
+        cond.match_type = cond.match_type.trim().to_ascii_lowercase();
+        if let Some(h) = &mut cond.header_name {
+            let trimmed = h.trim().to_string();
+            cond.header_name = if trimmed.is_empty() { None } else { Some(trimmed) };
+        }
+        if !matches!(
+            cond.target.as_str(),
+            "uri"
+                | "path"
+                | "query"
+                | "headers"
+                | "header"
+                | "cookie"
+                | "body"
+                | "fields"
+                | "method"
+                | "filename"
+        ) {
+            bail!("Unsupported condition target '{}'", cond.target);
+        }
+        if !matches!(cond.match_type.as_str(), "contains" | "exact" | "prefix" | "regex") {
+            bail!("Unsupported match_type '{}'", cond.match_type);
+        }
+        if cond.pattern.is_empty() {
+            bail!("Condition pattern cannot be empty");
+        }
+        if cond.target == "header" && cond.header_name.as_deref().unwrap_or("").is_empty() {
+            bail!("header_name is required when target is 'header'");
+        }
+        if cond.match_type == "regex" {
+            Regex::new(&cond.pattern)
+                .map_err(|e| anyhow::anyhow!("Invalid regex '{}': {e}", cond.pattern))?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_lure(lure: &mut LureDef) -> Result<()> {
+    lure.id = lure.id.trim().to_string();
+    lure.trigger = lure.trigger.trim().to_string();
+    lure.place = lure.place.trim().to_ascii_lowercase();
+    if let Some(h) = &mut lure.header_name {
+        let trimmed = h.trim().to_string();
+        lure.header_name = if trimmed.is_empty() { None } else { Some(trimmed) };
+    }
+    if lure.id.is_empty() {
+        bail!("Lure ID cannot be empty");
+    }
+    if lure.trigger.is_empty() {
+        lure.trigger = "4xx".into();
+    }
+    if !matches!(
+        lure.place.as_str(),
+        "header" | "html_comment" | "html_script" | "robots"
+    ) {
+        bail!("Unsupported lure place '{}'", lure.place);
+    }
+    if lure.place == "header" && lure.header_name.as_deref().unwrap_or("").is_empty() {
+        bail!("header_name is required when place is 'header'");
+    }
+    if lure.content.trim().is_empty() {
+        bail!("Lure content cannot be empty");
+    }
+    Ok(())
+}
+
+fn clean_opt(opt: &mut Option<String>) {
+    if let Some(s) = opt {
+        let t = s.trim().to_string();
+        if t.is_empty() {
+            *opt = None;
+        } else {
+            *s = t;
+        }
+    }
+}
+
+fn validate_trap(trap: &mut TrapDef) -> Result<()> {
+    trap.id = trap.id.trim().to_string();
+    trap.name = trap.name.trim().to_string();
+    trap.action = trap.action.trim().to_ascii_lowercase();
+    trap.content_type = trap.content_type.trim().to_string();
+    clean_opt(&mut trap.method);
+    clean_opt(&mut trap.path);
+    clean_opt(&mut trap.path_prefix);
+    clean_opt(&mut trap.path_regex);
+    clean_opt(&mut trap.query_regex);
+    clean_opt(&mut trap.body_regex);
+    clean_opt(&mut trap.header_name);
+    clean_opt(&mut trap.header_regex);
+    if trap.id.is_empty() {
+        bail!("Trap ID cannot be empty");
+    }
+    if trap.name.is_empty() {
+        trap.name = trap.id.clone();
+    }
+    if trap.content_type.is_empty() {
+        trap.content_type = "application/json; charset=utf-8".into();
+    }
+    if !(100..=599).contains(&trap.status) {
+        bail!("Trap HTTP status must be between 100 and 599");
+    }
+    if !matches!(
+        trap.action.as_str(),
+        "sinkhole" | "quarantine" | "tarpit" | "log_only"
+    ) {
+        bail!("Unsupported trap action '{}'", trap.action);
+    }
+    let has_matcher = trap.path.is_some()
+        || trap.path_prefix.is_some()
+        || trap.path_regex.is_some()
+        || trap.query_regex.is_some()
+        || trap.body_regex.is_some()
+        || trap.header_regex.is_some();
+    if !has_matcher {
+        bail!("Trap must define at least one match condition (path, prefix, or regex)");
+    }
+    if trap.header_regex.is_some() && trap.header_name.is_none() {
+        bail!("header_name is required when header_regex is set");
+    }
+    for (field, pat) in [
+        ("path_regex", &trap.path_regex),
+        ("query_regex", &trap.query_regex),
+        ("body_regex", &trap.body_regex),
+        ("header_regex", &trap.header_regex),
+    ] {
+        if let Some(p) = pat {
+            Regex::new(p).map_err(|e| anyhow::anyhow!("Invalid {field} '{p}': {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn compile_bundle(dir: Option<&Path>, version: u64) -> Result<CompiledRuleBundle> {
     let mut raw_web_rules = Vec::new();
+    let mut seen_web_ids = HashSet::new();
     let main_web = load_or_default(dir, "web_patches.toml", DEFAULT_WEB_PATCHES_TOML);
     let parsed_web: WebPatchesFile = toml::from_str(&main_web)?;
-    raw_web_rules.extend(parsed_web.rules);
+    for rule in parsed_web.rules {
+        if seen_web_ids.insert(rule.id.clone()) {
+            raw_web_rules.push(rule);
+        }
+    }
 
     if let Some(d) = dir {
         if let Ok(entries) = std::fs::read_dir(d) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if name.ends_with(".toml")
-                    && !matches!(
-                        name,
-                        "web_patches.toml"
-                            | "agent_signatures.toml"
-                            | "honeypots.toml"
-                            | "dictionaries.toml"
-                    )
-                    && !name.ends_with("_traps.toml")
-                {
-                    if let Ok(extra) = std::fs::read_to_string(&p) {
-                        if let Ok(extra_parsed) = toml::from_str::<WebPatchesFile>(&extra) {
-                            raw_web_rules.extend(extra_parsed.rules);
+            let mut extra_paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    name.ends_with(".toml")
+                        && !name.starts_with('.')
+                        && !matches!(
+                            name,
+                            "web_patches.toml"
+                                | "agent_signatures.toml"
+                                | "honeypots.toml"
+                                | "dictionaries.toml"
+                        )
+                        && !name.ends_with("_traps.toml")
+                })
+                .collect();
+            extra_paths.sort();
+            for p in extra_paths {
+                if let Ok(extra) = std::fs::read_to_string(&p) {
+                    if let Ok(extra_parsed) = toml::from_str::<WebPatchesFile>(&extra) {
+                        for rule in extra_parsed.rules {
+                            if seen_web_ids.insert(rule.id.clone()) {
+                                raw_web_rules.push(rule);
+                            }
                         }
                     }
                 }
@@ -315,8 +814,70 @@ fn compile_bundle(dir: Option<&Path>, version: u64) -> Result<CompiledRuleBundle
         }
     }
 
-    let mut web_rules = Vec::with_capacity(raw_web_rules.len());
-    for rule in raw_web_rules {
+    let raw_agent = load_or_default(dir, "agent_signatures.toml", DEFAULT_AGENT_SIGNATURES_TOML);
+    let agent_file: AgentSigFile = toml::from_str(&raw_agent)?;
+
+    let raw_honeypots = load_or_default(dir, "honeypots.toml", DEFAULT_HONEYPOTS_TOML);
+    let mut hp_pack: HoneypotPackFile = toml::from_str(&raw_honeypots)?;
+    let mut seen_lure_ids: HashSet<String> = hp_pack.lures.iter().map(|l| l.id.clone()).collect();
+    let mut seen_trap_ids: HashSet<String> = hp_pack.traps.iter().map(|t| t.id.clone()).collect();
+
+    // Also auto-merge any extra `*_traps.toml` files (e.g. generated by `nanowaf import-yarx`)
+    if let Some(d) = dir {
+        if let Ok(entries) = std::fs::read_dir(d) {
+            let mut extra_paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| !n.starts_with('.') && n.ends_with("_traps.toml"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            extra_paths.sort();
+            for p in extra_paths {
+                if let Ok(extra_raw) = std::fs::read_to_string(&p) {
+                    if let Ok(extra_hp) = toml::from_str::<HoneypotPackFile>(&extra_raw) {
+                        for lure in extra_hp.lures {
+                            if seen_lure_ids.insert(lure.id.clone()) {
+                                hp_pack.lures.push(lure);
+                            }
+                        }
+                        for trap in extra_hp.traps {
+                            if seen_trap_ids.insert(trap.id.clone()) {
+                                hp_pack.traps.push(trap);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_dicts = load_or_default(dir, "dictionaries.toml", DEFAULT_DICTIONARIES_TOML);
+    let dict_parsed: SemanticDictionaries = toml::from_str(&raw_dicts).unwrap_or_default();
+
+    compile_from_raw(
+        dir,
+        version,
+        raw_web_rules,
+        agent_file.ua_signatures,
+        hp_pack,
+        dict_parsed,
+    )
+}
+
+fn compile_from_raw(
+    dir: Option<&Path>,
+    version: u64,
+    all_web_rules: Vec<DeclarativeRule>,
+    agent_defs: Vec<AgentUaSigDef>,
+    honeypot_pack: HoneypotPackFile,
+    dict_parsed: SemanticDictionaries,
+) -> Result<CompiledRuleBundle> {
+    let mut web_rules = Vec::with_capacity(all_web_rules.len());
+    for rule in &all_web_rules {
         if !rule.enabled {
             continue;
         }
@@ -334,58 +895,23 @@ fn compile_bundle(dir: Option<&Path>, version: u64) -> Result<CompiledRuleBundle
             });
         }
         web_rules.push(CompiledWebRule {
-            meta: rule,
+            meta: rule.clone(),
             conditions: compiled_conds,
         });
     }
 
-    let raw_agent = load_or_default(dir, "agent_signatures.toml", DEFAULT_AGENT_SIGNATURES_TOML);
-    let agent_file: AgentSigFile = toml::from_str(&raw_agent)?;
-    let ua_patterns: Vec<&str> = agent_file
-        .ua_signatures
-        .iter()
-        .map(|s| s.pattern.as_str())
-        .collect();
+    let ua_patterns: Vec<&str> = agent_defs.iter().map(|s| s.pattern.as_str()).collect();
     let ua_ac = AhoCorasickBuilder::new()
         .ascii_case_insensitive(true)
         .match_kind(MatchKind::LeftmostLongest)
         .build(ua_patterns)?;
     let agent_sigs = CompiledAgentSigs {
         ac: ua_ac,
-        defs: agent_file.ua_signatures,
+        defs: agent_defs,
     };
 
-    let raw_honeypots = load_or_default(dir, "honeypots.toml", DEFAULT_HONEYPOTS_TOML);
-    let mut hp_pack: HoneypotPackFile = toml::from_str(&raw_honeypots)?;
+    let deception = CompiledDeceptionPack::compile(honeypot_pack.clone(), dir)?;
 
-    // Also auto-merge any extra `*_traps.toml` files (e.g. generated by `nanowaf import-yarx`)
-    if let Some(d) = dir {
-        if let Ok(entries) = std::fs::read_dir(d) {
-            let mut extra_paths: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|n| n.ends_with("_traps.toml"))
-                        .unwrap_or(false)
-                })
-                .collect();
-            extra_paths.sort();
-            for p in extra_paths {
-                if let Ok(extra_raw) = std::fs::read_to_string(&p) {
-                    if let Ok(extra_hp) = toml::from_str::<HoneypotPackFile>(&extra_raw) {
-                        hp_pack.lures.extend(extra_hp.lures);
-                        hp_pack.traps.extend(extra_hp.traps);
-                    }
-                }
-            }
-        }
-    }
-    let deception = CompiledDeceptionPack::compile(hp_pack, dir)?;
-
-    let raw_dicts = load_or_default(dir, "dictionaries.toml", DEFAULT_DICTIONARIES_TOML);
-    let dict_parsed: SemanticDictionaries = toml::from_str(&raw_dicts).unwrap_or_default();
     let sensitive_ac = if dict_parsed.extra_sensitive_files.is_empty() {
         None
     } else {
@@ -413,8 +939,10 @@ fn compile_bundle(dir: Option<&Path>, version: u64) -> Result<CompiledRuleBundle
     Ok(CompiledRuleBundle {
         version,
         source_dir: dir.map(|d| d.to_path_buf()),
+        all_web_rules,
         web_rules,
         agent_sigs,
+        honeypot_pack,
         deception,
         dictionaries,
     })
@@ -484,7 +1012,7 @@ pub fn evaluate_web_rules(
                 location: "rule_pack".into(),
                 matched_sample: truncate(&matched_sample, 120),
                 explanation: format!("Matched external rule `{}` ({})", rule.meta.id, rule.meta.name),
-                token_trace: Some(format!("pack_v={}", bundle.version)),
+                token_trace: None,
             });
         }
     }
@@ -562,5 +1090,170 @@ fn match_str(c: &CompiledCondition, text: &str) -> (bool, String) {
         (true, truncate(text, 100))
     } else {
         (false, String::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deception::{HeaderKV, LureDef, TrapDef};
+
+    #[test]
+    fn test_rule_store_crud_toggle_and_toml_persistence_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanowaf_rules_crud_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        export_default_rules(&dir).unwrap();
+        let store = RuleStore::load(Some(dir.clone())).unwrap();
+        let initial_web = store.list_web_rules().len();
+        let initial_active_web = store.summary().web_rules_count;
+        let initial_sigs = store.list_agent_sigs().len();
+        let initial_lures = store.list_lures().len();
+        let initial_active_lures = store.summary().honeypot_lures_count;
+        let initial_traps = store.list_traps().len();
+        let initial_active_traps = store.summary().honeypot_traps_count;
+
+        // 1. Reject invalid regex without mutating active bundle
+        let bad_rule = DeclarativeRule {
+            id: "VP-BAD-RE".into(),
+            name: "Bad Regex".into(),
+            category: "rce".into(),
+            severity: Severity::High,
+            score: 80,
+            action: "block".into(),
+            enabled: true,
+            match_logic: "all".into(),
+            conditions: vec![RuleCondition {
+                target: "uri".into(),
+                header_name: None,
+                match_type: "regex".into(),
+                pattern: "[unclosed".into(),
+                negate: false,
+            }],
+        };
+        assert!(store.upsert_web_rule(bad_rule).is_err());
+        assert_eq!(store.list_web_rules().len(), initial_web);
+
+        // 2. Upsert + toggle off (remains listed, excluded from active count) + persist
+        let custom_rule = DeclarativeRule {
+            id: "VP-CUSTOM-TEST".into(),
+            name: "Custom Virtual Patch".into(),
+            category: "virtual_patch".into(),
+            severity: Severity::Critical,
+            score: 95,
+            action: "block".into(),
+            enabled: true,
+            match_logic: "all".into(),
+            conditions: vec![RuleCondition {
+                target: "path".into(),
+                header_name: None,
+                match_type: "contains".into(),
+                pattern: "/secret-cve".into(),
+                negate: false,
+            }],
+        };
+        let (_, s1) = store.upsert_web_rule(custom_rule).unwrap();
+        assert_eq!(store.list_web_rules().len(), initial_web + 1);
+        assert_eq!(s1.web_rules_count, initial_active_web + 1);
+
+        let s2 = store.toggle_web_rule("VP-CUSTOM-TEST", false).unwrap().unwrap();
+        assert_eq!(store.list_web_rules().len(), initial_web + 1);
+        assert_eq!(s2.web_rules_count, initial_active_web);
+
+        // 3. Upsert & rename Agent UA signature
+        let (_, s3) = store
+            .upsert_agent_sig(
+                None,
+                AgentUaSigDef {
+                    pattern: "my-ai-bot".into(),
+                    score: 88,
+                    label: "Custom AI Bot".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(s3.agent_ua_signatures_count, initial_sigs + 1);
+        let (_, s4) = store
+            .upsert_agent_sig(
+                Some("my-ai-bot"),
+                AgentUaSigDef {
+                    pattern: "my-ai-bot-v2".into(),
+                    score: 92,
+                    label: "Custom AI Bot Updated".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(s4.agent_ua_signatures_count, initial_sigs + 1);
+
+        // 4. Upsert Lure & Trap (ensuring honeypots.toml serializes cleanly without ValueAfterTable!)
+        let (_, s5) = store
+            .upsert_lure(LureDef {
+                id: "LURE-CUSTOM-1".into(),
+                enabled: true,
+                trigger: "4xx".into(),
+                place: "header".into(),
+                header_name: Some("X-Decoy-Doc".into()),
+                content: "/internal-spec?ref={{token}}".into(),
+            })
+            .unwrap();
+        assert_eq!(store.list_lures().len(), initial_lures + 1);
+        assert_eq!(s5.honeypot_lures_count, initial_active_lures + 1);
+
+        let (_, s6) = store
+            .upsert_trap(TrapDef {
+                id: "TRAP-CUSTOM-1".into(),
+                enabled: true,
+                name: "Custom Honeypot Trap".into(),
+                method: Some("GET".into()),
+                path: Some("/.internal-secret".into()),
+                path_prefix: None,
+                path_regex: None,
+                query_regex: None,
+                body_regex: None,
+                header_name: None,
+                header_regex: None,
+                status: 200,
+                content_type: "application/json".into(),
+                tarpit_ms: 250,
+                action: "sinkhole".into(),
+                body: r#"{"token":"{{token}}"}"#.into(),
+                headers: vec![HeaderKV {
+                    name: "X-Trap".into(),
+                    value: "1".into(),
+                }],
+            })
+            .unwrap();
+        assert_eq!(store.list_traps().len(), initial_traps + 1);
+        assert_eq!(s6.honeypot_traps_count, initial_active_traps + 1);
+
+        // 5. Cold reload from disk proves every change persisted cleanly as valid TOML
+        let reloaded = RuleStore::load(Some(dir.clone())).unwrap();
+        assert_eq!(reloaded.list_web_rules().len(), initial_web + 1);
+        assert!(
+            reloaded
+                .list_web_rules()
+                .iter()
+                .any(|r| r.id == "VP-CUSTOM-TEST" && !r.enabled)
+        );
+        assert!(
+            reloaded
+                .list_agent_sigs()
+                .iter()
+                .any(|s| s.pattern == "my-ai-bot-v2" && s.score == 92)
+        );
+        assert!(reloaded.list_lures().iter().any(|l| l.id == "LURE-CUSTOM-1"));
+        assert!(reloaded.list_traps().iter().any(|t| t.id == "TRAP-CUSTOM-1"));
+
+        // 6. Delete each created item
+        assert!(reloaded.delete_web_rule("VP-CUSTOM-TEST").unwrap().0);
+        assert!(reloaded.delete_agent_sig("my-ai-bot-v2").unwrap().0);
+        assert!(reloaded.delete_lure("LURE-CUSTOM-1").unwrap().0);
+        assert!(reloaded.delete_trap("TRAP-CUSTOM-1").unwrap().0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

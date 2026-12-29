@@ -43,6 +43,9 @@ enum Commands {
         /// Override guard mode: deceive | block | monitor
         #[arg(long)]
         mode: Option<String>,
+        /// Disable Admin Console authentication (for trusted local debugging only)
+        #[arg(long, default_value_t = false)]
+        no_auth: bool,
     },
     /// Export built-in default rule packs (web patches, agent sigs & honeypots) to disk
     ExportRules {
@@ -112,7 +115,9 @@ async fn main() -> Result<()> {
             admin_listen,
             upstream,
             mode,
+            no_auth,
         } => {
+            let config_path = config.clone();
             let mut cfg = match config {
                 Some(p) => AppConfig::load_from_file(&p)?,
                 None => AppConfig::default(),
@@ -126,10 +131,11 @@ async fn main() -> Result<()> {
             if let Some(addr) = admin_listen {
                 cfg.server.admin_listen = addr;
             }
-            if let Some(up) = upstream {
-                if let Some(first) = cfg.routes.first_mut() {
-                    first.upstream = up;
-                }
+            if let Some(up) = upstream
+                && let Some(first) = cfg.routes.first_mut()
+            {
+                first.upstream = up.clone();
+                first.upstreams = vec![up];
             }
             if let Some(m) = mode {
                 cfg.server.mode = match m.to_ascii_lowercase().as_str() {
@@ -138,8 +144,11 @@ async fn main() -> Result<()> {
                     _ => GuardMode::Deceive,
                 };
             }
+            if no_auth {
+                cfg.server.admin_no_auth = true;
+            }
 
-            let core = NanoWafCore::new(cfg.clone());
+            let core = NanoWafCore::with_config_path(cfg.clone(), config_path);
             core.rules.spawn_hot_reload_watcher();
             let rs = core.rules.summary();
             info!(
@@ -154,6 +163,17 @@ async fn main() -> Result<()> {
                 rs.honeypot_traps_count,
                 rs.fingerprint_chaos_enabled
             );
+            if let Some(pw) = core.generated_admin_password()
+                && !cfg.server.admin_no_auth
+            {
+                info!("============================================================");
+                info!("  NanoWAF Admin Console Initial Credentials");
+                info!("  URL:      http://{}", cfg.server.admin_listen);
+                info!("  Username: admin");
+                info!("  Password: {}", pw);
+                info!("  (Override with NANOWAF_ADMIN_PASSWORD or change in UI)");
+                info!("============================================================");
+            }
 
             let proxy_core = core.clone();
             let admin_core = core.clone();
@@ -169,10 +189,10 @@ async fn main() -> Result<()> {
         }
         Commands::ImportYarx { pocs_dir, output } => {
             let (toml_content, stats) = nanowaf::deception::import_yarx_pocs_to_toml(&pocs_dir)?;
-            if let Some(parent) = output.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&output, toml_content)?;
             println!(
