@@ -92,6 +92,10 @@ pub fn inspect_rce(location: &str, input: &str) -> Option<Finding> {
         ("powershell -w hidden", "L1-RCE-PS", "Hidden PowerShell execution"),
         ("cmd.exe /c", "L1-RCE-CMD", "Windows cmd.exe /c execution"),
         ("cmd /c ", "L1-RCE-CMD", "Windows cmd /c execution"),
+        ("| set /a ", "L1-RCE-CMD", "Windows cmd arithmetic `set /a` injection"),
+        ("|set /a ", "L1-RCE-CMD", "Windows cmd arithmetic `set /a` injection"),
+        ("& set /a ", "L1-RCE-CMD", "Windows cmd arithmetic `set /a` injection"),
+        ("; set /a ", "L1-RCE-CMD", "Windows cmd arithmetic `set /a` injection"),
         ("certutil -urlcache", "L1-RCE-LOLBIN", "Windows certutil download LOLBin"),
         ("mshta http", "L1-RCE-LOLBIN", "Windows mshta remote execution"),
         ("/???/", "L1-RCE-WILDCARD", "POSIX wildcard command obfuscation (`/???/...`)"),
@@ -187,6 +191,7 @@ pub fn inspect_rce(location: &str, input: &str) -> Option<Finding> {
     // 3. Chained command separators: `;`, `|`, `||`, `&&`, `&`, `\n`, `\r`, `\r\n`
     let is_http_url = lower.starts_with("http://") || lower.starts_with("https://");
     let query_qmark_pos = if is_http_url { lower.find('?') } else { None };
+    let is_graphql_doc = looks_like_graphql_document(effective);
     let bytes = lower.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -209,8 +214,19 @@ pub fn inspect_rce(location: &str, input: &str) -> Option<Finding> {
                 && query_qmark_pos.map(|q| i > q).unwrap_or(false);
 
             if let Some(m) = match_shell_command(after) {
-                let looks_like_shell = if is_benign_url_query_amp
-                    && (m.rest_same_line.is_empty() || m.rest_same_line.starts_with('&'))
+                let is_benign_graphql_field = is_newline_sep
+                    && is_graphql_doc
+                    && !m.explicit_bin_path
+                    && m.class == CommandClass::Standalone
+                    && m.rest_same_line
+                        .split(['\n', '\r'])
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty();
+                let looks_like_shell = if is_benign_graphql_field
+                    || (is_benign_url_query_amp
+                        && (m.rest_same_line.is_empty() || m.rest_same_line.starts_with('&')))
                 {
                     false
                 } else if !is_newline_sep {
@@ -343,7 +359,6 @@ fn decode_ansi_c_quote(input: &str, dollar_pos: usize) -> Option<(String, usize,
             return Some((out, i + 1, had_esc));
         }
         if bytes[i] == b'\\' && i + 1 < len {
-            had_esc = true;
             match bytes[i + 1] {
                 b'x' | b'X' => {
                     let mut j = i + 2;
@@ -352,6 +367,7 @@ fn decode_ansi_c_quote(input: &str, dollar_pos: usize) -> Option<(String, usize,
                     }
                     if j > i + 2 {
                         if let Ok(val) = u8::from_str_radix(&input[i + 2..j], 16) {
+                            had_esc = true;
                             out.push(val as char);
                             i = j;
                             continue;
@@ -364,6 +380,7 @@ fn decode_ansi_c_quote(input: &str, dollar_pos: usize) -> Option<(String, usize,
                         j += 1;
                     }
                     if let Ok(val) = u8::from_str_radix(&input[i + 1..j], 8) {
+                        had_esc = true;
                         out.push(val as char);
                         i = j;
                         continue;
@@ -372,6 +389,7 @@ fn decode_ansi_c_quote(input: &str, dollar_pos: usize) -> Option<(String, usize,
                 b'u' if i + 5 < len => {
                     if let Ok(cp) = u32::from_str_radix(&input[i + 2..i + 6], 16) {
                         if let Some(ch) = char::from_u32(cp) {
+                            had_esc = true;
                             out.push(ch);
                             i += 6;
                             continue;
@@ -379,23 +397,32 @@ fn decode_ansi_c_quote(input: &str, dollar_pos: usize) -> Option<(String, usize,
                     }
                 }
                 b'n' => {
+                    had_esc = true;
                     out.push('\n');
                     i += 2;
                     continue;
                 }
                 b'r' => {
+                    had_esc = true;
                     out.push('\r');
                     i += 2;
                     continue;
                 }
                 b't' => {
+                    had_esc = true;
                     out.push('\t');
                     i += 2;
                     continue;
                 }
                 other => {
-                    out.push(other as char);
-                    i += 2;
+                    if other.is_ascii() {
+                        out.push(other as char);
+                        i += 2;
+                    } else {
+                        let ch = input[i + 1..].chars().next()?;
+                        out.push(ch);
+                        i += 1 + ch.len_utf8();
+                    }
                     continue;
                 }
             }
@@ -417,8 +444,9 @@ fn decode_bash_locale_quote(input: &str, dollar_pos: usize) -> Option<(String, u
             return Some((out, i + 1, false));
         }
         if bytes[i] == b'\\' && i + 1 < len {
-            out.push(bytes[i + 1] as char);
-            i += 2;
+            let ch = input[i + 1..].chars().next()?;
+            out.push(ch);
+            i += 1 + ch.len_utf8();
             continue;
         }
         let ch = input[i..].chars().next()?;
@@ -588,6 +616,89 @@ fn detect_brace_expansion_cmd(lower: &str) -> Option<&'static str> {
     None
 }
 
+fn looks_like_graphql_document(s: &str) -> bool {
+    let t = s.trim();
+    let starts_gql = t.starts_with("query")
+        || t.starts_with("mutation")
+        || t.starts_with("subscription")
+        || t.starts_with("fragment")
+        || t.starts_with('{');
+    if !starts_gql || !t.ends_with('}') {
+        return false;
+    }
+    let opens = t.bytes().filter(|&b| b == b'{').count();
+    let closes = t.bytes().filter(|&b| b == b'}').count();
+    opens >= 1 && opens == closes
+}
+
+fn is_clean_shell_snippet(inner: &str) -> bool {
+    if inner.contains('\u{FFFD}') {
+        return false;
+    }
+    let mut non_ascii = 0usize;
+    for ch in inner.chars() {
+        if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r') {
+            return false;
+        }
+        if !ch.is_ascii() {
+            non_ascii += 1;
+        }
+    }
+    non_ascii * 4 <= inner.chars().count()
+}
+
+fn looks_like_backtick_shell_command(inner: &str) -> bool {
+    if !is_clean_shell_snippet(inner) {
+        return false;
+    }
+    // Reject regex character classes & LaTeX snippets accidentally bounded by two backticks
+    if inner.contains("\\\\") || inner.contains("[!") || inner.contains("]+") {
+        return false;
+    }
+    let first_tok = inner
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&' | '>' | '<'))
+        .next()
+        .unwrap_or("");
+    if first_tok.is_empty() || first_tok.len() > 64 {
+        return false;
+    }
+    let cleaned: String = first_tok
+        .replace("''", "")
+        .replace("\"\"", "")
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect();
+    let cleaned_lower = cleaned.to_ascii_lowercase();
+    let base = if cleaned_lower.starts_with('/') || cleaned_lower.starts_with("./") {
+        cleaned_lower.rsplit('/').next().unwrap_or(&cleaned_lower)
+    } else {
+        cleaned_lower.as_str()
+    };
+
+    if match_known_cmd_name(base).is_some() {
+        return true;
+    }
+    // Explicit POSIX binary path or wildcard bin path (`/bin/...`, `/usr/local/bin/...`, `/???/c?t`)
+    if cleaned_lower.starts_with("/bin/")
+        || cleaned_lower.starts_with("/usr/")
+        || cleaned_lower.starts_with("/sbin/")
+        || cleaned_lower.starts_with("./")
+        || is_wildcard_posix_bin_path(&cleaned_lower)
+    {
+        return true;
+    }
+    // Shell variable execution / expansion / pipelines inside backticks (e.g. `$a`, `a=id;$a`, `cmd|sh`)
+    if inner.contains("$(")
+        || inner.contains("${")
+        || (inner.contains(';') && inner.contains('$'))
+        || inner.contains("/etc/")
+        || inner.contains("/dev/tcp/")
+    {
+        return true;
+    }
+    false
+}
+
 fn extract_command_substitution(
     s: &str,
     is_binary_extract: bool,
@@ -616,6 +727,12 @@ fn extract_command_substitution(
             let valid = !inner.is_empty()
                 && inner.len() <= 512
                 && inner.bytes().filter(|&b| b == b'\n').count() < 3
+                && is_clean_shell_snippet(inner)
+                && inner
+                    .bytes()
+                    .next()
+                    .map(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'$' | b'\'' | b'"' | b'\\' | b'?'))
+                    .unwrap_or(false)
                 && (!is_binary_extract
                     || (inner.len() >= 2
                         && inner.bytes().all(|b| {
@@ -643,9 +760,7 @@ fn extract_command_substitution(
             let valid = !inner.is_empty()
                 && inner.len() <= 256
                 && inner.bytes().filter(|&b| b == b'\n').count() < 2
-                && inner.bytes().any(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'$' | b'?' | b'*')
-                })
+                && looks_like_backtick_shell_command(inner)
                 && (!is_binary_extract
                     || (inner.len() >= 2
                         && (inner.contains(' ')
@@ -712,6 +827,7 @@ fn match_known_cmd_name(cmd: &str) -> Option<&'static str> {
         "xxd",
         "nslookup",
         "dig",
+        "getent",
         "ping",
         "telnet",
         "awk",
@@ -1095,6 +1211,10 @@ mod tests {
             "https://example.com/page?foo=bar&id=42",
             "https://example.com/page?foo=bar&id",
             "Inline Math\r\n------------------\r\nInline math has 1 or 2 forms and a&b",
+            "[Launcher] Starting in `production` env, Vue v3.2.47",
+            "Run `npm install` before starting",
+            "query PostComments($postId: ID!) {\n  postComments(postId: $postId) {\n    id\n    name\n  }\n}",
+            "telemetry $'\\¦non-ascii\\Û' and $\"\\¦utf8\" safe",
         ] {
             assert!(
                 inspect_rce("json.field", benign).is_none(),

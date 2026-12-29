@@ -28,7 +28,7 @@ pub fn inspect_xss(location: &str, input: &str) -> Option<Finding> {
         return None;
     }
 
-    // 1. Dangerous executable URI schemes (ignore benign no-op placeholders like `javascript:;`, `javascript:void(0)`, `javascript:void 0;`)
+    // 1. Dangerous executable URI schemes (ignore benign no-ops & plain prose titles like `JavaScript: Basics of JavaScript Language`)
     for scheme in ["javascript:", "vbscript:", "livescript:"] {
         if let Some((pos, tail)) = find_scheme_and_tail_ignoring_ws(&lower, scheme) {
             let trimmed_tail = tail.trim();
@@ -41,7 +41,22 @@ pub fn inspect_xss(location: &str, input: &str) -> Option<Finding> {
                 || trimmed_tail.starts_with(";\"")
                 || trimmed_tail.starts_with(";'")
                 || trimmed_tail.starts_with(";\\");
-            if !benign_noop {
+            let in_html_attr = lower.contains('<')
+                || lower.contains("href=")
+                || lower.contains("src=")
+                || lower.contains("action=");
+            let looks_like_prose_title = scheme == "javascript:"
+                && !in_html_attr
+                && tail.starts_with(' ')
+                && trimmed_tail.contains(' ')
+                && !trimmed_tail.bytes().any(|b| {
+                    matches!(
+                        b,
+                        b'(' | b')' | b'=' | b';' | b'.' | b'[' | b']' | b'{' | b'}' | b'`' | b'/' | b'\\' | b'%' | b'&' | b'+' | b'!' | b'~' | b'$' | b'?' | b'\'' | b'"'
+                    )
+                })
+                && !contains_xss_sink_token(trimmed_tail);
+            if !benign_noop && !looks_like_prose_title {
                 return Some(Finding {
                     layer: Layer::L1WebSemantic,
                     category: "xss".into(),
@@ -134,6 +149,49 @@ pub fn inspect_xss(location: &str, input: &str) -> Option<Finding> {
         }
     }
 
+    // 5.5 Modern JS XSS idioms: optional chaining (`alert?.(`), grouped invocation (`(alert)(`),
+    // and prototype-pollution constructor chains (`__proto__[...]=...constructor(`)
+    for idiom in [
+        "alert?.(",
+        "confirm?.(",
+        "prompt?.(",
+        "eval?.(",
+        "(alert)(",
+        "(confirm)(",
+        "(prompt)(",
+        "(eval)(",
+    ] {
+        if lower.contains(idiom) {
+            return Some(Finding {
+                layer: Layer::L1WebSemantic,
+                category: "xss".into(),
+                rule_id: "L1-XSS-JS-CALL".into(),
+                severity: Severity::Critical,
+                score: 85,
+                location: location.into(),
+                matched_sample: truncate(input, 100),
+                explanation: format!("JavaScript execution idiom `{idiom}` detected"),
+                token_trace: Some(format!("js_call={idiom}")),
+            });
+        }
+    }
+    if (lower.contains("__proto__[") || lower.contains("constructor[prototype]"))
+        && (lower.contains(".constructor(") || lower.contains("alert(") || lower.contains("eval("))
+    {
+        return Some(Finding {
+            layer: Layer::L1WebSemantic,
+            category: "xss".into(),
+            rule_id: "L1-XSS-PROTO-GADGET".into(),
+            severity: Severity::Critical,
+            score: 90,
+            location: location.into(),
+            matched_sample: truncate(input, 100),
+            explanation: "Prototype pollution paired with JS constructor/execution gadget detected"
+                .into(),
+            token_trace: Some("proto_gadget".into()),
+        });
+    }
+
     // 6. JS string/statement breakout paired with DOM/execution sink
     let has_js_breakout = lower.contains("'-")
         || lower.contains("\"-")
@@ -141,6 +199,8 @@ pub fn inspect_xss(location: &str, input: &str) -> Option<Finding> {
         || lower.contains("\";")
         || lower.contains("');")
         || lower.contains("\");")
+        || lower.contains("\"));")
+        || lower.contains("'));")
         || lower.contains("${")
         || lower.contains("top['")
         || lower.contains("window['")
@@ -575,22 +635,51 @@ fn find_event_handler(s: &str) -> Option<&'static str> {
         "onclick",
         "onmouseover",
         "onmouseenter",
+        "onmousemove",
+        "onmouseout",
+        "onmousedown",
+        "onmouseup",
         "onfocus",
+        "onfocusin",
+        "onfocusout",
         "onblur",
         "oninput",
         "onchange",
         "onsubmit",
+        "onreset",
+        "onselect",
         "onkeydown",
         "onkeyup",
         "onkeypress",
+        "onwheel",
+        "onscroll",
+        "onresize",
+        "oncopy",
+        "oncut",
+        "onpaste",
+        "ondrag",
+        "ondrop",
+        "oncontextmenu",
         "onanimationstart",
+        "onanimationend",
+        "ontransitionend",
         "ontoggle",
         "onpointerenter",
         "onpointerover",
+        "onpointerdown",
+        "onpointerup",
+        "onpointermove",
         "onauxclick",
         "onbeforeinput",
         "onbegin",
         "onpageshow",
+        "onhashchange",
+        "onpopstate",
+        "onunload",
+        "onbeforeunload",
+        "onplay",
+        "onended",
+        "oncanplay",
         "onstart",
         "onfinish",
         "oncontentvisibilityautostatechange",

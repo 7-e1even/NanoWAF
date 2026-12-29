@@ -42,12 +42,19 @@ pub fn inspect_path_traversal(location: &str, input: &str) -> Option<Finding> {
     const SENSITIVE_TARGETS: &[&str] = &[
         "/etc/passwd",
         "/etc/shadow",
+        "/etc/group",
         "/etc/hosts",
         "/proc/self/environ",
         "/proc/self/cmdline",
         "/proc/version",
         "windows/win.ini",
         "windows/system32/drivers/etc/hosts",
+        "/c$/users/",
+        "/c$/windows/",
+        "/d$/",
+        "/admin$/",
+        "ntuser.dat",
+        "boot.ini",
         ".ssh/id_rsa",
         ".ssh/authorized_keys",
         ".aws/credentials",
@@ -834,8 +841,30 @@ fn is_arithmetic_probe(compact: &str) -> bool {
     false
 }
 
-/// XXE (XML External Entity & External DTD Subset) & Unsafe Deserialization (Fastjson / Java / XStream / PHP / YAML / NoSQL / LDAP).
+/// XXE (XML External Entity & External DTD Subset) & Unsafe Deserialization (Fastjson / Java / XStream / PHP / YAML / NoSQL / LDAP / SSI).
 pub fn inspect_xxe_and_deser(location: &str, input: &str) -> Option<Finding> {
+    let loc_lower = location.to_ascii_lowercase();
+    if [
+        "[$ne]", "[$gt]", "[$gte]", "[$lt]", "[$lte]", "[$regex]", "[$where]", "[$nin]",
+        "[$exists]", "[$expr]", "[$or]", "[$and]", "[$function]",
+    ]
+    .iter()
+    .any(|op| loc_lower.contains(op))
+    {
+        return Some(Finding {
+            layer: Layer::L1WebSemantic,
+            category: "nosql_injection".into(),
+            rule_id: "L1-NOSQL-OP".into(),
+            severity: Severity::High,
+            score: 80,
+            location: location.into(),
+            matched_sample: truncate(&format!("{location}={input}"), 120),
+            explanation:
+                "MongoDB/NoSQL bracket query operator injection (`[$ne]`/`[$regex]`/`[$where]`) detected"
+                    .into(),
+            token_trace: Some(truncate(location, 60)),
+        });
+    }
     if input.len() < 8 {
         return None;
     }
@@ -891,7 +920,7 @@ pub fn inspect_xxe_and_deser(location: &str, input: &str) -> Option<Finding> {
         }
     }
 
-    // 1C. XInclude injection (`<xi:include ... href=...`)
+    // 1C. XInclude injection (`<xi:include ... href=...`) & External XML Schema SSRF (`schemaLocation="http...`)
     if lower.contains("<xi:include") && lower.contains("href=") {
         return Some(Finding {
             layer: Layer::L1WebSemantic,
@@ -904,6 +933,47 @@ pub fn inspect_xxe_and_deser(location: &str, input: &str) -> Option<Finding> {
             explanation: "XML XInclude external resource inclusion (`<xi:include>`) detected".into(),
             token_trace: Some("xml=xi:include".into()),
         });
+    }
+    if (lower.contains("schemalocation=") || lower.contains("nonamespaceschemalocation="))
+        && (lower.contains("http://") || lower.contains("https://"))
+        && !lower.contains("w3.org/")
+    {
+        return Some(Finding {
+            layer: Layer::L1WebSemantic,
+            category: "xxe".into(),
+            rule_id: "L1-XXE-EXTERNAL-SCHEMA".into(),
+            severity: Severity::High,
+            score: 85,
+            location: location.into(),
+            matched_sample: truncate(input, 120),
+            explanation: "XML external schemaLocation reference detected".into(),
+            token_trace: Some("xml=external_schema".into()),
+        });
+    }
+
+    // 1D. Server-Side Includes (SSI) injection (`<!--#exec cmd=...-->`, `<!--#include virtual=...-->`)
+    if let Some(pos) = lower.find("<!--#") {
+        let after = &lower[pos + 5..];
+        let is_ssi = [
+            "exec ", "exec\t", "include ", "include\t", "echo ", "config ", "fsize ",
+            "flastmod ", "set ", "printenv", "if ",
+        ]
+        .iter()
+        .any(|d| after.starts_with(d));
+        if is_ssi {
+            return Some(Finding {
+                layer: Layer::L1WebSemantic,
+                category: "rce".into(),
+                rule_id: "L1-SSI-DIRECTIVE".into(),
+                severity: Severity::Critical,
+                score: 90,
+                location: location.into(),
+                matched_sample: truncate(&input[pos..], 120),
+                explanation: "Server-Side Includes (SSI) directive injection (`<!--#...-->`) detected"
+                    .into(),
+                token_trace: Some("ssi_directive".into()),
+            });
+        }
     }
 
     // 2. Fastjson / Jackson polymorphic `@type` gadget chains
@@ -993,8 +1063,26 @@ pub fn inspect_xxe_and_deser(location: &str, input: &str) -> Option<Finding> {
         });
     }
 
-    // 6. NoSQL Injection operator marker (emitted by JSON parser for `$regex`, `$ne`, `$where`, etc.)
-    if input.starts_with("__NOSQL_OP__:") {
+    // 6. NoSQL Injection: JSON `$op` marker, query/form bracket operators (`user[$ne]`), MongoDB expressions & JS timing DoS
+    let loc_lower = location.to_ascii_lowercase();
+    let has_nosql_bracket_key = [
+        "[$ne]", "[$gt]", "[$gte]", "[$lt]", "[$lte]", "[$regex]", "[$where]", "[$nin]",
+        "[$exists]", "[$expr]", "[$or]", "[$and]", "[$function]",
+    ]
+    .iter()
+    .any(|op| loc_lower.contains(op) || lower.contains(op));
+    let has_nosql_expr = lower.contains("$where:")
+        || lower.contains("$where\":")
+        || lower.contains("$or: [")
+        || lower.contains("$or\":[")
+        || lower.contains("$ne:")
+        || lower.contains("$regex:")
+        || (lower.contains("db.")
+            && [".insert(", ".find(", ".findone(", ".drop(", ".remove(", ".update(", ".eval("]
+                .iter()
+                .any(|m| lower.contains(m)))
+        || (lower.contains("new date()") && lower.contains("while("));
+    if input.starts_with("__NOSQL_OP__:") || has_nosql_bracket_key || has_nosql_expr {
         return Some(Finding {
             layer: Layer::L1WebSemantic,
             category: "nosql_injection".into(),
@@ -1004,23 +1092,30 @@ pub fn inspect_xxe_and_deser(location: &str, input: &str) -> Option<Finding> {
             location: location.into(),
             matched_sample: truncate(input, 120),
             explanation:
-                "MongoDB/NoSQL query operator injection (`$ne`/`$regex`/`$where`/etc.) detected"
+                "MongoDB/NoSQL query operator or expression injection (`$ne`/`$regex`/`$where`/etc.) detected"
                     .into(),
             token_trace: Some(truncate(input, 60)),
         });
     }
 
-    // 7. LDAP Injection filter syntax breakout
-    if (lower.contains("*)(")
+    // 7. LDAP Injection (RFC 4515 filter boolean breakout & Extensible Match OID syntax)
+    let has_ldap_breakout = (lower.contains("*)(")
+        || lower.contains("*(|")
         || lower.contains(")(|")
         || lower.contains(")(&")
+        || lower.contains(")(!")
         || lower.contains("))(|("))
         && (lower.contains("=(")
             || lower.contains("=*")
             || lower.contains("uid=")
             || lower.contains("userpassword=")
-            || lower.contains("objectclass="))
-    {
+            || lower.contains("objectclass=")
+            || lower.contains("cn="));
+    let has_ldap_nested_filter = lower.contains("(&(")
+        && (lower.contains("(!(") || lower.contains("(|("))
+        && (lower.contains("uid=") || lower.contains("userpassword=") || lower.contains("objectclass="));
+    let has_ldap_oid_match = lower.contains(":2.5.13.") && lower.contains(":=");
+    if has_ldap_breakout || has_ldap_nested_filter || has_ldap_oid_match {
         return Some(Finding {
             layer: Layer::L1WebSemantic,
             category: "ldap_injection".into(),
@@ -1029,7 +1124,7 @@ pub fn inspect_xxe_and_deser(location: &str, input: &str) -> Option<Finding> {
             score: 85,
             location: location.into(),
             matched_sample: truncate(input, 120),
-            explanation: "LDAP filter boolean breakout injection detected".into(),
+            explanation: "LDAP filter boolean breakout / extensible-match injection detected".into(),
             token_trace: Some("ldap_filter_breakout".into()),
         });
     }

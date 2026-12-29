@@ -11,19 +11,22 @@ use crate::pipeline::NanoWafCore;
 use crate::types::{Action, InspectionDecision, RequestContext};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
+use dashmap::DashMap;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
-use hyper::body::{Frame, Incoming};
+use hyper::body::{Body as _, Frame, Incoming};
+use hyper::client::conn::http1::SendRequest;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as ServerBuilder;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::rustls::server::ResolvesServerCert;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig as TlsServerConfig};
@@ -33,6 +36,54 @@ use tracing::{error, info, warn};
 use xxhash_rust::xxh3::xxh3_64;
 
 type RespBody = BoxBody<Bytes, Infallible>;
+type UpstreamKey = (String, String, u16);
+
+const UPSTREAM_POOL_MAX_IDLE_PER_HOST: usize = 128;
+const UPSTREAM_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+
+struct PooledConn {
+    sender: SendRequest<Full<Bytes>>,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct UpstreamPool {
+    idle: DashMap<UpstreamKey, Mutex<Vec<PooledConn>>>,
+}
+
+impl UpstreamPool {
+    fn take(&self, key: &UpstreamKey) -> Option<SendRequest<Full<Bytes>>> {
+        let entry = self.idle.get(key)?;
+        let mut list = entry.lock();
+        let now = Instant::now();
+        while let Some(conn) = list.pop() {
+            if now.duration_since(conn.last_used) <= UPSTREAM_POOL_IDLE_TTL
+                && !conn.sender.is_closed()
+            {
+                return Some(conn.sender);
+            }
+        }
+        None
+    }
+
+    fn put(&self, key: UpstreamKey, sender: SendRequest<Full<Bytes>>) {
+        if sender.is_closed() {
+            return;
+        }
+        let entry = self.idle.entry(key).or_insert_with(|| Mutex::new(Vec::new()));
+        let mut list = entry.lock();
+        let now = Instant::now();
+        list.retain(|c| {
+            now.duration_since(c.last_used) <= UPSTREAM_POOL_IDLE_TTL && !c.sender.is_closed()
+        });
+        if list.len() < UPSTREAM_POOL_MAX_IDLE_PER_HOST {
+            list.push(PooledConn {
+                sender,
+                last_used: now,
+            });
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct ChallengeVerifyPayload {
@@ -63,12 +114,15 @@ pub async fn run_proxy_server(core: Arc<NanoWafCore>) -> Result<()> {
     }
 
     let tls_connector = build_tls_connector();
+    let upstream_pool = Arc::new(UpstreamPool::default());
 
     loop {
         let (stream, peer_addr) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
         let core = Arc::clone(&core);
         let tls_connector = tls_connector.clone();
         let tls_acceptor = tls_acceptor.clone();
+        let upstream_pool = Arc::clone(&upstream_pool);
 
         tokio::spawn(async move {
             let use_tls = if tls_at_start {
@@ -105,6 +159,7 @@ pub async fn run_proxy_server(core: Arc<NanoWafCore>) -> Result<()> {
                         peer_addr,
                         Arc::clone(&core),
                         tls_connector.clone(),
+                        Arc::clone(&upstream_pool),
                         (*ja4_arc).clone(),
                         true,
                     )
@@ -128,6 +183,7 @@ pub async fn run_proxy_server(core: Arc<NanoWafCore>) -> Result<()> {
                         peer_addr,
                         Arc::clone(&core),
                         tls_connector.clone(),
+                        Arc::clone(&upstream_pool),
                         None,
                         false,
                     )
@@ -175,6 +231,7 @@ async fn handle_request(
     peer_addr: SocketAddr,
     core: Arc<NanoWafCore>,
     tls_connector: TlsConnector,
+    upstream_pool: Arc<UpstreamPool>,
     conn_ja4: Option<String>,
     is_https: bool,
 ) -> Result<Response<RespBody>, Infallible> {
@@ -1031,6 +1088,7 @@ async fn handle_request(
         &decision,
         &core,
         &tls_connector,
+        &upstream_pool,
         is_https,
         waiting_room_set_cookie,
     )
@@ -1078,6 +1136,7 @@ async fn forward_to_upstream(
     decision: &InspectionDecision,
     core: &Arc<NanoWafCore>,
     tls_connector: &TlsConnector,
+    upstream_pool: &Arc<UpstreamPool>,
     is_https: bool,
     waiting_room_set_cookie: Option<String>,
 ) -> Result<Response<RespBody>> {
@@ -1125,94 +1184,151 @@ async fn forward_to_upstream(
     let orig_client_host = ctx.header("host").filter(|h| !h.is_empty());
     let preserve_host = route.preserve_host && orig_client_host.is_some();
 
-    let mut req_builder = Request::builder().method(method).uri(path_and_query);
-    for (k, v) in orig_headers {
-        let kl = k.as_str().to_ascii_lowercase();
-        if matches!(
-            kl.as_str(),
-            "host"
-                | "connection"
-                | "keep-alive"
-                | "proxy-connection"
-                | "transfer-encoding"
-                | "content-length"
-        ) {
-            continue;
-        }
-        if preserve_host
-            && matches!(
+    let build_upstream_req = |body_clone: Bytes| -> Result<Request<Full<Bytes>>> {
+        let mut req_builder = Request::builder().method(method).uri(path_and_query);
+        for (k, v) in orig_headers {
+            let kl = k.as_str().to_ascii_lowercase();
+            if matches!(
                 kl.as_str(),
-                "x-forwarded-host" | "x-real-ip" | "x-forwarded-proto"
-            )
-        {
-            continue;
+                "host"
+                    | "connection"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "transfer-encoding"
+                    | "content-length"
+            ) {
+                continue;
+            }
+            if preserve_host
+                && matches!(
+                    kl.as_str(),
+                    "x-forwarded-host" | "x-real-ip" | "x-forwarded-proto"
+                )
+            {
+                continue;
+            }
+            req_builder = req_builder.header(k, v);
         }
-        req_builder = req_builder.header(k, v);
-    }
 
-    if let (true, Some(orig_host)) = (route.preserve_host, orig_client_host) {
+        if let (true, Some(orig_host)) = (route.preserve_host, orig_client_host) {
+            req_builder = req_builder
+                .header("host", orig_host)
+                .header("x-forwarded-host", orig_host)
+                .header("x-real-ip", &ctx.client_ip)
+                .header("x-forwarded-proto", if is_https { "https" } else { "http" });
+        } else {
+            let host_header =
+                if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+                    host.clone()
+                } else {
+                    format!("{host}:{port}")
+                };
+            req_builder = req_builder.header("host", host_header);
+        }
         req_builder = req_builder
-            .header("host", orig_host)
-            .header("x-forwarded-host", orig_host)
-            .header("x-real-ip", &ctx.client_ip)
-            .header("x-forwarded-proto", if is_https { "https" } else { "http" });
-    } else {
-        let host_header =
-            if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
-                host.clone()
-            } else {
-                format!("{host}:{port}")
-            };
-        req_builder = req_builder.header("host", host_header);
-    }
-    req_builder = req_builder
-        .header("content-length", body.len().to_string())
-        .header("x-nanowaf-request-id", &ctx.request_id);
+            .header("content-length", body_clone.len().to_string())
+            .header("x-nanowaf-request-id", &ctx.request_id);
 
-    let mut upstream_req = req_builder.body(Full::new(body))?;
-    if !route.header_rules.is_empty() {
-        vip::apply_header_rules_to_map(upstream_req.headers_mut(), &route.header_rules, "request");
-    }
+        let mut req = req_builder.body(Full::new(body_clone))?;
+        if !route.header_rules.is_empty() {
+            vip::apply_header_rules_to_map(req.headers_mut(), &route.header_rules, "request");
+        }
+        Ok(req)
+    };
 
     let timeout_dur = Duration::from_secs(cfg.server.upstream_timeout_secs.max(1));
-    let tcp = tokio::time::timeout(timeout_dur, TcpStream::connect((host.as_str(), port)))
-        .await
-        .map_err(|_| {
-            anyhow!(
-                "upstream TCP connect timed out after {}s",
-                timeout_dur.as_secs()
-            )
-        })??;
+    let connect_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.as_str())
+        .to_string();
+    let pool_key: UpstreamKey = (scheme.to_string(), connect_host.clone(), port);
 
-    let upstream_resp: Response<Incoming> = if scheme == "https" {
-        let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-            .map_err(|_| anyhow!("invalid TLS server name: {host}"))?;
-        let tls_stream = tokio::time::timeout(timeout_dur, tls_connector.connect(server_name, tcp))
+    // Fast path: reuse an idle keep-alive connection from the upstream pool; transparently retry once on stale socket.
+    let mut pooled_sender: Option<SendRequest<Full<Bytes>>> = None;
+    let mut pooled_resp: Option<Response<Incoming>> = None;
+    while let Some(mut sender) = upstream_pool.take(&pool_key) {
+        if sender.ready().await.is_err() {
+            continue;
+        }
+        let req_try = build_upstream_req(body.clone())?;
+        match tokio::time::timeout(timeout_dur, sender.send_request(req_try)).await {
+            Ok(Ok(resp)) => {
+                pooled_sender = Some(sender);
+                pooled_resp = Some(resp);
+                break;
+            }
+            Ok(Err(_)) => {
+                // Idle keep-alive socket was closed by upstream; try another or dial fresh.
+                continue;
+            }
+            Err(_) => {
+                return Err(anyhow!(
+                    "upstream {} response timed out after {}s",
+                    scheme.to_ascii_uppercase(),
+                    timeout_dur.as_secs()
+                ));
+            }
+        }
+    }
+
+    let (upstream_sender, upstream_resp): (SendRequest<Full<Bytes>>, Response<Incoming>) =
+        if let (Some(sender), Some(resp)) = (pooled_sender, pooled_resp) {
+            (sender, resp)
+        } else {
+            let upstream_req = build_upstream_req(body)?;
+            let tcp = tokio::time::timeout(
+                timeout_dur,
+                TcpStream::connect((connect_host.as_str(), port)),
+            )
             .await
-            .map_err(|_| anyhow!("upstream TLS handshake timed out"))??;
-        let io = TokioIo::new(tls_stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        tokio::time::timeout(timeout_dur, sender.send_request(upstream_req))
-            .await
-            .map_err(|_| anyhow!("upstream HTTPS response timed out"))??
-    } else {
-        let io = TokioIo::new(tcp);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        tokio::time::timeout(timeout_dur, sender.send_request(upstream_req))
-            .await
-            .map_err(|_| anyhow!("upstream HTTP response timed out"))??
-    };
+            .map_err(|_| {
+                anyhow!(
+                    "upstream TCP connect timed out after {}s",
+                    timeout_dur.as_secs()
+                )
+            })??;
+            let _ = tcp.set_nodelay(true);
+
+            if scheme == "https" {
+                let server_name = rustls::pki_types::ServerName::try_from(connect_host.clone())
+                    .map_err(|_| anyhow!("invalid TLS server name: {connect_host}"))?;
+                let tls_stream =
+                    tokio::time::timeout(timeout_dur, tls_connector.connect(server_name, tcp))
+                        .await
+                        .map_err(|_| anyhow!("upstream TLS handshake timed out"))??;
+                let io = TokioIo::new(tls_stream);
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let resp = tokio::time::timeout(timeout_dur, sender.send_request(upstream_req))
+                    .await
+                    .map_err(|_| anyhow!("upstream HTTPS response timed out"))??;
+                (sender, resp)
+            } else {
+                let io = TokioIo::new(tcp);
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let resp = tokio::time::timeout(timeout_dur, sender.send_request(upstream_req))
+                    .await
+                    .map_err(|_| anyhow!("upstream HTTP response timed out"))??;
+                (sender, resp)
+            }
+        };
 
     let status = upstream_resp.status();
     core.agent.record_upstream_status(client_id, status.as_u16());
 
     let (resp_parts, mut resp_body) = upstream_resp.into_parts();
+    let upstream_wants_close = resp_parts
+        .headers
+        .get("connection")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("close"))
+        .unwrap_or(false);
     let resp_ct = resp_parts
         .headers
         .get("content-type")
@@ -1511,6 +1627,9 @@ async fn forward_to_upstream(
         .record_http_status(&ctx.route_name, status.as_u16());
 
     if let Some(new_body) = mutated_body {
+        if stream_exhausted && !upstream_wants_close {
+            upstream_pool.put(pool_key, upstream_sender);
+        }
         let bytes = Bytes::from(new_body);
         builder = builder.header("content-length", bytes.len().to_string());
         let mut resp = builder.body(full_body(bytes)).unwrap();
@@ -1520,18 +1639,47 @@ async fn forward_to_upstream(
         return Ok(resp);
     }
 
+    // Fast path for already-drained small/empty responses: return Full body directly (no extra spawn) and recycle pooled socket.
+    if (stream_exhausted && prefetched.iter().all(|f| f.is_data()))
+        || (!should_buffer_text && resp_body.is_end_stream())
+    {
+        if !upstream_wants_close {
+            upstream_pool.put(pool_key, upstream_sender);
+        }
+        let mut resp = builder.body(full_body(Bytes::from(inspect_buf)))?;
+        if !route.header_rules.is_empty() {
+            vip::apply_header_rules_to_map(resp.headers_mut(), &route.header_rules, "response");
+        }
+        return Ok(resp);
+    }
+
     // Zero-copy streaming passthrough for remaining frames (and all binary/SSE responses)
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(32);
+    let pool_for_stream = Arc::clone(upstream_pool);
     tokio::spawn(async move {
         for frame in prefetched {
             if tx.send(Ok(frame)).await.is_err() {
                 return;
             }
         }
-        while let Some(Ok(frame)) = resp_body.frame().await {
-            if tx.send(Ok(frame)).await.is_err() {
-                break;
+        let mut drained_cleanly = true;
+        loop {
+            match resp_body.frame().await {
+                Some(Ok(frame)) => {
+                    if tx.send(Ok(frame)).await.is_err() {
+                        drained_cleanly = false;
+                        break;
+                    }
+                }
+                Some(Err(_)) => {
+                    drained_cleanly = false;
+                    break;
+                }
+                None => break,
             }
+        }
+        if drained_cleanly && !upstream_wants_close {
+            pool_for_stream.put(pool_key, upstream_sender);
         }
     });
 

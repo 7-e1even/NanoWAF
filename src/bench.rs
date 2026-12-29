@@ -492,11 +492,15 @@ fn run_blazehttp_eval(root: &Path) {
 }
 
 fn parse_raw_http_request(raw: &[u8]) -> Option<RequestContext> {
-    let text = String::from_utf8_lossy(raw);
-    let (head, body) = text
-        .split_once("\r\n\r\n")
-        .or_else(|| text.split_once("\n\n"))
-        .unwrap_or((&text, ""));
+    let (head_bytes, body_bytes): (&[u8], &[u8]) =
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            (&raw[..pos], &raw[pos + 4..])
+        } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+            (&raw[..pos], &raw[pos + 2..])
+        } else {
+            (raw, &[])
+        };
+    let head = String::from_utf8_lossy(head_bytes);
     let mut lines = head.lines();
     let req_line = lines.next()?.trim();
     let mut parts = req_line.split_whitespace();
@@ -530,7 +534,7 @@ fn parse_raw_http_request(raw: &[u8]) -> Option<RequestContext> {
         version,
         headers: headers_vec,
         header_map,
-        body: body.as_bytes().to_vec(),
+        body: body_bytes.to_vec(),
         route_name: "blaze".into(),
         upstream: "http://127.0.0.1:80".into(),
         ja4: None,

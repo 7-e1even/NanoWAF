@@ -1,0 +1,11 @@
+.git
+.github
+target
+references
+certs
+docs
+web/node_modules
+*.log
+.DS_Store
+nanowaf.toml
+data

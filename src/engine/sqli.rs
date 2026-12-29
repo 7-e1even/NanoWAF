@@ -218,7 +218,7 @@ fn inspect_sqli_slice(
         }
 
         if let Some((rule_id, score, severity, explanation, fp)) =
-            evaluate_tokens(&tokens, ctx, is_external_search_url)
+            evaluate_tokens(&tokens, ctx, is_external_search_url, input.contains("/*!"))
         {
             let trace = format!(
                 "ctx={} fp={} tokens=[{}]",
@@ -870,6 +870,7 @@ fn evaluate_tokens(
     tokens: &[Token],
     ctx: QuoteContext,
     is_external_search_url: bool,
+    has_mysql_version_comment: bool,
 ) -> Option<(&'static str, u32, Severity, String, String)> {
     let mut folded: Vec<&Token> = tokens
         .iter()
@@ -922,50 +923,54 @@ fn evaluate_tokens(
                     continue;
                 }
 
-                let valid_projection = match after_sel {
-                    Some(t) => {
-                        // Reject non-ASCII prose immediately after SELECT (`union select 关键字怎么用`)
-                        if !t.text.is_ascii() && t.kind == TokKind::Bareword {
-                            false
-                        } else if matches!(
-                            t.kind,
-                            TokKind::Number
-                                | TokKind::String
-                                | TokKind::Function
-                                | TokKind::Variable
-                                | TokKind::LParen
-                        ) || t.text == "*"
-                            || t.text.eq_ignore_ascii_case("NULL")
-                            || t.text.eq_ignore_ascii_case("ALL")
-                            || t.text.eq_ignore_ascii_case("DISTINCT")
-                        {
-                            true
-                        } else if t.kind == TokKind::Bareword && t.text.is_ascii() {
-                            // `UNION SELECT col1, col2` or `UNION SELECT col FROM tbl`
-                            // Reject natural English sentences like `"The union select members from each department to form a committee."`
-                            let immediate_comma = folded
-                                .get(sel_idx + 2)
-                                .map(|n| n.kind == TokKind::Comma)
-                                .unwrap_or(false);
-                            let immediate_from_valid = uppers[sel_idx + 2..]
-                                .iter()
-                                .take(5)
-                                .position(|w| w == "FROM")
-                                .map(|off| {
-                                    let after_tbl = sel_idx + 2 + off + 2;
-                                    let tail = folded.get(after_tbl..).unwrap_or(&[]);
-                                    !has_trailing_prose_tail(tail)
-                                })
-                                .unwrap_or(false);
-                            immediate_comma
-                                || immediate_from_valid
-                                || has_trail_comment
-                                || !matches!(ctx, QuoteContext::None)
-                        } else {
-                            has_trail_comment || !matches!(ctx, QuoteContext::None)
+                let valid_projection = if has_mysql_version_comment {
+                    true
+                } else {
+                    match after_sel {
+                        Some(t) => {
+                            // Reject non-ASCII prose immediately after SELECT (`union select 关键字怎么用`)
+                            if !t.text.is_ascii() && t.kind == TokKind::Bareword {
+                                false
+                            } else if matches!(
+                                t.kind,
+                                TokKind::Number
+                                    | TokKind::String
+                                    | TokKind::Function
+                                    | TokKind::Variable
+                                    | TokKind::LParen
+                            ) || t.text == "*"
+                                || t.text.eq_ignore_ascii_case("NULL")
+                                || t.text.eq_ignore_ascii_case("ALL")
+                                || t.text.eq_ignore_ascii_case("DISTINCT")
+                            {
+                                true
+                            } else if t.kind == TokKind::Bareword && t.text.is_ascii() {
+                                // `UNION SELECT col1, col2` or `UNION SELECT col FROM tbl`
+                                // Reject natural English sentences like `"The union select members from each department to form a committee."`
+                                let immediate_comma = folded
+                                    .get(sel_idx + 2)
+                                    .map(|n| n.kind == TokKind::Comma)
+                                    .unwrap_or(false);
+                                let immediate_from_valid = uppers[sel_idx + 2..]
+                                    .iter()
+                                    .take(5)
+                                    .position(|w| w == "FROM")
+                                    .map(|off| {
+                                        let after_tbl = sel_idx + 2 + off + 2;
+                                        let tail = folded.get(after_tbl..).unwrap_or(&[]);
+                                        !has_trailing_prose_tail(tail)
+                                    })
+                                    .unwrap_or(false);
+                                immediate_comma
+                                    || immediate_from_valid
+                                    || has_trail_comment
+                                    || !matches!(ctx, QuoteContext::None)
+                            } else {
+                                has_trail_comment || !matches!(ctx, QuoteContext::None)
+                            }
                         }
+                        None => false,
                     }
-                    None => false,
                 };
                 if valid_projection {
                     return Some((
@@ -1208,12 +1213,28 @@ fn evaluate_tokens(
                 continue;
             }
 
+            // Require `literal_truth` (`' OR 1`) to terminate cleanly or be followed by SQL syntax,
+            // NOT natural-language ordinals/nouns like `D'or 1st parfume` (`s:'D', &:or, 1:1, n:st, n:parfume`).
+            let literal_truth_tail_ok = match rhs.get(1) {
+                None => true,
+                Some(t) => matches!(
+                    t.kind,
+                    TokKind::Comment
+                        | TokKind::Semicolon
+                        | TokKind::RParen
+                        | TokKind::Logic
+                        | TokKind::Operator
+                        | TokKind::Arith
+                        | TokKind::Union
+                        | TokKind::Keyword
+                ),
+            };
             let literal_truth = rhs
                 .first()
                 .map(|t| t.kind == TokKind::Number)
                 .unwrap_or(false)
                 && folded[idx].text != "||"
-                && (has_trail_comment || !matches!(ctx, QuoteContext::None));
+                && (has_trail_comment || (!matches!(ctx, QuoteContext::None) && literal_truth_tail_ok));
 
             // Exact SQL tautology right after AND/OR: e.g. `2 and 2=2`, `' OR 'a'='a`, `1 OR 1=1`
             let exact_self_tautology_pos = rhs.windows(3).take(3).position(|w| {

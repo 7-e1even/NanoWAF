@@ -1008,7 +1008,7 @@ pub fn extract_printable_base64(input: &str) -> Vec<String> {
             raw_tok
         };
         let t = candidate_raw.trim().trim_start_matches('/');
-        if t.len() < 12 || t.len() > MAX_B64_TOKEN_LEN {
+        if t.len() < 10 || t.len() > MAX_B64_TOKEN_LEN {
             continue;
         }
         if !t
@@ -1022,11 +1022,23 @@ pub fn extract_printable_base64(input: &str) -> Vec<String> {
         let has_digit_or_pad = t
             .bytes()
             .any(|b| b.is_ascii_digit() || matches!(b, b'=' | b'+' | b'/'));
-        if !(has_upper && has_lower && has_digit_or_pad) {
+        if !(has_upper && has_lower) {
             continue;
         }
 
         if let Some(first_plain) = decode_b64_to_printable_utf8(t) {
+            // For pure-alpha unpadded Base64 (e.g. Base64Flat without digits/padding), require real
+            // protocol/injection syntax characters in decoded output so camelCase identifiers never FP.
+            if !has_digit_or_pad
+                && !first_plain.bytes().any(|b| {
+                    matches!(
+                        b,
+                        b'<' | b'>' | b'(' | b')' | b'\'' | b'"' | b';' | b'$' | b'{' | b'}' | b'\r' | b'\n' | b'|' | b'&' | b'='
+                    )
+                })
+            {
+                continue;
+            }
             // Check for double-Base64 wrapping (base64(base64(payload)))
             let trimmed_first = first_plain.trim();
             if trimmed_first.len() >= 12
@@ -1197,7 +1209,31 @@ pub fn url_decode_lossy(input: &str, decode_plus: bool) -> String {
         }
     }
 
+    // Decode RFC 3629 overlong 2-byte UTF-8 ASCII bypasses (`%C0%AE` -> `.`, `%C0%AF` -> `/`, `%C1%9C` -> `\`)
+    let out = decode_overlong_utf8_ascii(&out);
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn decode_overlong_utf8_ascii(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if !bytes.iter().any(|&b| b == 0xC0 || b == 0xC1) {
+        return Cow::Borrowed(bytes);
+    }
+    let mut fixed = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if (bytes[i] == 0xC0 || bytes[i] == 0xC1)
+            && i + 1 < bytes.len()
+            && (0x80..=0xBF).contains(&bytes[i + 1])
+        {
+            let ascii = ((bytes[i] & 0x1F) << 6) | (bytes[i + 1] & 0x3F);
+            fixed.push(ascii);
+            i += 2;
+        } else {
+            fixed.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Cow::Owned(fixed)
 }
 
 /// HTML5-aligned entity decoder supporting:
@@ -1816,10 +1852,54 @@ impl<'a> ExtractionBudget<'a> {
 /// Detect HTTP response splitting / header injection sequences following `\r` or `\n` inside body/text fields,
 /// using RFC 9110 response-header grammar + generic `X-<Token>:` headers (zero FP on normal multiline prose).
 fn has_crlf_header_injection(s: &str) -> bool {
-    if !s.contains('\r') && !s.contains('\n') {
+    has_crlf_header_injection_inner(s, false)
+}
+
+/// Same as `has_crlf_header_injection`, but for JSON/telemetry body fields allows benign serialized
+/// `xhr.getAllResponseHeaders()` dumps (where line 1 is itself an HTTP header and no splitting header like
+/// `Set-Cookie`/`Location`/`HTTP/1.x` appears).
+fn has_crlf_header_injection_in_structured_body(s: &str) -> bool {
+    has_crlf_header_injection_inner(s, true)
+}
+
+fn looks_like_serialized_header_line(line: &str) -> bool {
+    let Some((raw_name, raw_val)) = line.split_once(':') else {
+        return false;
+    };
+    let name = raw_name.trim_end_matches([' ', '\t']);
+    let val = raw_val.trim();
+    !name.is_empty()
+        && name.len() <= 48
+        && !val.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn has_unicode_crlf(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '\u{560D}' | '\u{560A}' | '\u{010D}' | '\u{010A}'))
+}
+
+fn has_crlf_header_injection_inner(s: &str, allow_telemetry_header_dump: bool) -> bool {
+    let has_uni_crlf = has_unicode_crlf(s);
+    if !s.contains('\r') && !s.contains('\n') && !has_uni_crlf {
         return false;
     }
-    let lower = s.to_ascii_lowercase();
+    let normalized_crlf: Cow<'_, str> = if has_uni_crlf {
+        Cow::Owned(
+            s.chars()
+                .map(|c| match c {
+                    '\u{560D}' | '\u{010D}' => '\r',
+                    '\u{560A}' | '\u{010A}' => '\n',
+                    other => other,
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(s)
+    };
+    let lower = normalized_crlf.to_ascii_lowercase();
     if let Some(pos) = lower.find("\r\n\r\n") {
         let after = lower[pos + 4..].trim_start();
         if after.starts_with("<script")
@@ -1835,6 +1915,17 @@ fn has_crlf_header_injection(s: &str) -> bool {
             return true;
         }
     }
+
+    const HIGH_RISK_SPLIT_HEADERS: &[&str] = &[
+        "set-cookie",
+        "location",
+        "transfer-encoding",
+        "content-disposition",
+        "content-security-policy",
+        "refresh",
+        "www-authenticate",
+        "proxy-authenticate",
+    ];
 
     const RFC_RESPONSE_HEADERS: &[&str] = &[
         "set-cookie",
@@ -1860,7 +1951,25 @@ fn has_crlf_header_injection(s: &str) -> bool {
         "link",
         "server",
         "host",
+        "bcc",
+        "cc",
+        "rcpt to",
+        "mail from",
     ];
+
+    // Standalone SMTP/IMAP protocol command smuggling via CRLF (`\r\nQUIT\r\n`, `\r\nV100 CAPABILITY`)
+    if lower.contains("\r\nquit\r\n") || lower.contains("\nquit\n") {
+        return true;
+    }
+
+    // If a JSON/body string itself starts with `Header-Name: value\r\n` (e.g. `xhr.getAllResponseHeaders()`
+    // recorded by RUM/APM SDKs), only flag if a high-risk response-splitting header or HTTP status line appears.
+    let first_line = lower
+        .split(['\r', '\n'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches([' ', '\t']);
+    let is_header_dump = allow_telemetry_header_dump && looks_like_serialized_header_line(first_line);
 
     let bytes = lower.as_bytes();
     let mut i = 0usize;
@@ -1877,9 +1986,28 @@ fn has_crlf_header_injection(s: &str) -> bool {
             if line.starts_with("http/1.") || line.starts_with("http/2") {
                 return true;
             }
+            // IMAP tagged command injection (`<tag> CAPABILITY`, `<tag> FETCH <num>`, `<tag> LOGIN `)
+            if !is_header_dump {
+                let mut toks = line.split_ascii_whitespace();
+                if let (Some(tag), Some(cmd)) = (toks.next(), toks.next()) {
+                    if tag.len() <= 8
+                        && tag.bytes().all(|b| b.is_ascii_alphanumeric())
+                        && tag.bytes().any(|b| b.is_ascii_digit())
+                        && matches!(cmd, "capability" | "fetch" | "login" | "select" | "examine" | "noop")
+                    {
+                        return true;
+                    }
+                }
+            }
             if let Some((raw_name, raw_val)) = line.split_once(':') {
                 let name = raw_name.trim_end_matches([' ', '\t']);
                 let val = raw_val.trim();
+                if is_header_dump {
+                    if !val.is_empty() && HIGH_RISK_SPLIT_HEADERS.contains(&name) {
+                        return true;
+                    }
+                    continue;
+                }
                 if !val.is_empty() && RFC_RESPONSE_HEADERS.contains(&name) {
                     return true;
                 }
@@ -2516,7 +2644,7 @@ fn extract_fields_inner(
 fn check_extracted_crlf(fields: &[ExtractedField], budget: &mut ExtractionBudget<'_>) {
     for field in fields {
         let norm = &field.value.normalized;
-        if !norm.contains('\r') && !norm.contains('\n') {
+        if !norm.contains('\r') && !norm.contains('\n') && !has_unicode_crlf(norm) {
             continue;
         }
         let hit = match field.kind {
@@ -2527,16 +2655,13 @@ fn check_extracted_crlf(fields: &[ExtractedField], budget: &mut ExtractionBudget
             | FieldKind::Cookie
             | FieldKind::HeaderStandard
             | FieldKind::HeaderCustom
-            | FieldKind::HeaderReferer => {
-                norm.contains("\r\n") || has_crlf_header_injection(norm)
+            | FieldKind::HeaderReferer => has_crlf_header_injection(norm),
+            FieldKind::FormField | FieldKind::XmlBody | FieldKind::MultipartText | FieldKind::MultipartPolyglot => {
+                has_crlf_header_injection(norm)
             }
-            FieldKind::FormField
-            | FieldKind::JsonField
-            | FieldKind::XmlBody
-            | FieldKind::MultipartText
-            | FieldKind::MultipartPolyglot
-            | FieldKind::RawBody
-            | FieldKind::DecodedNested => has_crlf_header_injection(norm),
+            FieldKind::JsonField | FieldKind::RawBody | FieldKind::DecodedNested => {
+                has_crlf_header_injection_in_structured_body(norm)
+            }
         };
         if hit {
             budget.record_crlf(

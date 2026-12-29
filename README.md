@@ -1,95 +1,134 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="NanoWAF Logo" width="108" height="108" />
+  <img src="assets/logo.svg" alt="NanoWAF Logo" width="96" height="96" />
 </p>
 
 <h1 align="center">NanoWAF</h1>
 
 <p align="center">
-  <strong>100% 开源、纯 Rust 单二进制、亚毫秒级第三代 WAF 与反 AI 安全网关</strong>
+  <strong>纯 Rust 单二进制、亚毫秒级语义 WAF 与反 AI 安全网关</strong>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0" /></a>
   <img src="https://img.shields.io/badge/rust-2024-orange.svg" alt="Rust 2024" />
-  <img src="https://img.shields.io/badge/console-embedded%20React%20UI-0ea5e9.svg" alt="Embedded Console" />
+  <img src="https://img.shields.io/badge/binary-~11MB%20single%20file-0ea5e9.svg" alt="Single Binary" />
 </p>
 
-采用 **「L0 协议反走私与递归解码 DAG + L1 锚点切片编译器 AST + 正向 OpenAPI/类型格契约 + M2 微秒白盒 GBDT (`NanoScore`) + L2 抗代理池反 AI 蜜罐黑洞 + L3 响应侧守卫」** 架构——单二进制内嵌完整现代 Web 控制台，零外部重依赖、无黑盒漂移、无 GC 抖动、零业务侵入。
+单二进制（~11 MB，内置 React 控制台），无需 Docker 集群或外置数据库。采用「协议解码与反走私 + SQL/HTML5/JS/Shell 语义 AST 引擎 + 正向 OpenAPI 校验 + 微秒白盒 GBDT (`NanoScore`) + 反 AI 蜜罐黑洞」架构。
 
 ---
 
 ## 核心能力
 
-- **L0 协议安全、Fail-Closed 解析与多编码解压 DAG**：
-  - `trusted_proxies` 防 `X-Forwarded-For` 伪造、`strict_path_forwarding` 消除代理-源站解析差分、CL.TE/TE.CL/重复 `Content-Type` 走私阻断；
-  - 纯 Rust 支持 RFC 9110 多层 `gzip` / `deflate` / `br` (Brotli) / `zstd` 逐层解压与解压炸弹防护，对不支持或损坏编码严格 Fail-Closed 拒绝；
-  - 统一可配置解析预算（Query / Cookie / Form / JSON 深度与节点 / Multipart / 全流二进制可打印串抽取），拒绝静默截断绕过；全量检测 Cookie 名、JSON 键、Multipart 字段名、CRLF 响应头注入与递归复合编码（URL / `%uXXXX` / HTML5 实体 / UTF-7 / 双层 Base64 / 嵌套 JSON）。
-- **L1 锚点切片 + 编译器级 AST 语义引擎 + 热重载虚拟补丁**：
-  - **SQL 注入**：首/尾锚点切片抗超大填充 + 多起点子串 Pratt AST 常量折叠（位运算 / `IN` / `BETWEEN` / `UNHEX` / `SUBSTR` / `REVERSE` / `CONCAT`）+ 自然语言与 Markdown/CSS 消歧；
-  - **XSS & JS AST**：WHATWG 引号感知 HTML5 状态机 + 定点 JS 表达式反混淆器（`/re/.source`、八进制字符串、`.join()`、`fromCharCode`、`atob`、`constructor.prototype`、JSFuck）；
-  - **RCE / SSTI / XXE / SSRF / 反序列化**：Bash `$'...'` ANSI-C 转义与 `${PATH:0:1}` 子串展开归一化、通用 `$()` / 反引号与全分隔符 RCE 检测；覆盖 FreeMarker / Smarty / Handlebars / Twig / Velocity / ERB / OGNL / SpEL / Log4Shell；外部 DTD XXE、URL `@` 差分与 IPv6 IMDS SSRF、GraphQL 护栏；
-  - **独立热重载虚拟补丁（CVE Patches）**：通过 TOML 或 Web 控制台「漏洞补丁」一键增删改与原子热重载。
-- **正向安全（OpenAPI 3.x + Quorum 类型格自动学习）**：
-  - 导入 `schemas/*.json` 或经控制台强校验路径、Method、参数类型与 Shadow API；无文档时自动按多客户端法定人数推导参数类型格并一键导出标准 OpenAPI 3.0.3 JSON。
-- **微秒白盒 GBDT 评分器（`NanoScore`）**：
-  - 基于 36 维严格域名无关的编译器/协议/Schema IR 特征，内置纯 Rust 牛顿 GBDT 训练器（`nanowaf train-model`）与 `< 2 μs` 无堆分配推理，输出 `0~100` 细分风险分与 Top-3 特征归因。
-- **TLS JA4 + 反 AI 自主渗透蜜罐黑洞 + L3 响应侧守卫**：
-  - Fail-Open `ClientHello` Peek 提取标准 FoxIO JA4 指纹、跨 IP 无状态金丝雀归并、指纹混沌投毒、Yarx 反向 POC 陷阱、Tarpit 静默黑洞（`rules/honeypots.toml`），以及 L3 响应侧敏感文件/私钥外泄拦截与报错 Oracle 捕获。
-- **单二进制内嵌现代 Web 安全控制台（零额外部署）**：
-  - 通过 `rust-embed` 内嵌 React + TypeScript 控制台，支持多站点 SNI HTTPS 托管、实时统计报表与防护大屏、攻击记录与 12 项语义模块调优、独立漏洞补丁管理、IP 黑白名单与多条件自定义规则、CC 限频与无上限并发等候室、本地 PoW 人机验证、应用登录门禁与统一认证（SSO）、网页防篡改、多渠道告警与 SIEM 审计。
+- **协议与解码（L0）**：CL.TE/TE.CL 走私阻断、`trusted_proxies` 防 XFF 伪造、多层 `gzip/deflate/br/zstd` 解压与炸弹防护、递归解码（URL / 过长 UTF-8 / HTML5 实体 / UTF-7 / Base64 / 嵌套 JSON）。
+- **语义检测与虚拟补丁（L1）**：SQL Pratt AST 常量折叠、HTML5 状态机 & JS AST 反混淆、Bash/RCE/SSI/SSTI/NoSQLi/LDAP/XXE/SSRF/反序列化检测；支持 `rules/*.toml` 与控制台热重载 CVE 虚拟补丁。
+- **正向安全与白盒评分（M1 / M2）**：OpenAPI 3.x 契约校验 + 自动类型格学习；36 维域名无关编译特征的纯 Rust GBDT（`< 1 μs` 推理，可解释归因）。
+- **反 AI 渗透与响应守卫（L2 / L3）**：TLS JA4 指纹、跨 IP 无状态金丝雀归并、Yarx 反向 POC 陷阱、Tarpit 静默黑洞，以及响应侧敏感信息防泄漏（DLP）。
+- **开箱即用控制台**：多站点 SNI HTTPS、HTTP/HTTPS 上游 Keep-Alive 连接池、IP 黑白名单、CC 限频与等候室、本地 PoW 人机验证、站点登录/SSO、网页防篡改与告警审计。
+
+---
+
+## 横向对比与基准评测
+
+以下 NanoWAF 与 **雷池 SafeLine v9.4.7** 的全部准确度、吞吐、延迟与内存数据均在同一台主机、同一上游与相同压测客户端下同机实测（均关闭单 IP 频控/CC 封禁，仅测纯 WAF 检测与反代性能）。
+
+### 1. 架构、资源与同机反代吞吐对比
+
+| 维度 | **NanoWAF（原生单进程）** | **NanoWAF（Docker `host`）** | **雷池 SafeLine v9.4.7（社区版）** | **ModSecurity (CRS)** | **Coraza (Go + CRS)** |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **部署形态** | **单二进制 (~11 MB)**，内置 Web UI | 单容器镜像，内置 Web UI | 多容器集群（7 容器：Tengine/Detector/PG 等） | Nginx/Apache 动态模块，无原生 UI | Go 库/Caddy/Envoy 插件，无原生 UI |
+| **内存占用** | **~35–60 MB**（含压测） | **~21 MB**（压测后实测） | 空载 ~768 MB，压测后 **~1.37 GB** | 轻~中（随规则与并发增长） | 轻~中（Go GC 随流量波动） |
+| **检测机制** | L0 解码 DAG + L1 AST 语义 + OpenAPI + 白盒 GBDT | 同左 | 语义分析（独立 detector 服务）+ 规则 | SecLang 正则规则集 | SecLang 正则规则集 |
+| **`GET` 吞吐（C=1 / C=64）** | **11,731 / 54,145 QPS** | **5,738 / 30,086 QPS** | 3,812 / 16,007 QPS | 高并发受锁与正则制约 | 并发扩展优于 ModSecurity |
+| **`POST JSON 80B`（C=32）** | **42,709 QPS**（0.75 ms） | **24,839 QPS**（1.29 ms） | 13,463 QPS（2.38 ms） | — | — |
+| **`POST JSON 4KB`（C=16）** | **26,113 QPS**（0.61 ms） | **12,369 QPS**（1.29 ms） | 3,255 QPS（4.91 ms） | — | — |
+| **403 拦截路径（C=64）** | **87,564 QPS**（0.73 ms） | **44,981 QPS**（1.42 ms） | 13,261 QPS（4.82 ms） | — | — |
+
+### 2. 三套独立测试集同机准确度对比
+
+**A. BlazeHTTP 全量样本集（33,877 条真实 HTTP 代理回放，C=16）**（ModSecurity / CloudFlare 为 [BlazeHTTP](https://github.com/chaitin/blazehttp) 官方公开数据）：
+
+| WAF / 模式 | 检出率 (TPR) | 误报率 (FPR) | 准确率 (Acc) | 耗时 / 吞吐 | 平均 / P99 延迟 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **NanoWAF（默认，403 / 非200）** | **96.50%** / **97.57%** | 0.084% / 0.096% | **99.85%** | **1.45s / 23,328 RPS** | **0.61 ms / 3.27 ms** |
+| **雷池 SafeLine v9.4.7（平衡，同机实测）** | 81.59% / 81.75% | **0.021%** / **0.021%** | 99.63% | 7.25s / 4,668 RPS | 3.29 ms / 15.62 ms |
+| **雷池 SafeLine v9.4.7（高强度，同机实测）** | 89.34% / 89.50% | 0.093% / 0.096% | 99.71% | 6.11s / 5,539 RPS | 2.76 ms / 14.37 ms |
+| ModSecurity（CRS PL1 / PL4，官方） | 69.74% / 94.61% | 17.58% / 52.46% | 82.20% / 48.34% | — | — |
+| CloudFlare（免费版，官方） | 10.70% | 0.07% | 98.40% | — | — |
+
+> 说明：NanoWAF 严格 OOD 20% 留出验证 TPR **99.39%** / FPR **0.115%**；关闭 `NanoScore` GBDT 仅跑纯确定性 L0+L1 引擎时检出率保持一致。
+
+**B. 跨数据集泛化同机对比（Wallarm GoTestWAF 822 请求 + Nemesida waf-bypass 2,997 请求）**：
+
+| WAF / 模式 | [GoTestWAF](https://github.com/wallarm/gotestwaf) 综合分 | GoTestWAF 攻击检出 (TP) | GoTestWAF 误报 (FP) | [waf-bypass](https://github.com/nemesida-waf/waf-bypass) 攻击检出 (TPR) | waf-bypass 误报 (FP) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **NanoWAF（默认）** | **87.46%** | **93.81%** (637/679) | **0.00%** (0/141) | **82.48%** (2,472/2,997) | **0.00%** (0/9) |
+| **雷池 SafeLine v9.4.7（平衡，实测）** | 55.26% | 53.81% (360/669) | **0.00%** (0/141) | 59.73% (1,790/2,997) | **0.00%** (0/9) |
+| **雷池 SafeLine v9.4.7（高强度，实测）** | 69.09% | 67.02% (445/664) | 2.13% (3/141) | 72.41% (2,170/2,997) | **0.00%** (0/9) |
+
+> 单项亮点：NanoWAF 在 GoTestWAF 的 8KB–128KB 填充绕过 / SQLi / RCE / SSTI / SSI / NoSQLi / LDAP / LFI / CRLF 均为 **100%**（0 请求失败）；在 `waf-bypass` 中 SSI / API / RFI **100%**、XSS 绕过 **87.8%**、SSRF **81.3%**、LDAP **78.6%**。
+
+### 3. NanoWAF 原生反代细项（Release 编译，直连上游基线 `0.034 ms`）
+
+| 测试项 | 吞吐 | 平均延迟 | P50 / P99 |
+| :--- | ---: | ---: | ---: |
+| 纯检测引擎（单核，clean JSON） | **~30,000 req/s** | ~0.03 ms | 35 μs / 48 μs |
+| `NanoScore` GBDT 推理（48 树） | — | **0.19 μs** | — |
+| HTTP 代理 `GET`（C=1 / C=64） | **11,731 / 54,145 QPS** | 0.085 / 1.179 ms | 0.083 / 2.864 ms |
+| HTTP 代理 `POST JSON 80B`（C=1 / C=32） | **9,951 / 42,709 QPS** | 0.100 / 0.747 ms | 0.097 / 2.325 ms |
+| HTTP 代理 `POST JSON 4KB`（C=1 / C=16） | **5,888 / 26,113 QPS** | 0.169 / 0.610 ms | 0.166 / 1.759 ms |
+| HTTP 代理 `POST 32KB` / `32KB gzip`（C=1） | **1,180 / 1,400 QPS** | 0.846 / 0.713 ms | 0.778 / 0.853 ms |
+| HTTP 403 拦截路径（C=64） | **87,564 QPS** | 0.729 ms | 0.685 / 1.843 ms |
 
 ---
 
 ## 快速开始
 
-### 1. 编译与启动
+### 1. Docker 一键启动（推荐）
 
 ```bash
-# 编译单二进制（已内置编译好的 Web 控制台静态资源）
-cargo build --release
+# 单条命令直接拉起（:8080 反代 / :9090 控制台，配置与规则持久化在 nanowaf-data）
+docker run -d --name nanowaf --restart unless-stopped \
+  -p 8080:8080 -p 9090:9090 \
+  -e NANOWAF_UPSTREAM=http://host.docker.internal:3000 \
+  --add-host host.docker.internal:host-gateway \
+  -v nanowaf-data:/data \
+  ghcr.io/7-e1even/nanowaf:latest
 
-# 启动反向代理 (:8080) + Web 安全控制台 (http://127.0.0.1:9090)
+# 或使用 Docker Compose
+docker compose up -d
+```
+
+首次启动会自动生成配置与管理员密码，查看密码：`docker logs nanowaf`（也可用 `-e NANOWAF_ADMIN_PASSWORD=xxx` 指定）。
+
+### 2. 下载预编译二进制 / 源码编译
+
+从 [GitHub Releases](https://github.com/7-e1even/NanoWAF/releases) 下载对应平台压缩包（Linux x64/ARM64、macOS Apple Silicon/Intel、Windows x64），或本地编译：
+
+```bash
+cargo build --release
 ./target/release/nanowaf serve --config nanowaf.example.toml --rules-dir ./rules
 ```
 
-首次启动时控制台会自动初始化管理员凭证（也可在本地开发体验时追加 `--no-auth` 跳过登录）。
+本地调试可追加 `--no-auth` 跳过登录。
 
-### 2. 测试与基准评测
-
-```bash
-# 运行单元与端到端代理回归测试
-cargo test
-
-# 运行内置攻防覆盖、对抗变异与吞吐基准测试
-./target/release/nanowaf bench --iterations 10000
-
-# 单载荷可解释 AST & NanoScore 调试
-./target/release/nanowaf test-payload --path /api/users --query "id=' OR (7^3)=4--"
-
-# 导出默认规则/词典/蜜罐包到自定义目录
-./target/release/nanowaf export-rules ./my-rules
-```
-
-### 3. 前端控制台二次开发（可选）
+### 3. 常用命令与 CI 发版
 
 ```bash
-cd web
-pnpm install
-pnpm dev      # 本地开发服务器 (代理 /api 至 127.0.0.1:9090)
-pnpm build    # 构建产物至 web/dist，随后 cargo build --release 即可嵌入单二进制
+cargo test                                                        # 单元与 E2E 测试
+./target/release/nanowaf bench --iterations 10000                 # 内置攻防与速度基准
+./target/release/nanowaf bench --blazehttp ./path/to/testcases    # 跑 BlazeHTTP 样本集
+./target/release/nanowaf test-payload --query "id=' OR (7^3)=4--" # 单载荷可解释调试
+./target/release/nanowaf export-rules ./my-rules                  # 导出默认规则包
 ```
+
+推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`）自动触发 GitHub Actions 打包 5 平台二进制并推送 `linux/amd64` + `linux/arm64` 多架构镜像至 GHCR。前端二次开发在 `web/` 下执行 `pnpm install && pnpm build` 后重新编译即可。
 
 ---
 
-## 架构与文档
+## 文档与协议
 
-- [架构与安全设计文档](docs/DESIGN.md)
-- [反 AI 蜜罐与反向欺骗插件说明](docs/ANTI_AI_HONEYPOT_PLUGIN.md)
-- [完整配置示例](nanowaf.example.toml)
-
----
-
-## 开源协议
-
-- 本项目采用 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) 协议开源。
-- 嵌入式 Web 控制台部分基础界面框架基于 MIT 协议的 `shadcn-admin`（保留声明见 [web/LICENSE-shadcn-admin](web/LICENSE-shadcn-admin)）。
+- [架构说明](docs/DESIGN.md)
+- [反 AI 蜜罐与欺骗插件](docs/ANTI_AI_HONEYPOT_PLUGIN.md)
+- [配置示例](nanowaf.example.toml)
+- 开源协议：[AGPL-3.0](LICENSE)（控制台基础框架基于 MIT 协议的 `shadcn-admin`，见 [web/LICENSE-shadcn-admin](web/LICENSE-shadcn-admin)）

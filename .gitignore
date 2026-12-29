@@ -5,4 +5,5 @@ web/node_modules/
 .DS_Store
 *.log
 nanowaf.toml
+/data
 
