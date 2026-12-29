@@ -14,6 +14,7 @@ use tracing::{info, warn};
 const DEFAULT_WEB_PATCHES_TOML: &str = include_str!("../../rules/web_patches.toml");
 const DEFAULT_AGENT_SIGNATURES_TOML: &str = include_str!("../../rules/agent_signatures.toml");
 const DEFAULT_HONEYPOTS_TOML: &str = include_str!("../../rules/honeypots.toml");
+const DEFAULT_DICTIONARIES_TOML: &str = include_str!("../../rules/dictionaries.toml");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleCondition {
@@ -102,12 +103,27 @@ pub struct CompiledAgentSigs {
     pub defs: Vec<AgentUaSigDef>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SemanticDictionaries {
+    pub extra_sensitive_files: Vec<String>,
+    pub extra_el_gadgets: Vec<String>,
+    pub benign_search_hosts: Vec<String>,
+}
+
+pub struct CompiledDictionaries {
+    pub raw: SemanticDictionaries,
+    pub sensitive_ac: Option<AhoCorasick>,
+    pub el_gadget_ac: Option<AhoCorasick>,
+}
+
 pub struct CompiledRuleBundle {
     pub version: u64,
     pub source_dir: Option<PathBuf>,
     pub web_rules: Vec<CompiledWebRule>,
     pub agent_sigs: CompiledAgentSigs,
     pub deception: CompiledDeceptionPack,
+    pub dictionaries: CompiledDictionaries,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -231,6 +247,7 @@ pub fn export_default_rules(dest_dir: &Path) -> Result<()> {
         DEFAULT_AGENT_SIGNATURES_TOML,
     )?;
     std::fs::write(dest_dir.join("honeypots.toml"), DEFAULT_HONEYPOTS_TOML)?;
+    std::fs::write(dest_dir.join("dictionaries.toml"), DEFAULT_DICTIONARIES_TOML)?;
     Ok(())
 }
 
@@ -281,7 +298,10 @@ fn compile_bundle(dir: Option<&Path>, version: u64) -> Result<CompiledRuleBundle
                 if name.ends_with(".toml")
                     && !matches!(
                         name,
-                        "web_patches.toml" | "agent_signatures.toml" | "honeypots.toml"
+                        "web_patches.toml"
+                            | "agent_signatures.toml"
+                            | "honeypots.toml"
+                            | "dictionaries.toml"
                     )
                     && !name.ends_with("_traps.toml")
                 {
@@ -364,12 +384,39 @@ fn compile_bundle(dir: Option<&Path>, version: u64) -> Result<CompiledRuleBundle
     }
     let deception = CompiledDeceptionPack::compile(hp_pack, dir)?;
 
+    let raw_dicts = load_or_default(dir, "dictionaries.toml", DEFAULT_DICTIONARIES_TOML);
+    let dict_parsed: SemanticDictionaries = toml::from_str(&raw_dicts).unwrap_or_default();
+    let sensitive_ac = if dict_parsed.extra_sensitive_files.is_empty() {
+        None
+    } else {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::LeftmostFirst)
+            .build(&dict_parsed.extra_sensitive_files)
+            .ok()
+    };
+    let el_gadget_ac = if dict_parsed.extra_el_gadgets.is_empty() {
+        None
+    } else {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::LeftmostFirst)
+            .build(&dict_parsed.extra_el_gadgets)
+            .ok()
+    };
+    let dictionaries = CompiledDictionaries {
+        raw: dict_parsed,
+        sensitive_ac,
+        el_gadget_ac,
+    };
+
     Ok(CompiledRuleBundle {
         version,
         source_dir: dir.map(|d| d.to_path_buf()),
         web_rules,
         agent_sigs,
         deception,
+        dictionaries,
     })
 }
 

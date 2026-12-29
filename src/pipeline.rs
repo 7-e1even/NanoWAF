@@ -5,6 +5,7 @@ use crate::engine::inspect_web_request;
 use crate::engine::response::{inspect_response_body, ResponseInspection};
 use crate::normalize::{check_protocol_anomalies, extract_fields, ip_matches_any_cidr, truncate};
 use crate::rules::{evaluate_web_rules, RuleStore};
+use crate::schema::SchemaStore;
 use crate::telemetry::TelemetryStore;
 use crate::types::{
     Action, Finding, InspectionDecision, Layer, RequestContext, SecurityEvent, Severity,
@@ -19,6 +20,7 @@ use std::time::Instant;
 pub struct NanoWafCore {
     pub config: RwLock<AppConfig>,
     pub rules: Arc<RuleStore>,
+    pub schemas: Arc<SchemaStore>,
     pub agent: AgentDefenseEngine,
     pub telemetry: TelemetryStore,
 }
@@ -34,11 +36,19 @@ impl NanoWafCore {
             .filter(|p| p.is_dir());
         let rules = RuleStore::load(rules_dir)
             .unwrap_or_else(|_| RuleStore::load(None).expect("embedded default rule packs valid"));
+        let schemas_dir = config
+            .schema
+            .schemas_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        let schemas = SchemaStore::load(schemas_dir);
         let telemetry = TelemetryStore::new();
         telemetry.set_audit_log_path(config.server.audit_log_path.as_ref().map(PathBuf::from));
         Arc::new(Self {
             config: RwLock::new(config),
             rules,
+            schemas,
             agent: AgentDefenseEngine::new(),
             telemetry,
         })
@@ -336,8 +346,26 @@ impl NanoWafCore {
         }
         findings.extend(pack_findings);
 
-        // 3. L1 Context-Aware Deterministic Lexical + SQL/JS/HTML5/Shell/EL AST Engines
-        findings.extend(inspect_web_request(&extraction, &cfg.l1_web, &route_policy));
+        // 3. L1 Context-Aware Deterministic Lexical + SQL/JS/HTML5/Shell/EL AST Engines + External Dictionaries
+        findings.extend(inspect_web_request(
+            &extraction,
+            &cfg.l1_web,
+            &route_policy,
+            &bundle.dictionaries,
+        ));
+
+        // 3.5 Positive Security Engine (OpenAPI 3.x Contract Enforcement + Quorum Type-Lattice Auto-Discovery)
+        let schema_eval = self.schemas.evaluate_request(
+            req,
+            &extraction,
+            findings.is_empty(),
+            &cfg.schema,
+            &cfg.l2_agent,
+        );
+        if schema_eval.hard_block && forced_action.is_none() {
+            forced_action = Some(Action::Block);
+        }
+        findings.extend(schema_eval.findings);
 
         if !findings.is_empty() {
             self.agent.record_route_heat(&extraction.route_template);

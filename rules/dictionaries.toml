@@ -1,0 +1,42 @@
+# NanoWAF External Semantic Dictionaries Pack
+# Hot-reloaded automatically from `rules/dictionaries.toml` without recompiling Rust engines.
+# Keep formal grammar/AST algorithms inside Rust; extend site-specific or emerging dictionaries here!
+
+# Additional sensitive file targets flagged by L1 Path Traversal / LFI engine
+extra_sensitive_files = [
+    "/.htpasswd",
+    "/.htaccess",
+    "/etc/issue",
+    "/etc/crontab",
+    "/proc/net/tcp",
+    "wp-config.php",
+    "application.yml",
+    "application.properties",
+    "docker-compose.yml",
+    "id_ed25519",
+]
+
+# Additional expression-language / framework gadgets flagged inside template expressions
+extra_el_gadgets = [
+    "scriptenginemanager",
+    "urlclassloader",
+    "methodhandle",
+    "jshell",
+    "spring.cloud.function",
+]
+
+# Additional benign public search-engine Referer hosts (exempts SQL prose search queries in Referer,
+# while still inspecting XSS/RCE/LFI/SSTI/XXE/Log4Shell in Referer!)
+benign_search_hosts = [
+    "bing.com/search",
+    "google.com/search",
+    "baidu.com/s?",
+    "segmentfault.com/search",
+    "zhihu.com/search",
+    "github.com/search",
+    "stackoverflow.com/search",
+    "sogou.com/web",
+    "duckduckgo.com/?q=",
+    "juejin.cn/search",
+    "csdn.net/so/search",
+]

@@ -8,6 +8,7 @@ pub mod xss;
 
 use crate::config::{L1WebConfig, RoutePolicy};
 use crate::normalize::{ExtractedField, ExtractionResult};
+use crate::rules::CompiledDictionaries;
 use crate::types::{FieldKind, Finding, Layer, Severity};
 
 /// Run all enabled L1 semantic Web engines over the Canonicalization DAG with context-aware risk fusion.
@@ -15,6 +16,7 @@ pub fn inspect_web_request(
     extraction: &ExtractionResult,
     cfg: &L1WebConfig,
     policy: &RoutePolicy,
+    dicts: &CompiledDictionaries,
 ) -> Vec<Finding> {
     if !cfg.enabled {
         return Vec::new();
@@ -23,7 +25,7 @@ pub fn inspect_web_request(
     let mut findings = Vec::new();
 
     for field in &extraction.fields {
-        inspect_single_field(field, cfg, policy, &mut findings);
+        inspect_single_field(field, cfg, policy, dicts, &mut findings);
     }
 
     // Parser-differential anomaly signals:
@@ -178,6 +180,7 @@ fn inspect_single_field(
     field: &ExtractedField,
     cfg: &L1WebConfig,
     policy: &RoutePolicy,
+    dicts: &CompiledDictionaries,
     out: &mut Vec<Finding>,
 ) {
     let val = &field.value;
@@ -250,20 +253,15 @@ fn inspect_single_field(
         eff_cfg.path_traversal = false;
     }
 
-    // Public search-engine Referer URLs (e.g. Bing/Google/Baidu/SegmentFault search queries about SQL)
-    // still get inspected for XSS/RCE/LFI/SSTI/XXE/Log4Shell!
+    // Public search-engine Referer URLs (externalized in `rules/dictionaries.toml`)
     if field.kind == FieldKind::HeaderReferer {
         let l = val.normalized.to_ascii_lowercase();
         let is_search_engine_ref = (l.starts_with("http://") || l.starts_with("https://"))
-            && (l.contains("bing.com/search")
-                || l.contains("google.com/search")
-                || l.contains("baidu.com/s?")
-                || l.contains("segmentfault.com/search")
-                || l.contains("zhihu.com/search")
-                || l.contains("github.com/search")
-                || l.contains("stackoverflow.com/search")
-                || l.contains("sogou.com/web")
-                || l.contains("duckduckgo.com/?q="));
+            && dicts
+                .raw
+                .benign_search_hosts
+                .iter()
+                .any(|h| l.contains(&h.to_ascii_lowercase()));
         if is_search_engine_ref {
             eff_cfg.sqli = false;
         }
@@ -272,6 +270,44 @@ fn inspect_single_field(
     let before_len = out.len();
     let mut field_findings =
         inspect_text_payload(&field.location, &val.normalized, &eff_cfg, None);
+
+    // Hot-reloadable externalized semantic dictionaries (sensitive files & extra EL gadgets)
+    if eff_cfg.path_traversal && matches!(field.kind, FieldKind::UriPath | FieldKind::QueryVal | FieldKind::QueryKey | FieldKind::FormField | FieldKind::MultipartFilename) {
+        if let Some(ref ac) = dicts.sensitive_ac {
+            if let Some(m) = ac.find(&val.normalized) {
+                let pat = &dicts.raw.extra_sensitive_files[m.pattern().as_usize()];
+                field_findings.push(Finding {
+                    layer: Layer::L1WebSemantic,
+                    category: "path_traversal".into(),
+                    rule_id: "L1-DICT-SENSITIVE-FILE".into(),
+                    severity: Severity::High,
+                    score: 85,
+                    location: field.location.clone(),
+                    matched_sample: crate::normalize::truncate(&val.normalized, 120),
+                    explanation: format!("External dictionary sensitive file target `{pat}` detected"),
+                    token_trace: Some(format!("dict_file={pat}")),
+                });
+            }
+        }
+    }
+    if eff_cfg.ssti && (val.normalized.contains("{{") || val.normalized.contains("${") || val.normalized.contains("#{") || val.normalized.contains("%{")) {
+        if let Some(ref ac) = dicts.el_gadget_ac {
+            if let Some(m) = ac.find(&val.normalized) {
+                let pat = &dicts.raw.extra_el_gadgets[m.pattern().as_usize()];
+                field_findings.push(Finding {
+                    layer: Layer::L1WebSemantic,
+                    category: "ssti".into(),
+                    rule_id: "L1-DICT-EL-GADGET".into(),
+                    severity: Severity::Critical,
+                    score: 90,
+                    location: field.location.clone(),
+                    matched_sample: crate::normalize::truncate(&val.normalized, 120),
+                    explanation: format!("External dictionary expression gadget `{pat}` detected"),
+                    token_trace: Some(format!("dict_el={pat}")),
+                });
+            }
+        }
+    }
 
     // Boost confidence when an attack was hidden inside recursive DAG layers (Base64 / nested JSON / Unicode tags)
     if field.decode_depth >= 1 && !field_findings.is_empty() {

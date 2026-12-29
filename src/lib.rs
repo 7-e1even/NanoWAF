@@ -8,5 +8,6 @@ pub mod normalize;
 pub mod pipeline;
 pub mod proxy;
 pub mod rules;
+pub mod schema;
 pub mod telemetry;
 pub mod types;

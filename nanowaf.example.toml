@@ -86,6 +86,16 @@ honeypot_paths = [
     "/actuator/env",
 ]
 
+[schema]
+enabled = true
+# Directory containing OpenAPI 3.0 / 3.1 JSON specs (`schemas/*.json`)
+schemas_dir = "schemas"
+# "off" | "shadow" (soft risk signal) | "enforce" (hard-block schema violations)
+mode = "shadow"
+block_undocumented_paths = false
+strict_unknown_params = false
+auto_discovery = true
+
 [response_guard]
 enabled = true
 block_sensitive_leaks = true

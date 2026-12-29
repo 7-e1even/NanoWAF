@@ -32,6 +32,43 @@ fn default_rule_score() -> u32 {
     85
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaEnforcementMode {
+    Off,
+    Shadow,
+    Enforce,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SchemaConfig {
+    pub enabled: bool,
+    /// Directory containing OpenAPI 3.0 / 3.1 JSON files (`schemas/*.json`)
+    pub schemas_dir: Option<String>,
+    /// "off" | "shadow" (soft risk signal) | "enforce" (hard-block schema violations)
+    pub mode: SchemaEnforcementMode,
+    /// Reject requests to paths not documented in loaded OpenAPI specs (Shadow API guard)
+    pub block_undocumented_paths: bool,
+    /// Reject undeclared query or JSON parameters when an OpenAPI spec matches
+    pub strict_unknown_params: bool,
+    /// Enable Quorum Type-Lattice auto-discovery & OpenAPI export when no spec exists
+    pub auto_discovery: bool,
+}
+
+impl Default for SchemaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            schemas_dir: Some("schemas".to_string()),
+            mode: SchemaEnforcementMode::Shadow,
+            block_undocumented_paths: false,
+            strict_unknown_params: false,
+            auto_discovery: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -42,6 +79,8 @@ pub struct AppConfig {
     pub l1_web: L1WebConfig,
     #[serde(default)]
     pub l2_agent: L2AgentConfig,
+    #[serde(default)]
+    pub schema: SchemaConfig,
     #[serde(default)]
     pub response_guard: ResponseGuardConfig,
     #[serde(default)]
@@ -55,6 +94,7 @@ impl Default for AppConfig {
             routes: default_routes(),
             l1_web: L1WebConfig::default(),
             l2_agent: L2AgentConfig::default(),
+            schema: SchemaConfig::default(),
             response_guard: ResponseGuardConfig::default(),
             custom_rules: Vec::new(),
         }

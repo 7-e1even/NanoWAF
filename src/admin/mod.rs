@@ -28,6 +28,10 @@ pub async fn run_admin_server(core: Arc<NanoWafCore>) -> Result<()> {
         .route("/api/rules/bundle", get(rule_bundle_handler))
         .route("/api/rules/reload", post(reload_rules_handler))
         .route("/api/rules/{rule_id}", delete(delete_rule_handler))
+        .route("/api/schemas/summary", get(schema_summary_handler))
+        .route("/api/schemas/openapi", post(upload_openapi_handler))
+        .route("/api/schemas/reload", post(reload_schemas_handler))
+        .route("/api/schemas/export", get(export_openapi_handler))
         .route("/api/simulate", post(simulate_handler))
         .route("/metrics", get(prometheus_metrics_handler))
         .with_state(core);
@@ -150,6 +154,47 @@ async fn reload_rules_handler(State(core): State<Arc<NanoWafCore>>) -> impl Into
             Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
         ),
     }
+}
+
+async fn schema_summary_handler(State(core): State<Arc<NanoWafCore>>) -> impl IntoResponse {
+    Json(core.schemas.summary())
+}
+
+async fn upload_openapi_handler(
+    State(core): State<Arc<NanoWafCore>>,
+    body: String,
+) -> impl IntoResponse {
+    match core.schemas.load_openapi_json(&body) {
+        Ok(summary) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "summary": summary })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn reload_schemas_handler(State(core): State<Arc<NanoWafCore>>) -> impl IntoResponse {
+    match core.schemas.reload() {
+        Ok(summary) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "summary": summary })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn export_openapi_handler(State(core): State<Arc<NanoWafCore>>) -> impl IntoResponse {
+    let cfg = core.get_config();
+    Json(core.schemas.learner.export_openapi_json(
+        cfg.l2_agent.profiler_min_samples,
+        cfg.l2_agent.profiler_quorum_clients,
+    ))
 }
 
 #[derive(Deserialize)]
