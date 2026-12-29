@@ -1,3 +1,4 @@
+use crate::deception::DeceptionResponse;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -77,6 +78,12 @@ pub struct InspectionDecision {
     pub findings: Vec<Finding>,
     pub client_id: String,
     pub agent_risk_score: u32,
+    #[serde(default)]
+    pub is_scanner_or_suspect: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canary_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deception_response: Option<DeceptionResponse>,
 }
 
 impl InspectionDecision {
@@ -92,6 +99,9 @@ impl InspectionDecision {
             findings: Vec::new(),
             client_id,
             agent_risk_score: 0,
+            is_scanner_or_suspect: false,
+            canary_token: None,
+            deception_response: None,
         }
     }
 }

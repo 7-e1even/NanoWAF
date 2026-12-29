@@ -1,3 +1,5 @@
+use axum::http::header::{HeaderName, HeaderValue};
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::Router;
 use bytes::Bytes;
@@ -7,16 +9,18 @@ use hyper_util::rt::TokioIo;
 use nanowaf::config::{AppConfig, GuardMode, RouteConfig};
 use nanowaf::pipeline::NanoWafCore;
 use nanowaf::proxy::run_proxy_server;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 
-async fn send_http(
+async fn send_http_full(
     addr: &str,
     method: &str,
     uri: &str,
     headers: &[(&str, &str)],
     body: &str,
-) -> (u16, String, Option<String>) {
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
     let stream = TcpStream::connect(addr).await.expect("connect proxy");
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
@@ -39,15 +43,35 @@ async fn send_http(
 
     let resp = sender.send_request(req).await.expect("send request");
     let status = resp.status().as_u16();
-    let protected = resp
+    let resp_headers: Vec<(String, String)> = resp
         .headers()
-        .get("x-protected-by")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_ascii_lowercase(),
+                v.to_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
     let collected = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, resp_headers, collected.to_vec())
+}
+
+async fn send_http(
+    addr: &str,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String, Option<String>) {
+    let (status, resp_headers, bytes) = send_http_full(addr, method, uri, headers, body).await;
+    let protected = resp_headers
+        .iter()
+        .find(|(k, _)| k == "x-protected-by")
+        .map(|(_, v)| v.clone());
     (
         status,
-        String::from_utf8_lossy(&collected).into_owned(),
+        String::from_utf8_lossy(&bytes).into_owned(),
         protected,
     )
 }
@@ -218,4 +242,300 @@ async fn test_e2e_proxy_waf_anti_agent_and_hot_reload() {
     let (st_reload, body_reload, _) = send_http(&admin_addr, "POST", "/api/rules/reload", &[], "").await;
     assert_eq!(st_reload, 200);
     assert!(body_reload.contains("\"version\":2"), "Reload response: {body_reload}");
+}
+
+#[tokio::test]
+async fn test_e2e_deception_fingerprint_chaos_yarx_and_cross_ip_sinkhole() {
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_home = Arc::clone(&upstream_hits);
+    let hits_fav = Arc::clone(&upstream_hits);
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let upstream_app = Router::new()
+        .route(
+            "/api/home",
+            get(move || {
+                let c = Arc::clone(&hits_home);
+                async move {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    (
+                        [
+                            (HeaderName::from_static("server"), HeaderValue::from_static("RealInternalNginx/1.25.3")),
+                            (HeaderName::from_static("x-powered-by"), HeaderValue::from_static("Express-Internal")),
+                            (HeaderName::from_static("content-type"), HeaderValue::from_static("text/html; charset=utf-8")),
+                        ],
+                        "<html><body>Real Home</body></html>",
+                    )
+                }
+            }),
+        )
+        .route(
+            "/favicon.ico",
+            get(move || {
+                let c = Arc::clone(&hits_fav);
+                async move {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    (
+                        [(HeaderName::from_static("content-type"), HeaderValue::from_static("image/x-icon"))],
+                        "REAL_ICO_BYTES",
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/boom",
+            get(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Traceback (most recent call last): psycopg2.OperationalError at line 42",
+                )
+            }),
+        );
+
+    tokio::spawn(async move {
+        axum::serve(upstream_listener, upstream_app).await.unwrap();
+    });
+
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+
+    let mut cfg = AppConfig::default();
+    cfg.server.proxy_listen = proxy_addr.clone();
+    cfg.server.mode = GuardMode::Deceive;
+    cfg.l2_agent.tarpit_base_ms = 20;
+    cfg.l2_agent.tarpit_max_ms = 60;
+    cfg.routes = vec![RouteConfig {
+        name: "default".into(),
+        path_prefix: "/".into(),
+        upstream: format!("http://{upstream_addr}"),
+        policy: Default::default(),
+    }];
+
+    let core = NanoWafCore::new(cfg);
+    let proxy_core = core.clone();
+    tokio::spawn(async move {
+        let _ = run_proxy_server(proxy_core).await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1. Normal real browser: real backend headers stripped, zero chaos cookies/headers, real body & favicon intact!
+    let browser_hdrs = [
+        ("x-forwarded-for", "10.5.0.1"),
+        ("user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
+        ("accept-language", "zh-CN,zh;q=0.9"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-ch-ua", "\"Chromium\";v=\"131\""),
+    ];
+    let (st, hdrs, body) = send_http_full(&proxy_addr, "GET", "/api/home", &browser_hdrs, "").await;
+    assert_eq!(st, 200);
+    assert_eq!(String::from_utf8_lossy(&body), "<html><body>Real Home</body></html>");
+    assert!(!hdrs.iter().any(|(k, _)| k == "server"), "Real Server header should be stripped");
+    assert!(!hdrs.iter().any(|(k, _)| k == "x-powered-by"), "Real X-Powered-By header should be stripped");
+    assert!(!hdrs.iter().any(|(k, _)| k == "set-cookie" || k == "x-jenkins"), "Normal browser must never get chaos headers/cookies");
+
+    let (st_fav_real, _, body_fav_real) = send_http_full(&proxy_addr, "GET", "/favicon.ico", &browser_hdrs, "").await;
+    assert_eq!(st_fav_real, 200);
+    assert_eq!(body_fav_real, b"REAL_ICO_BYTES");
+
+    // 2. Fingerprint Chaos against scanners (httpx / EHole / WhatWeb): contradictory multi-stack headers, cookies, rotating favicon & chaos 404 HTML!
+    let (st_scan, hdrs_scan, _) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/home",
+        &[("x-forwarded-for", "10.5.1.10"), ("user-agent", "httpx - Open-source project")],
+        "",
+    )
+    .await;
+    assert_eq!(st_scan, 200);
+    let server_hdr = hdrs_scan.iter().find(|(k, _)| k == "server").map(|(_, v)| v.as_str()).unwrap_or("");
+    assert!(server_hdr.contains("WebLogic") && server_hdr.contains("Apache-Coyote") && server_hdr.contains("Microsoft-IIS"));
+    let xpb_hdr = hdrs_scan.iter().find(|(k, _)| k == "x-powered-by").map(|(_, v)| v.as_str()).unwrap_or("");
+    assert!(xpb_hdr.contains("PHP") && xpb_hdr.contains("ThinkPHP") && xpb_hdr.contains("ASP.NET"));
+    assert!(hdrs_scan.iter().any(|(k, _)| k == "x-jenkins"));
+    assert!(hdrs_scan.iter().any(|(k, _)| k == "x-confluence-request-time"));
+    let cookies: Vec<&str> = hdrs_scan.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v.as_str()).collect();
+    assert!(cookies.iter().any(|c| c.contains("rememberMe=deleteMe")));
+    assert!(cookies.iter().any(|c| c.contains("JSESSIONID=nw_")));
+    assert!(cookies.iter().any(|c| c.contains("PHPSESSID=nw_")));
+    assert!(!hdrs_scan.iter().any(|(k, _)| k == "x-protected-by"), "Stealth mode must omit x-protected-by when poisoning scanners");
+
+    // Rotating fake /favicon.ico for EHole (upstream NOT hit)
+    let hits_before_fav = upstream_hits.load(Ordering::Relaxed);
+    let (st_f1, _, ico1) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/favicon.ico",
+        &[("x-forwarded-for", "10.5.1.11"), ("user-agent", "EHole/3.0")],
+        "",
+    )
+    .await;
+    let (st_f2, _, ico2) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/favicon.ico",
+        &[("x-forwarded-for", "10.5.1.11"), ("user-agent", "EHole/3.0")],
+        "",
+    )
+    .await;
+    assert_eq!(st_f1, 200);
+    assert_eq!(st_f2, 200);
+    assert_ne!(ico1, b"REAL_ICO_BYTES");
+    assert_ne!(ico1, ico2, "Rotating favicon should produce distinct icon hashes per probe");
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before_fav);
+
+    // Scanner 404 Chaos HTML + Link canary header
+    let (st_404, hdrs_404, body_404) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/definitely-missing-404",
+        &[("x-forwarded-for", "10.5.1.12"), ("user-agent", "WhatWeb/0.5.5")],
+        "",
+    )
+    .await;
+    assert_eq!(st_404, 404);
+    let html_404 = String::from_utf8_lossy(&body_404);
+    assert!(html_404.contains("WebLogic") && html_404.contains("WordPress") && html_404.contains("seeyon"));
+    assert!(hdrs_404.iter().any(|(k, v)| k == "link" && v.contains("internal-openapi.yaml?ref=nw_")));
+
+    // 3. Yarx-style reverse POC dynamic echo traps (0 upstream hits!)
+    let hits_before_traps = upstream_hits.load(Ordering::Relaxed);
+    let (st_tp, _, body_tp) = send_http_full(
+        &proxy_addr,
+        "POST",
+        "/index.php?s=captcha",
+        &[
+            ("x-forwarded-for", "10.5.2.1"),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        "_method=__construct&filter[]=printf&server[REQUEST_METHOD]=NanoEchoProbe42",
+    )
+    .await;
+    assert_eq!(st_tp, 200);
+    assert!(String::from_utf8_lossy(&body_tp).contains("NanoEchoProbe421"));
+
+    let (st_md5, _, body_md5) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/weaver/check?md5=abc",
+        &[("x-forwarded-for", "10.5.2.2")],
+        "",
+    )
+    .await;
+    assert_eq!(st_md5, 200);
+    assert_eq!(
+        String::from_utf8_lossy(&body_md5).trim(),
+        "900150983cd24fb0d6963f7d28e17f72"
+    );
+
+    let (st_mul, _, body_mul) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/console/probe?x=123*456",
+        &[("x-forwarded-for", "10.5.2.3")],
+        "",
+    )
+    .await;
+    assert_eq!(st_mul, 200);
+    assert_eq!(String::from_utf8_lossy(&body_mul).trim(), "56088");
+
+    let (st_act, _, body_act) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/actuator/env",
+        &[("x-forwarded-for", "10.5.2.4")],
+        "",
+    )
+    .await;
+    assert_eq!(st_act, 200);
+    let act_str = String::from_utf8_lossy(&body_act);
+    assert!(act_str.contains("java.version") && act_str.contains("os.arch"));
+    assert_eq!(
+        upstream_hits.load(Ordering::Relaxed),
+        hits_before_traps,
+        "Yarx reverse traps must never forward to upstream"
+    );
+
+    // 4. Full AI Agent Cross-IP Canary Correlation -> Silent Sinkhole + Context Drain!
+    // Step 4a: AI from IP A hits a 404 and receives Link canary header
+    let (st_a, hdrs_a, _) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/probe-unknown",
+        &[("x-forwarded-for", "10.6.1.1"), ("user-agent", "CustomAgent/1.0")],
+        "",
+    )
+    .await;
+    assert_eq!(st_a, 404);
+    let link_val = hdrs_a
+        .iter()
+        .find(|(k, _)| k == "link")
+        .map(|(_, v)| v.clone())
+        .expect("4xx response should contain Link canary lure");
+    let tok_start = link_val.find("nw_").expect("canary token in Link header");
+    let tok_a = &link_val[tok_start..tok_start + 30];
+
+    // Step 4b: AI rotates to NEW IP B and fetches the decoy OpenAPI spec using tok_a -> enters Sinkhole!
+    let (st_b, _, body_b) = send_http_full(
+        &proxy_addr,
+        "GET",
+        &format!("/.well-known/internal-openapi.yaml?ref={tok_a}"),
+        &[("x-forwarded-for", "10.6.2.2"), ("user-agent", "RotatedProxyB/2.0")],
+        "",
+    )
+    .await;
+    assert_eq!(st_b, 200);
+    let openapi_str = String::from_utf8_lossy(&body_b);
+    assert!(openapi_str.contains("/export") && openapi_str.contains("decoy_nw_"));
+    let key_pos = openapi_str.find("decoy_nw_").unwrap() + "decoy_".len();
+    let tok_b = &openapi_str[key_pos..key_pos + 30];
+
+    // Step 4c: AI rotates AGAIN to NEW IP C carrying the decoy key to hit real `/api/home`
+    let hits_before_sink = upstream_hits.load(Ordering::Relaxed);
+    let (st_c1, _, body_c1) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/home",
+        &[
+            ("x-forwarded-for", "10.6.3.3"),
+            ("user-agent", "RotatedProxyC/3.0"),
+            ("x-internal-key", &format!("decoy_{tok_b}")),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_c1, 200);
+    let sink_json = String::from_utf8_lossy(&body_c1);
+    assert!(sink_json.contains("partial_response") && sink_json.contains("next_cursor"));
+    assert!(!sink_json.contains("Real Home"), "Sinkholed AI must NEVER reach real upstream");
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before_sink);
+
+    // Step 4d: IP C drops the canary header on its next request -> STILL stays silently sinkholed!
+    let (st_c2, _, body_c2) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/home",
+        &[("x-forwarded-for", "10.6.3.3"), ("user-agent", "RotatedProxyC/3.0")],
+        "",
+    )
+    .await;
+    assert_eq!(st_c2, 200);
+    assert!(String::from_utf8_lossy(&body_c2).contains("partial_response"));
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before_sink);
+
+    // 5. Upstream 5xx error stack trace sanitization for scanner/suspect clients
+    let (st_500, _, body_500) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/boom",
+        &[("x-forwarded-for", "10.5.9.9"), ("user-agent", "httpx/1.6")],
+        "",
+    )
+    .await;
+    assert_eq!(st_500, 500);
+    let s500 = String::from_utf8_lossy(&body_500);
+    assert!(s500.contains("internal_server_error"));
+    assert!(!s500.contains("psycopg2") && !s500.contains("Traceback"));
 }

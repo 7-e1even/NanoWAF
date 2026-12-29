@@ -134,6 +134,8 @@ async fn rule_bundle_handler(State(core): State<Arc<NanoWafCore>>) -> impl IntoR
     Json(serde_json::json!({
         "summary": core.rules.summary(),
         "web_rules": core.rules.list_web_rules(),
+        "honeypot_lures": core.rules.list_lures(),
+        "honeypot_traps": core.rules.list_traps(),
     }))
 }
 

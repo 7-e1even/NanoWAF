@@ -107,6 +107,8 @@ pub struct ServerConfig {
     pub trusted_proxies: Vec<String>,
     /// Enforce canonical path safety before forwarding to upstream (prevents Proxy-Origin Desync)
     pub strict_path_forwarding: bool,
+    /// When true, strip rule IDs/scores/WAF branding from hard Block (403) responses as well (Zero-Oracle)
+    pub opaque_block_responses: bool,
     pub max_body_bytes: usize,
     pub max_headers: usize,
     pub max_header_bytes: usize,
@@ -128,6 +130,7 @@ impl Default for ServerConfig {
             ip_denylist: Vec::new(),
             trusted_proxies: vec!["127.0.0.1/32".to_string(), "::1/128".to_string()],
             strict_path_forwarding: true,
+            opaque_block_responses: false,
             max_body_bytes: 2 * 1024 * 1024,
             max_headers: 100,
             max_header_bytes: 16384,
@@ -175,6 +178,8 @@ pub struct ResponseGuardConfig {
     pub block_sensitive_leaks: bool,
     /// Detect & feed upstream SQL/template error oracles back into L2 anti-agent engine
     pub detect_error_oracles: bool,
+    /// Collapse verbose upstream 5xx stack traces / error bodies for scanner or suspect clients
+    pub sanitize_5xx_errors: bool,
 }
 
 impl Default for ResponseGuardConfig {
@@ -183,6 +188,7 @@ impl Default for ResponseGuardConfig {
             enabled: true,
             block_sensitive_leaks: true,
             detect_error_oracles: true,
+            sanitize_5xx_errors: true,
         }
     }
 }

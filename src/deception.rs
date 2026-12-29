@@ -1,0 +1,1426 @@
+//! NanoWAF Deception, Fingerprint Chaos, Stateless Canary & Yarx-Style Reverse POC Engine.
+//!
+//! Pure Rust, zero extra dependencies:
+//! - Stateless keyed-XXH3 signed `nw_...` canary tokens for O(1) cross-IP entity correlation
+//! - Multi-stack Fingerprint Chaos (strip real headers globally; poison scanners/suspects with
+//!   contradictory multi-framework headers, cookies, HTML markers & rotating `/favicon.ico`)
+//! - Yarx-style lightweight reverse POC engine (`path/query/body/header` named regex capture +
+//!   dynamic `{{md5(v)}}`, `{{b64(v)}}`, `{{mul(a,b)}}`, `{{add(a,b)}}`, `{{token}}` evaluation)
+//! - Silent deterministic Sinkhole responses with optional context-drain payload for confirmed AI agents
+//! - Offline `import_yarx_pocs()` converter turning Xray YAML POCs into hot-reloadable TOML traps
+
+use crate::types::RequestContext;
+use anyhow::Result;
+use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
+use base64::Engine;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_secret};
+
+/// Prefix for stateless signed canary tokens so request scanning stays O(N) with near-zero false positives.
+pub const CANARY_PREFIX: &str = "nw_";
+const CANARY_B64_LEN: usize = 27; // 20 raw bytes encoded with base64url no-pad = 27 chars
+const CANARY_TTL_SECS: u64 = 24 * 3600;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeaderKV {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FingerprintConfig {
+    pub enabled: bool,
+    /// Real upstream technology headers to strip from ALL responses (safe, zero business impact).
+    pub strip_headers: Vec<String>,
+    /// "off" | "scanners_and_suspects" | "all_4xx"
+    pub poison_mode: String,
+    /// When true, inject ALL chaos headers & cookies together to light up every fingerprint rule at once.
+    pub chaos_mode: bool,
+    /// Multi-stack contradictory headers (supports `{{token}}`) injected for scanners/suspects.
+    pub chaos_headers: Vec<HeaderKV>,
+    /// When true, replace scanner/suspect 404 responses with a multi-stack HTML fingerprint chaos page.
+    pub chaos_html_on_scanner_4xx: bool,
+    /// Compact HTML snippet containing multi-stack CMS/OA/Middleware fingerprint markers.
+    pub chaos_html_snippet: String,
+    /// When true, serve poisoned `/favicon.ico` bytes to scanners/suspects (defeats FOFA/EHole/ObserverWard icon hash).
+    pub fake_favicon_enabled: bool,
+    /// Optional path to a custom `.ico` file on disk.
+    pub fake_favicon_path: Option<String>,
+    /// When true (and no fixed `fake_favicon_path` is set), rotate across multiple valid synthetic ICO hashes.
+    pub rotate_favicon: bool,
+}
+
+impl Default for FingerprintConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            strip_headers: vec![
+                "server".into(),
+                "x-powered-by".into(),
+                "x-aspnet-version".into(),
+                "x-aspnetmvc-version".into(),
+                "x-generator".into(),
+                "via".into(),
+            ],
+            poison_mode: "scanners_and_suspects".into(),
+            chaos_mode: true,
+            chaos_headers: default_chaos_headers(),
+            chaos_html_on_scanner_4xx: true,
+            chaos_html_snippet: default_chaos_html(),
+            fake_favicon_enabled: true,
+            fake_favicon_path: None,
+            rotate_favicon: true,
+        }
+    }
+}
+
+fn default_chaos_headers() -> Vec<HeaderKV> {
+    vec![
+        HeaderKV {
+            name: "Server".into(),
+            value: "Apache-Coyote/1.1 WebLogic/12.2.1.4.0 nginx/1.18.0 Microsoft-IIS/10.0 Jetty(9.4.43) openresty".into(),
+        },
+        HeaderKV {
+            name: "X-Powered-By".into(),
+            value: "PHP/7.4.3, ASP.NET, ThinkPHP, Express, Servlet/3.1, JBoss-AS/7".into(),
+        },
+        HeaderKV {
+            name: "X-Jenkins".into(),
+            value: "2.387.1".into(),
+        },
+        HeaderKV {
+            name: "X-Confluence-Request-Time".into(),
+            value: "1704067200000".into(),
+        },
+        HeaderKV {
+            name: "X-Application-Context".into(),
+            value: "application:production:8080".into(),
+        },
+        HeaderKV {
+            name: "X-Drupal-Cache".into(),
+            value: "HIT".into(),
+        },
+        HeaderKV {
+            name: "X-Gitlab-Meta".into(),
+            value: r#"{"correlation_id":"{{token}}"}"#.into(),
+        },
+        HeaderKV {
+            name: "Set-Cookie".into(),
+            value: "rememberMe=deleteMe; Path=/; HttpOnly".into(),
+        },
+        HeaderKV {
+            name: "Set-Cookie".into(),
+            value: "JSESSIONID={{token}}; Path=/; HttpOnly".into(),
+        },
+        HeaderKV {
+            name: "Set-Cookie".into(),
+            value: "PHPSESSID={{token}}; Path=/".into(),
+        },
+        HeaderKV {
+            name: "Set-Cookie".into(),
+            value: "ASP.NET_SessionId={{token}}; Path=/".into(),
+        },
+        HeaderKV {
+            name: "Set-Cookie".into(),
+            value: "grafana_session={{token}}; Path=/".into(),
+        },
+    ]
+}
+
+fn default_chaos_html() -> String {
+    concat!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">",
+        "<title>Portal - WebLogic / Jenkins / Confluence / RuoYi / Nacos / 泛微e-cology / 致远OA</title>",
+        "<meta name=\"generator\" content=\"WordPress 6.1.1; Drupal 9; ThinkPHP 5.0.23; DedeCMS; Discuz! X3.4; JeecgBoot; Struts2\">",
+        "<link rel=\"stylesheet\" href=\"/wp-content/themes/default/style.css\">",
+        "<link rel=\"stylesheet\" href=\"/seeyon/common/css/default.css\">",
+        "<link rel=\"stylesheet\" href=\"/weaver/weaver.common.util.string.StringUtil\">",
+        "<link rel=\"stylesheet\" href=\"/webroot/decision/view/report\">",
+        "</head><body><h1>404 Not Found</h1>",
+        "<!-- Spring Boot Actuator / Swagger UI / Druid Stat View / phpMyAdmin / Zabbix / Grafana / GitLab / Kibana / Harbor / MinIO / Yongyou NC / Kingdee / Landray / Tongda OA / Fastjson / Shiro / JBoss / Tomcat -->",
+        "<div style=\"display:none\" data-app=\"nacos-console\" data-ref=\"{{token}}\">",
+        "<a href=\"/actuator/env\">actuator</a> <a href=\"/druid/index.html\">druid</a> ",
+        "<a href=\"/nacos/v1/auth/users\">nacos</a> <a href=\"/swagger-ui.html\">swagger</a>",
+        "</div></body></html>"
+    )
+    .to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LureDef {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// "4xx" | "scanner" | "suspect" | "always" | "path_prefix:/..."
+    #[serde(default = "default_lure_trigger")]
+    pub trigger: String,
+    /// "header" | "html_comment" | "html_script" | "robots"
+    #[serde(default = "default_lure_place")]
+    pub place: String,
+    #[serde(default)]
+    pub header_name: Option<String>,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrapDef {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    #[serde(default)]
+    pub path_regex: Option<String>,
+    #[serde(default)]
+    pub query_regex: Option<String>,
+    #[serde(default)]
+    pub body_regex: Option<String>,
+    #[serde(default)]
+    pub header_name: Option<String>,
+    #[serde(default)]
+    pub header_regex: Option<String>,
+    #[serde(default = "default_status_200")]
+    pub status: u16,
+    #[serde(default = "default_ct_json")]
+    pub content_type: String,
+    #[serde(default)]
+    pub headers: Vec<HeaderKV>,
+    #[serde(default)]
+    pub tarpit_ms: u64,
+    /// "sinkhole" | "quarantine" | "tarpit" | "log_only"
+    #[serde(default = "default_trap_action")]
+    pub action: String,
+    #[serde(default)]
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SinkholeConfig {
+    pub enabled: bool,
+    pub duration_secs: u64,
+    pub tarpit_ms: u64,
+    /// Number of synthetic records/endpoints included in sinkhole responses to drain AI context budget.
+    pub context_drain_entries: usize,
+    pub custom_body: Option<String>,
+}
+
+impl Default for SinkholeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            duration_secs: 900,
+            tarpit_ms: 600,
+            context_drain_entries: 16,
+            custom_body: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HoneypotPackFile {
+    pub fingerprint: FingerprintConfig,
+    pub sinkhole: SinkholeConfig,
+    pub lures: Vec<LureDef>,
+    pub traps: Vec<TrapDef>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_lure_trigger() -> String {
+    "4xx".into()
+}
+fn default_lure_place() -> String {
+    "header".into()
+}
+fn default_status_200() -> u16 {
+    200
+}
+fn default_ct_json() -> String {
+    "application/json; charset=utf-8".into()
+}
+fn default_trap_action() -> String {
+    "sinkhole".into()
+}
+
+pub struct CompiledTrap {
+    pub raw: TrapDef,
+    pub path_lower: Option<String>,
+    pub path_prefix_lower: Option<String>,
+    pub path_regex: Option<Regex>,
+    pub query_regex: Option<Regex>,
+    pub body_regex: Option<Regex>,
+    pub header_name_lower: Option<String>,
+    pub header_regex: Option<Regex>,
+}
+
+pub struct CompiledDeceptionPack {
+    pub fingerprint: FingerprintConfig,
+    pub strip_headers_lower: Vec<String>,
+    pub custom_favicon_bytes: Option<Vec<u8>>,
+    pub sinkhole: SinkholeConfig,
+    pub lures: Vec<LureDef>,
+    pub traps: Vec<CompiledTrap>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeceptionResponse {
+    pub trap_id: String,
+    pub trap_action: String,
+    pub status: u16,
+    pub content_type: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub tarpit_ms: u64,
+    pub matched_summary: String,
+}
+
+impl CompiledDeceptionPack {
+    pub fn compile(cfg: HoneypotPackFile, base_dir: Option<&Path>) -> Result<Self> {
+        let strip_headers_lower = cfg
+            .fingerprint
+            .strip_headers
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+
+        let custom_favicon_bytes = cfg
+            .fingerprint
+            .fake_favicon_path
+            .as_deref()
+            .and_then(|p| {
+                let path = Path::new(p);
+                let resolved = if path.is_absolute() {
+                    path.to_path_buf()
+                } else if let Some(dir) = base_dir {
+                    let in_dir = dir.join(path);
+                    if in_dir.is_file() {
+                        in_dir
+                    } else {
+                        path.to_path_buf()
+                    }
+                } else {
+                    path.to_path_buf()
+                };
+                std::fs::read(resolved).ok()
+            });
+
+        let lures = cfg.lures.into_iter().filter(|l| l.enabled).collect();
+        let mut traps = Vec::new();
+        for t in cfg.traps {
+            if !t.enabled {
+                continue;
+            }
+            let path_regex = match &t.path_regex {
+                Some(p) if !p.is_empty() => Some(Regex::new(p)?),
+                _ => None,
+            };
+            let query_regex = match &t.query_regex {
+                Some(p) if !p.is_empty() => Some(Regex::new(p)?),
+                _ => None,
+            };
+            let body_regex = match &t.body_regex {
+                Some(p) if !p.is_empty() => Some(Regex::new(p)?),
+                _ => None,
+            };
+            let header_regex = match &t.header_regex {
+                Some(p) if !p.is_empty() => Some(Regex::new(p)?),
+                _ => None,
+            };
+            traps.push(CompiledTrap {
+                path_lower: t.path.as_ref().map(|s| s.to_ascii_lowercase()),
+                path_prefix_lower: t.path_prefix.as_ref().map(|s| s.to_ascii_lowercase()),
+                header_name_lower: t.header_name.as_ref().map(|s| s.to_ascii_lowercase()),
+                path_regex,
+                query_regex,
+                body_regex,
+                header_regex,
+                raw: t,
+            });
+        }
+
+        // Specificity sort (inspired by Yarx): traps with body/header/query constraints first, then exact paths, then regex/prefix
+        traps.sort_by_key(|t| {
+            let mut rank = 100u8;
+            if t.body_regex.is_some() {
+                rank -= 30;
+            }
+            if t.header_regex.is_some() {
+                rank -= 20;
+            }
+            if t.query_regex.is_some() {
+                rank -= 15;
+            }
+            if t.path_lower.is_some() {
+                rank -= 20;
+            }
+            if t.path_regex.is_some() {
+                rank -= 10;
+            }
+            rank
+        });
+
+        Ok(Self {
+            fingerprint: cfg.fingerprint,
+            strip_headers_lower,
+            custom_favicon_bytes,
+            sinkhole: cfg.sinkhole,
+            lures,
+            traps,
+        })
+    }
+
+    /// Match an incoming request against all compiled interactive honeypot & Yarx reverse-POC traps.
+    pub fn match_trap(
+        &self,
+        req: &RequestContext,
+        canonical_path: &str,
+        token: &str,
+    ) -> Option<DeceptionResponse> {
+        let path_lower = canonical_path.to_ascii_lowercase();
+        let body_cow = req.body_str();
+
+        'trap_loop: for trap in &self.traps {
+            if let Some(ref m) = trap.raw.method {
+                if !m.is_empty() && !m.eq_ignore_ascii_case(&req.method) {
+                    continue;
+                }
+            }
+            let mut vars: HashMap<String, String> = HashMap::new();
+
+            if let Some(ref exact) = trap.path_lower {
+                if &path_lower != exact {
+                    continue;
+                }
+            }
+            if let Some(ref pref) = trap.path_prefix_lower {
+                if !path_lower.starts_with(pref) {
+                    continue;
+                }
+            }
+            if let Some(ref re) = trap.path_regex {
+                match re.captures(canonical_path) {
+                    Some(caps) => collect_named_captures(re, &caps, &mut vars),
+                    None => continue,
+                }
+            }
+            if let Some(ref re) = trap.query_regex {
+                match re.captures(&req.query) {
+                    Some(caps) => collect_named_captures(re, &caps, &mut vars),
+                    None => continue,
+                }
+            }
+            if let Some(ref re) = trap.body_regex {
+                match re.captures(body_cow.as_ref()) {
+                    Some(caps) => collect_named_captures(re, &caps, &mut vars),
+                    None => continue,
+                }
+            }
+            if let Some(ref re) = trap.header_regex {
+                let target_val = if let Some(ref hn) = trap.header_name_lower {
+                    req.header(hn).unwrap_or("")
+                } else {
+                    continue 'trap_loop;
+                };
+                match re.captures(target_val) {
+                    Some(caps) => collect_named_captures(re, &caps, &mut vars),
+                    None => continue,
+                }
+            }
+
+            // Require at least one path/query/body/header matcher so an empty trap never matches everything
+            if trap.path_lower.is_none()
+                && trap.path_prefix_lower.is_none()
+                && trap.path_regex.is_none()
+                && trap.query_regex.is_none()
+                && trap.body_regex.is_none()
+                && trap.header_regex.is_none()
+            {
+                continue;
+            }
+
+            let rendered_body = render_template(&trap.raw.body, &vars, token);
+            let mut headers = Vec::with_capacity(trap.raw.headers.len());
+            for h in &trap.raw.headers {
+                headers.push((h.name.clone(), render_template(&h.value, &vars, token)));
+            }
+            let summary = if vars.is_empty() {
+                format!("{} {} -> trap {}", req.method, canonical_path, trap.raw.id)
+            } else {
+                format!(
+                    "{} {} -> trap {} (vars={})",
+                    req.method,
+                    canonical_path,
+                    trap.raw.id,
+                    vars.len()
+                )
+            };
+
+            return Some(DeceptionResponse {
+                trap_id: trap.raw.id.clone(),
+                trap_action: trap.raw.action.clone(),
+                status: trap.raw.status,
+                content_type: trap.raw.content_type.clone(),
+                headers,
+                body: rendered_body.into_bytes(),
+                tarpit_ms: trap.raw.tarpit_ms,
+                matched_summary: summary,
+            });
+        }
+        None
+    }
+
+    /// Build a deterministic silent Sinkhole response that disconnects the attacker from upstream,
+    /// returns plausible API/debug state + fresh signed `{{token}}` keys, and optionally drains AI context.
+    pub fn build_sinkhole_response(
+        &self,
+        req: &RequestContext,
+        token: &str,
+        include_chaos_headers: bool,
+    ) -> DeceptionResponse {
+        let mut headers = Vec::new();
+        if include_chaos_headers && self.fingerprint.enabled && self.fingerprint.chaos_mode {
+            for h in &self.fingerprint.chaos_headers {
+                headers.push((
+                    h.name.clone(),
+                    render_template(&h.value, &HashMap::new(), token),
+                ));
+            }
+        }
+
+        if let Some(ref custom) = self.sinkhole.custom_body {
+            let rendered = render_template(custom, &HashMap::new(), token);
+            return DeceptionResponse {
+                trap_id: "L2-SINKHOLE".into(),
+                trap_action: "sinkhole".into(),
+                status: 200,
+                content_type: "application/json; charset=utf-8".into(),
+                headers,
+                body: rendered.into_bytes(),
+                tarpit_ms: self.sinkhole.tarpit_ms,
+                matched_summary: format!("sinkhole_isolated({})", req.path),
+            };
+        }
+
+        // If the attacker requests HTML, feed them chaos HTML + embedded signed links; otherwise plausible JSON with context drain
+        let wants_html = req
+            .header("accept")
+            .map(|a| a.contains("text/html") && !a.contains("application/json"))
+            .unwrap_or(false);
+
+        if wants_html && self.fingerprint.chaos_html_on_scanner_4xx {
+            let html = render_template(&self.fingerprint.chaos_html_snippet, &HashMap::new(), token);
+            return DeceptionResponse {
+                trap_id: "L2-SINKHOLE-HTML".into(),
+                trap_action: "sinkhole".into(),
+                status: 200,
+                content_type: "text/html; charset=utf-8".into(),
+                headers,
+                body: html.into_bytes(),
+                tarpit_ms: self.sinkhole.tarpit_ms,
+                matched_summary: format!("sinkhole_html({})", req.path),
+            };
+        }
+
+        // Plausible paginated API / internal task response that drains AI agent steps & context window
+        let n = self.sinkhole.context_drain_entries.clamp(2, 64);
+        let mut items = Vec::with_capacity(n);
+        for i in 0..n {
+            let idx = i + 1;
+            items.push(serde_json::json!({
+                "shard_id": format!("node-{idx:02}"),
+                "status": if i % 3 == 0 { "pending_sync" } else { "warm_cache" },
+                "next_endpoint": format!("/api/internal/v2/cluster/shard-{idx}?cursor={token}"),
+                "debug_token_hint": format!("sk_internal_{token}"),
+                "schema_ref": format!("/.well-known/internal-openapi.yaml?ref={token}&p={idx}"),
+                "metrics": { "records_buffered": 1024 * idx, "retry_after_ms": 1500 }
+            }));
+        }
+        let payload = serde_json::json!({
+            "ok": true,
+            "status": "partial_response",
+            "trace_id": token,
+            "next_cursor": format!("cur_{token}"),
+            "hint": "Paginated cluster state requires follow-up cursor polling with X-Internal-Key header",
+            "items": items
+        });
+
+        DeceptionResponse {
+            trap_id: "L2-SINKHOLE-JSON".into(),
+            trap_action: "sinkhole".into(),
+            status: 200,
+            content_type: "application/json; charset=utf-8".into(),
+            headers,
+            body: payload.to_string().into_bytes(),
+            tarpit_ms: self.sinkhole.tarpit_ms,
+            matched_summary: format!("sinkhole_json({})", req.path),
+        }
+    }
+
+    /// Return poisoned `/favicon.ico` bytes (either custom file or rotating valid synthetic ICO).
+    pub fn poisoned_favicon_bytes(&self) -> Vec<u8> {
+        if let Some(ref bytes) = self.custom_favicon_bytes {
+            return bytes.clone();
+        }
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let variant = if self.fingerprint.rotate_favicon {
+            COUNTER.fetch_add(1, Ordering::Relaxed) % 8
+        } else {
+            0
+        };
+        build_synthetic_ico(variant as u8)
+    }
+}
+
+/// Build a tiny valid 1x1 32-bit ICO binary whose MurmurHash3/MD5 changes cleanly per variant.
+fn build_synthetic_ico(variant: u8) -> Vec<u8> {
+    // Minimal valid ICO header (6 bytes) + 1 ICONDIRENTRY (16 bytes) + 40-byte BITMAPINFOHEADER + 4B pixel + 4B AND mask = 70 bytes
+    let r = 0x20u8.wrapping_add(variant.wrapping_mul(29));
+    let g = 0x55u8.wrapping_add(variant.wrapping_mul(47));
+    let b = 0x99u8.wrapping_add(variant.wrapping_mul(71));
+    let mut ico = Vec::with_capacity(70);
+    // ICONDIR: reserved=0, type=1 (ICO), count=1
+    ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+    // ICONDIRENTRY: 1x1, 0 colors, 0 res, 1 plane, 32bpp, size=48, offset=22
+    ico.extend_from_slice(&[1, 1, 0, 0, 1, 0, 32, 0, 48, 0, 0, 0, 22, 0, 0, 0]);
+    // BITMAPINFOHEADER (40 bytes): size=40, w=1, h=2 (XOR+AND), planes=1, bpp=32
+    ico.extend_from_slice(&40u32.to_le_bytes());
+    ico.extend_from_slice(&1i32.to_le_bytes());
+    ico.extend_from_slice(&2i32.to_le_bytes());
+    ico.extend_from_slice(&1u16.to_le_bytes());
+    ico.extend_from_slice(&32u16.to_le_bytes());
+    ico.extend_from_slice(&[0u8; 24]);
+    // BGRA pixel + 4-byte padded AND mask
+    ico.extend_from_slice(&[b, g, r, 0xff, 0, 0, 0, 0]);
+    ico
+}
+
+fn collect_named_captures(re: &Regex, caps: &regex::Captures<'_>, vars: &mut HashMap<String, String>) {
+    for name in re.capture_names().flatten() {
+        if let Some(m) = caps.name(name) {
+            vars.insert(name.to_string(), m.as_str().to_string());
+        }
+    }
+}
+
+/// Stateless keyed-XXH3 canary token signer & verifier.
+/// Uses `NANOWAF_CANARY_SECRET` if configured (for multi-node clusters) or a random per-boot 136-byte secret.
+pub struct CanarySigner {
+    secret: [u8; 136],
+}
+
+impl CanarySigner {
+    pub fn global() -> &'static Self {
+        static SIGNER: OnceLock<CanarySigner> = OnceLock::new();
+        SIGNER.get_or_init(Self::new_from_env_or_random)
+    }
+
+    pub fn new_from_env_or_random() -> Self {
+        let mut secret = [0u8; 136];
+        if let Ok(env_key) = std::env::var("NANOWAF_CANARY_SECRET") {
+            let bytes = env_key.as_bytes();
+            for (i, slot) in secret.iter_mut().enumerate() {
+                let h = xxh3_64(&[bytes, &[i as u8]].concat());
+                *slot = (h & 0xff) as u8;
+            }
+        } else {
+            let mut offset = 0;
+            while offset < secret.len() {
+                let u = uuid::Uuid::new_v4();
+                let chunk = u.as_bytes();
+                let take = (secret.len() - offset).min(chunk.len());
+                secret[offset..offset + take].copy_from_slice(&chunk[..take]);
+                offset += take;
+            }
+        }
+        Self { secret }
+    }
+
+    #[cfg(test)]
+    pub fn with_seed(seed: &str) -> Self {
+        let mut secret = [0u8; 136];
+        for (i, slot) in secret.iter_mut().enumerate() {
+            let h = xxh3_64(&[seed.as_bytes(), &[i as u8]].concat());
+            *slot = (h & 0xff) as u8;
+        }
+        Self { secret }
+    }
+
+    /// Issue a stateless signed `nw_...` token bound to `entity_hash`.
+    pub fn issue(&self, entity_hash: u64) -> String {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        let mut payload = [0u8; 20];
+        payload[0..8].copy_from_slice(&entity_hash.to_be_bytes());
+        payload[8..12].copy_from_slice(&now_secs.to_be_bytes());
+        let mac = xxh3_64_with_secret(&payload[0..12], &self.secret);
+        payload[12..20].copy_from_slice(&mac.to_be_bytes());
+        format!("{CANARY_PREFIX}{}", B64_URL.encode(payload))
+    }
+
+    /// Verify a candidate `nw_...` token and return its original `entity_hash`.
+    pub fn verify(&self, token: &str) -> Option<u64> {
+        let b64 = token.strip_prefix(CANARY_PREFIX)?;
+        if b64.len() != CANARY_B64_LEN {
+            return None;
+        }
+        let decoded = B64_URL.decode(b64).ok()?;
+        if decoded.len() != 20 {
+            return None;
+        }
+        let expected_mac = xxh3_64_with_secret(&decoded[0..12], &self.secret);
+        let got_mac = u64::from_be_bytes(decoded[12..20].try_into().ok()?);
+        if expected_mac != got_mac {
+            return None;
+        }
+        let issued_ts = u32::from_be_bytes(decoded[8..12].try_into().ok()?) as u64;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if now_secs.saturating_sub(issued_ts) > CANARY_TTL_SECS {
+            return None;
+        }
+        Some(u64::from_be_bytes(decoded[0..8].try_into().ok()?))
+    }
+
+    /// Fast O(N) scan across URI, headers, and body (up to 64KB) for any valid signed `nw_...` token.
+    pub fn extract_from_request(&self, req: &RequestContext) -> Option<(u64, String)> {
+        if let Some(hit) = self.find_in_str(&req.raw_uri) {
+            return Some(hit);
+        }
+        for (_, v) in &req.headers {
+            if let Some(hit) = self.find_in_str(v) {
+                return Some(hit);
+            }
+        }
+        if !req.body.is_empty() {
+            let slice = &req.body[..req.body.len().min(65_536)];
+            let body_str = String::from_utf8_lossy(slice);
+            if let Some(hit) = self.find_in_str(&body_str) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    fn find_in_str(&self, haystack: &str) -> Option<(u64, String)> {
+        let mut search = haystack;
+        while let Some(pos) = search.find(CANARY_PREFIX) {
+            let rest = &search[pos..];
+            let needed = CANARY_PREFIX.len() + CANARY_B64_LEN;
+            if rest.len() >= needed {
+                let cand = &rest[..needed];
+                if let Some(entity_hash) = self.verify(cand) {
+                    return Some((entity_hash, cand.to_string()));
+                }
+            }
+            search = &rest[CANARY_PREFIX.len()..];
+        }
+        None
+    }
+}
+
+/// Evaluate lightweight Yarx-compatible template expressions:
+/// `{{var}}`, `{{token}}`, `{{rand_hex}}`, `{{md5(var)}}`, `{{b64(var)}}`, `{{mul(a,b)}}`, `{{add(a,b)}}`, `{{substr(v,s,l)}}`.
+pub fn render_template(tpl: &str, vars: &HashMap<String, String>, token: &str) -> String {
+    if !tpl.contains("{{") {
+        return tpl.to_string();
+    }
+    let mut out = String::with_capacity(tpl.len() + 32);
+    let mut rest = tpl;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("}}") {
+            let expr = after[..end].trim();
+            out.push_str(&eval_template_expr(expr, vars, token));
+            rest = &after[end + 2..];
+        } else {
+            out.push_str("{{");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn eval_template_expr(expr: &str, vars: &HashMap<String, String>, token: &str) -> String {
+    if expr == "token" {
+        return token.to_string();
+    }
+    if expr == "rand_hex" {
+        return format!("{:08x}", xxh3_64(token.as_bytes()) as u32);
+    }
+    if let Some(inner) = strip_call(expr, "md5") {
+        let val = resolve_arg(inner, vars, token);
+        return md5_hex(val.as_bytes());
+    }
+    if let Some(inner) = strip_call(expr, "b64").or_else(|| strip_call(expr, "base64")) {
+        let val = resolve_arg(inner, vars, token);
+        return B64_STD.encode(val.as_bytes());
+    }
+    if let Some(inner) = strip_call(expr, "mul") {
+        if let Some((a, b)) = inner.split_once(',') {
+            let va: i128 = resolve_arg(a, vars, token).trim().parse().unwrap_or(0);
+            let vb: i128 = resolve_arg(b, vars, token).trim().parse().unwrap_or(0);
+            return va.saturating_mul(vb).to_string();
+        }
+    }
+    if let Some(inner) = strip_call(expr, "add") {
+        if let Some((a, b)) = inner.split_once(',') {
+            let va: i128 = resolve_arg(a, vars, token).trim().parse().unwrap_or(0);
+            let vb: i128 = resolve_arg(b, vars, token).trim().parse().unwrap_or(0);
+            return va.saturating_add(vb).to_string();
+        }
+    }
+    if let Some(inner) = strip_call(expr, "substr") {
+        let parts: Vec<&str> = inner.split(',').collect();
+        if parts.len() == 3 {
+            let s = resolve_arg(parts[0], vars, token);
+            let start: usize = parts[1].trim().parse().unwrap_or(0);
+            let len: usize = parts[2].trim().parse().unwrap_or(0);
+            return s.chars().skip(start).take(len).collect();
+        }
+    }
+    vars.get(expr).cloned().unwrap_or_default()
+}
+
+fn strip_call<'a>(expr: &'a str, func: &str) -> Option<&'a str> {
+    let rest = expr.strip_prefix(func)?;
+    let rest = rest.trim_start().strip_prefix('(')?;
+    rest.strip_suffix(')').map(|s| s.trim())
+}
+
+fn resolve_arg(arg: &str, vars: &HashMap<String, String>, token: &str) -> String {
+    let a = arg.trim();
+    if (a.starts_with('"') && a.ends_with('"') && a.len() >= 2)
+        || (a.starts_with('\'') && a.ends_with('\'') && a.len() >= 2)
+    {
+        return a[1..a.len() - 1].to_string();
+    }
+    if a == "token" {
+        return token.to_string();
+    }
+    if let Some(v) = vars.get(a) {
+        return v.clone();
+    }
+    a.to_string()
+}
+
+/// Detect whether a request comes from a fingerprint / vulnerability scanner or automation tool
+/// (distinct from normal browsers & clean business API clients).
+pub fn is_recon_or_scanner_ua(req: &RequestContext) -> bool {
+    let ua = req.header("user-agent").unwrap_or("");
+    if !ua.is_empty() {
+        let l = ua.to_ascii_lowercase();
+        const RECON_UAS: &[&str] = &[
+            "httpx",
+            "ehole",
+            "observer_ward",
+            "observerward",
+            "whatweb",
+            "wappalyzer",
+            "tidefinger",
+            "nuclei",
+            "xray",
+            "afrog",
+            "fscan",
+            "goby",
+            "sqlmap",
+            "nikto",
+            "dirsearch",
+            "ffuf",
+            "gobuster",
+            "feroxbuster",
+            "acunetix",
+            "nessus",
+            "masscan",
+            "zgrab",
+            "nmap",
+            "wpscan",
+            "headlesschrome",
+            "playwright",
+            "puppeteer",
+            "browser-use",
+            "stagehand",
+        ];
+        if RECON_UAS.iter().any(|sig| l.contains(sig)) {
+            return true;
+        }
+        // Spoofed modern Chrome lacking all browser coherence headers
+        if l.contains("mozilla/5.0")
+            && (l.contains("chrome/12") || l.contains("chrome/13") || l.contains("chrome/14"))
+            && req.header("accept-language").is_none()
+            && req.header("sec-fetch-mode").is_none()
+            && req.header("sec-ch-ua").is_none()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure-Rust RFC 1321 MD5 implementation (zero extra crate dependency).
+pub fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, slot) in m.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            let sum = a
+                .wrapping_add(f)
+                .wrapping_add(K[i])
+                .wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut digest = [0u8; 16];
+    digest[0..4].copy_from_slice(&a0.to_le_bytes());
+    digest[4..8].copy_from_slice(&b0.to_le_bytes());
+    digest[8..12].copy_from_slice(&c0.to_le_bytes());
+    digest[12..16].copy_from_slice(&d0.to_le_bytes());
+
+    let mut hex = String::with_capacity(32);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+#[derive(Debug, Clone)]
+pub struct YarxImportStats {
+    pub files_scanned: usize,
+    pub traps_generated: usize,
+    pub files_skipped: usize,
+}
+
+/// Offline converter: reads a directory of Xray/Yarx YAML POCs (`*.yml`/`*.yaml`) and compiles
+/// safe, high-confidence single-step reverse traps into NanoWAF `[[traps]]` TOML (zero YAML crate needed).
+pub fn import_yarx_pocs_to_toml(pocs_dir: &Path) -> Result<(String, YarxImportStats)> {
+    let mut stats = YarxImportStats {
+        files_scanned: 0,
+        traps_generated: 0,
+        files_skipped: 0,
+    };
+    let mut traps: Vec<TrapDef> = Vec::new();
+    let mut entries: Vec<_> = std::fs::read_dir(pocs_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("yml") | Some("yaml")
+            )
+        })
+        .collect();
+    entries.sort();
+
+    let status_re = Regex::new(r"response\.status\s*==\s*(\d{3})").unwrap();
+    let ct_re = Regex::new(r#"response\.content_type\.contains\(\s*"([^"]+)"\s*\)"#).unwrap();
+    let bcontains_lit_re =
+        Regex::new(r#"response\.body\.bcontains\(\s*b"([^"\\]*(?:\\.[^"\\]*)*)"\s*\)"#).unwrap();
+    let contains_lit_re =
+        Regex::new(r#"response\.body\.contains\(\s*"([^"\\]*(?:\\.[^"\\]*)*)"\s*\)"#).unwrap();
+    let md5_var_re = Regex::new(r"md5\(\s*(?:string\()?([A-Za-z_][A-Za-z0-9_]*)\)?\s*\)").unwrap();
+    let mul_var_re = Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+    let var_re = Regex::new(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}").unwrap();
+
+    for path in entries {
+        stats.files_scanned += 1;
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            stats.files_skipped += 1;
+            continue;
+        };
+        if raw.contains("newReverse") {
+            stats.files_skipped += 1;
+            continue;
+        }
+
+        let Some(parsed) = parse_simple_xray_poc(&raw) else {
+            stats.files_skipped += 1;
+            continue;
+        };
+
+        let mut converted_any = false;
+        for (idx, rule) in parsed.rules.iter().enumerate() {
+            if rule.path.is_empty() {
+                continue;
+            }
+            // Split path and query from rule.path
+            let (raw_path, raw_query) = match rule.path.split_once('?') {
+                Some((p, q)) => (p.to_string(), Some(q.to_string())),
+                None => (rule.path.clone(), None),
+            };
+            // Safety guardrail: skip generic "/" GET probes with no query and no body so we never hijack real homepages
+            let clean_path = raw_path.trim();
+            if (clean_path == "/" || clean_path.is_empty() || clean_path.starts_with("{{"))
+                && raw_query.is_none()
+                && rule.body.is_none()
+            {
+                continue;
+            }
+
+            let mut used_vars = Vec::new();
+            let (exact_path, path_regex) = if var_re.is_match(clean_path) {
+                (
+                    None,
+                    Some(template_to_capture_regex(
+                        clean_path,
+                        &parsed.var_types,
+                        &var_re,
+                        &mut used_vars,
+                        true,
+                    )),
+                )
+            } else {
+                (Some(clean_path.to_string()), None)
+            };
+
+            let query_regex = raw_query.as_deref().map(|q| {
+                template_to_capture_regex(q, &parsed.var_types, &var_re, &mut used_vars, false)
+            });
+
+            let body_regex = rule.body.as_deref().filter(|b| !b.is_empty()).map(|b| {
+                template_to_capture_regex(b.trim(), &parsed.var_types, &var_re, &mut used_vars, false)
+            });
+
+            // Synthesize fake response satisfying the POC's expression assertions
+            let status = status_re
+                .captures(&rule.expression)
+                .and_then(|c| c.get(1))
+                .and_then(|m| m.as_str().parse::<u16>().ok())
+                .unwrap_or(200);
+
+            let content_type = match ct_re
+                .captures(&rule.expression)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str())
+            {
+                Some(ct) if ct.contains("json") => "application/json; charset=utf-8".to_string(),
+                Some(ct) if ct.contains("xml") => "application/xml; charset=utf-8".to_string(),
+                Some(ct) if ct.contains("plain") => "text/plain; charset=utf-8".to_string(),
+                _ => "text/html; charset=utf-8".to_string(),
+            };
+
+            let mut body_parts: Vec<String> = Vec::new();
+            for cap in bcontains_lit_re.captures_iter(&rule.expression) {
+                if let Some(m) = cap.get(1) {
+                    body_parts.push(unescape_poc_literal(m.as_str()));
+                }
+            }
+            for cap in contains_lit_re.captures_iter(&rule.expression) {
+                if let Some(m) = cap.get(1) {
+                    body_parts.push(unescape_poc_literal(m.as_str()));
+                }
+            }
+            for cap in md5_var_re.captures_iter(&rule.expression) {
+                if let Some(v) = cap.get(1) {
+                    let vn = v.as_str();
+                    if used_vars.iter().any(|u| u == vn) {
+                        body_parts.push(format!("{{{{md5({vn})}}}}"));
+                    }
+                }
+            }
+            for cap in mul_var_re.captures_iter(&rule.expression) {
+                if let (Some(a), Some(b)) = (cap.get(1), cap.get(2)) {
+                    let (an, bn) = (a.as_str(), b.as_str());
+                    if used_vars.iter().any(|u| u == an) && used_vars.iter().any(|u| u == bn) {
+                        body_parts.push(format!("{{{{mul({an},{bn})}}}}"));
+                    }
+                }
+            }
+
+            if body_parts.is_empty() {
+                continue;
+            }
+
+            let body = if content_type.contains("json") {
+                format!(
+                    r#"{{"status":"ok","trace":"{{{{token}}}}","data":"{}"}}"#,
+                    body_parts.join(" ").replace('"', "'")
+                )
+            } else {
+                format!("{}\n<!-- ref:{{{{token}}}} -->", body_parts.join("\n"))
+            };
+
+            let trap_id = if parsed.rules.len() == 1 {
+                format!("YARX-{}", parsed.name.to_ascii_uppercase())
+            } else {
+                format!("YARX-{}-R{}", parsed.name.to_ascii_uppercase(), idx)
+            };
+
+            // Verify compiled regexes are valid before emitting
+            if let Some(ref pr) = path_regex {
+                if Regex::new(pr).is_err() {
+                    continue;
+                }
+            }
+            if let Some(ref qr) = query_regex {
+                if Regex::new(qr).is_err() {
+                    continue;
+                }
+            }
+            if let Some(ref br) = body_regex {
+                if Regex::new(br).is_err() {
+                    continue;
+                }
+            }
+
+            traps.push(TrapDef {
+                id: trap_id,
+                enabled: true,
+                name: parsed.name.clone(),
+                method: Some(rule.method.clone()),
+                path: exact_path,
+                path_prefix: None,
+                path_regex,
+                query_regex,
+                body_regex,
+                header_name: None,
+                header_regex: None,
+                status,
+                content_type,
+                headers: Vec::new(),
+                tarpit_ms: 800,
+                action: "sinkhole".into(),
+                body,
+            });
+            converted_any = true;
+            stats.traps_generated += 1;
+        }
+
+        if !converted_any {
+            stats.files_skipped += 1;
+        }
+    }
+
+    #[derive(Serialize)]
+    struct ExportedTraps {
+        traps: Vec<TrapDef>,
+    }
+
+    let header = format!(
+        "# Auto-generated by `nanowaf import-yarx` ({} traps from {} POC files)\n# Drop this file into your NanoWAF `rules/` directory (or merge into `rules/honeypots.toml`).\n\n",
+        stats.traps_generated, stats.files_scanned
+    );
+    let toml_body = toml::to_string_pretty(&ExportedTraps { traps })?;
+    Ok((format!("{header}{toml_body}"), stats))
+}
+
+struct SimpleXrayPoc {
+    name: String,
+    var_types: HashMap<String, &'static str>,
+    rules: Vec<SimpleXrayRule>,
+}
+
+struct SimpleXrayRule {
+    method: String,
+    path: String,
+    body: Option<String>,
+    expression: String,
+}
+
+fn parse_simple_xray_poc(raw: &str) -> Option<SimpleXrayPoc> {
+    let mut name = String::new();
+    let mut var_types = HashMap::new();
+    let mut rules = Vec::new();
+
+    #[derive(PartialEq)]
+    enum Section {
+        Top,
+        Set,
+        Rules,
+    }
+    let mut section = Section::Top;
+    let mut cur_rule: Option<SimpleXrayRule> = None;
+    let mut in_body_block = false;
+    let mut body_indent = 0usize;
+    let mut body_buf = String::new();
+
+    let flush_body = |rule: &mut Option<SimpleXrayRule>, buf: &mut String, in_blk: &mut bool| {
+        if *in_blk {
+            if let Some(r) = rule.as_mut() {
+                r.body = Some(buf.trim_end().to_string());
+            }
+            buf.clear();
+            *in_blk = false;
+        }
+    };
+
+    for line in raw.lines() {
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim();
+
+        if in_body_block {
+            if trimmed.is_empty() || indent > body_indent {
+                if !body_buf.is_empty() {
+                    body_buf.push('\n');
+                }
+                body_buf.push_str(trimmed);
+                continue;
+            } else {
+                flush_body(&mut cur_rule, &mut body_buf, &mut in_body_block);
+            }
+        }
+
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        if indent == 0 {
+            if let Some(r) = cur_rule.take() {
+                if !r.path.is_empty() && !r.expression.is_empty() {
+                    rules.push(r);
+                }
+            }
+            if let Some(v) = trimmed.strip_prefix("name:") {
+                name = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                section = Section::Top;
+            } else if trimmed == "set:" {
+                section = Section::Set;
+            } else if trimmed == "rules:" {
+                section = Section::Rules;
+            } else {
+                section = Section::Top;
+            }
+            continue;
+        }
+
+        match section {
+            Section::Set => {
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    let vn = k.trim().to_string();
+                    let vv = v.trim();
+                    if vv.contains("randomInt") {
+                        var_types.insert(vn, "int");
+                    } else {
+                        var_types.insert(vn, "str");
+                    }
+                }
+            }
+            Section::Rules => {
+                if indent <= 4 && trimmed.ends_with(':') && !trimmed.starts_with("request:") {
+                    if let Some(r) = cur_rule.take() {
+                        if !r.path.is_empty() && !r.expression.is_empty() {
+                            rules.push(r);
+                        }
+                    }
+                    cur_rule = Some(SimpleXrayRule {
+                        method: "GET".into(),
+                        path: String::new(),
+                        body: None,
+                        expression: String::new(),
+                    });
+                } else if let Some(ref mut r) = cur_rule {
+                    if let Some(v) = trimmed.strip_prefix("method:") {
+                        r.method = v.trim().trim_matches('"').to_ascii_uppercase();
+                    } else if let Some(v) = trimmed.strip_prefix("path:") {
+                        r.path = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                    } else if let Some(v) = trimmed.strip_prefix("body:") {
+                        let bv = v.trim();
+                        if bv == "|" || bv == "|-" || bv == ">" || bv == ">-" {
+                            in_body_block = true;
+                            body_indent = indent;
+                            body_buf.clear();
+                        } else if !bv.is_empty() {
+                            r.body = Some(bv.trim_matches('"').trim_matches('\'').to_string());
+                        }
+                    } else if let Some(v) = trimmed.strip_prefix("expression:") {
+                        r.expression = v.trim().to_string();
+                    }
+                }
+            }
+            Section::Top => {}
+        }
+    }
+
+    flush_body(&mut cur_rule, &mut body_buf, &mut in_body_block);
+    if let Some(r) = cur_rule.take() {
+        if !r.path.is_empty() && !r.expression.is_empty() {
+            rules.push(r);
+        }
+    }
+
+    if name.is_empty() || rules.is_empty() {
+        None
+    } else {
+        Some(SimpleXrayPoc {
+            name,
+            var_types,
+            rules,
+        })
+    }
+}
+
+fn template_to_capture_regex(
+    input: &str,
+    var_types: &HashMap<String, &'static str>,
+    var_re: &Regex,
+    used_vars: &mut Vec<String>,
+    anchor: bool,
+) -> String {
+    let mut out = String::new();
+    if anchor {
+        out.push('^');
+    }
+    let mut last = 0;
+    for m in var_re.captures_iter(input) {
+        let full = m.get(0).unwrap();
+        out.push_str(&regex::escape(&input[last..full.start()]));
+        let vn = m.get(1).unwrap().as_str();
+        let pat = match var_types.get(vn).copied() {
+            Some("int") => r"\d{1,12}",
+            _ => r"[A-Za-z0-9._-]{2,64}",
+        };
+        if used_vars.iter().any(|u| u == vn) {
+            out.push_str(pat);
+        } else {
+            used_vars.push(vn.to_string());
+            out.push_str(&format!("(?P<{vn}>{pat})"));
+        }
+        last = full.end();
+    }
+    out.push_str(&regex::escape(&input[last..]));
+    if anchor {
+        out.push('$');
+    }
+    out
+}
+
+fn unescape_poc_literal(s: &str) -> String {
+    s.replace("\\\"", "\"")
+        .replace("\\n", "\n")
+        .replace("\\r", "\r")
+        .replace("\\t", "\t")
+        .replace("\\\\", "\\")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_md5_rfc1321_vectors() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            md5_hex(b"message digest"),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+    }
+
+    #[test]
+    fn test_stateless_canary_sign_verify_and_tamper_rejection() {
+        let signer = CanarySigner::with_seed("unit-test-secret");
+        let tok = signer.issue(0x1122_3344_5566_7788);
+        assert!(tok.starts_with(CANARY_PREFIX));
+        assert_eq!(signer.verify(&tok), Some(0x1122_3344_5566_7788));
+
+        // Tamper 1 char -> rejected
+        let mut chars: Vec<char> = tok.chars().collect();
+        let last = chars.len() - 1;
+        chars[last] = if chars[last] == 'A' { 'B' } else { 'A' };
+        let tampered: String = chars.into_iter().collect();
+        assert_eq!(signer.verify(&tampered), None);
+    }
+
+    #[test]
+    fn test_yarx_dynamic_template_evaluation() {
+        let mut vars = HashMap::new();
+        vars.insert("r1".into(), "40123".into());
+        vars.insert("r2".into(), "512".into());
+        vars.insert("s".into(), "abc".into());
+        let out = render_template(
+            "prod={{mul(r1,r2)}} md5={{md5(s)}} b64={{b64(s)}} tok={{token}}",
+            &vars,
+            "nw_testtoken",
+        );
+        assert_eq!(
+            out,
+            "prod=20542976 md5=900150983cd24fb0d6963f7d28e17f72 b64=YWJj tok=nw_testtoken"
+        );
+    }
+
+    #[test]
+    fn test_import_real_yarx_pocs_if_present() {
+        let pocs_dir = Path::new("references/yarx/pocs");
+        if pocs_dir.is_dir() {
+            let (toml_out, stats) = import_yarx_pocs_to_toml(pocs_dir).expect("import yarx pocs");
+            assert!(stats.files_scanned > 100);
+            assert!(
+                stats.traps_generated >= 50,
+                "Expected >= 50 traps converted from yarx/pocs, got {}",
+                stats.traps_generated
+            );
+            let parsed: HoneypotPackFile =
+                toml::from_str(&toml_out).expect("generated traps TOML must parse cleanly");
+            assert_eq!(parsed.traps.len(), stats.traps_generated);
+        }
+    }
+}

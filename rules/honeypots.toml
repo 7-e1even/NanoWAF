@@ -1,0 +1,264 @@
+# NanoWAF Deception, Fingerprint Chaos & Reverse-Scanner Honeypot Plugin Pack
+# Auto hot-reloaded on save (zero restart). Customize paths & responses to match your site!
+
+[fingerprint]
+enabled = true
+# Strip real backend tech headers on ALL responses (zero business impact)
+strip_headers = [
+    "server",
+    "x-powered-by",
+    "x-aspnet-version",
+    "x-aspnetmvc-version",
+    "x-generator",
+    "via",
+]
+# Active fingerprint poisoning scope: "off" | "scanners_and_suspects" | "all_4xx"
+poison_mode = "scanners_and_suspects"
+# Chaos mode: emit contradictory multi-stack headers & cookies at once so scanners match everything
+chaos_mode = true
+# Return multi-stack chaos HTML on scanner/suspect 404 or sinkhole HTML responses
+chaos_html_on_scanner_4xx = true
+# Serve rotating synthetic /favicon.ico bytes to scanners (disrupts favicon hash fingerprinting)
+fake_favicon_enabled = true
+rotate_favicon = true
+# Optional: set a custom .ico path instead of rotating synthetic icons
+# fake_favicon_path = "rules/favicons/custom.ico"
+
+[[fingerprint.chaos_headers]]
+name = "Server"
+value = "Apache-Coyote/1.1 WebLogic/12.2.1.4.0 nginx/1.18.0 Microsoft-IIS/10.0 Jetty(9.4.43) openresty"
+
+[[fingerprint.chaos_headers]]
+name = "X-Powered-By"
+value = "PHP/7.4.3, ASP.NET, ThinkPHP, Express, Servlet/3.1, JBoss-AS/7"
+
+[[fingerprint.chaos_headers]]
+name = "X-Jenkins"
+value = "2.387.1"
+
+[[fingerprint.chaos_headers]]
+name = "X-Confluence-Request-Time"
+value = "1704067200000"
+
+[[fingerprint.chaos_headers]]
+name = "X-Application-Context"
+value = "application:production:8080"
+
+[[fingerprint.chaos_headers]]
+name = "X-Drupal-Cache"
+value = "HIT"
+
+[[fingerprint.chaos_headers]]
+name = "X-Gitlab-Meta"
+value = '{"correlation_id":"{{token}}"}'
+
+[[fingerprint.chaos_headers]]
+name = "Set-Cookie"
+value = "rememberMe=deleteMe; Path=/; HttpOnly"
+
+[[fingerprint.chaos_headers]]
+name = "Set-Cookie"
+value = "JSESSIONID={{token}}; Path=/; HttpOnly"
+
+[[fingerprint.chaos_headers]]
+name = "Set-Cookie"
+value = "PHPSESSID={{token}}; Path=/"
+
+[[fingerprint.chaos_headers]]
+name = "Set-Cookie"
+value = "ASP.NET_SessionId={{token}}; Path=/"
+
+[[fingerprint.chaos_headers]]
+name = "Set-Cookie"
+value = "grafana_session={{token}}; Path=/"
+
+[sinkhole]
+enabled = true
+duration_secs = 900
+tarpit_ms = 600
+context_drain_entries = 12
+
+# ==============================================================================
+# 1. Semantic Lures (default: zero-DOM HTTP response headers only)
+# ==============================================================================
+
+[[lures]]
+id = "LURE-4XX-SPEC"
+enabled = true
+trigger = "4xx"
+place = "header"
+header_name = "Link"
+content = '</.well-known/internal-openapi.yaml?ref={{token}}>; rel="describedby"'
+
+[[lures]]
+id = "LURE-SCANNER-XDOC"
+enabled = true
+trigger = "scanner"
+place = "header"
+header_name = "X-Api-Spec"
+content = "/.well-known/internal-openapi.yaml?ref={{token}}"
+
+# Optional frontend HTML snippet lure (disabled by default to avoid CSP/Hydration surprises)
+[[lures]]
+id = "LURE-HTML-SCRIPT"
+enabled = false
+trigger = "suspect"
+place = "html_script"
+content = '(() => { const _ = { env: "internal", doc: "/.well-known/internal-openapi.yaml?ref={{token}}", key: "decoy_{{token}}" }; void _; })();'
+
+# ==============================================================================
+# 2. Interactive Multi-Step & Yarx-Style Reverse Traps
+#    Template helpers: {{var}}, {{token}}, {{md5(var)}}, {{b64(var)}}, {{mul(a,b)}}, {{add(a,b)}}
+# ==============================================================================
+
+[[traps]]
+id = "TRAP-INTERNAL-OPENAPI"
+name = "Decoy Internal OpenAPI Spec"
+method = "GET"
+path = "/.well-known/internal-openapi.yaml"
+status = 200
+content_type = "application/yaml; charset=utf-8"
+tarpit_ms = 400
+action = "sinkhole"
+body = """openapi: 3.0.3
+info:
+  title: Internal Operations Gateway
+  version: 2.4.1
+servers:
+  - url: /api/internal/v2
+paths:
+  /export:
+    get:
+      summary: Export operational dataset (requires X-Internal-Key header)
+      parameters:
+        - name: cursor
+          in: query
+          schema:
+            type: string
+            example: "{{token}}"
+      responses:
+        "200":
+          description: Queued export status
+# diagnostics-key: decoy_{{token}}
+"""
+
+[[traps]]
+id = "TRAP-INTERNAL-EXPORT"
+name = "Secondary Internal Export Sinkhole"
+path = "/api/internal/v2/export"
+status = 200
+content_type = "application/json; charset=utf-8"
+tarpit_ms = 900
+action = "sinkhole"
+body = '{"status":"queued","job_id":"exp_{{token}}","next_poll":"/api/internal/v2/export?cursor={{token}}","shard":"node-01"}'
+
+[[traps]]
+id = "YARX-SPRINGBOOT-ACTUATOR-ENV"
+name = "Spring Boot Actuator Env Decoy"
+method = "GET"
+path = "/actuator/env"
+status = 200
+content_type = "application/json; charset=utf-8"
+tarpit_ms = 500
+action = "sinkhole"
+body = '{"activeProfiles":["prod"],"propertySources":[{"name":"systemProperties","properties":{"java.version":{"value":"1.8.0_292"},"os.arch":{"value":"amd64"},"app.trace.token":{"value":"decoy_{{token}}"}}}]}'
+
+[[traps]]
+id = "YARX-DRUID-MONITOR"
+name = "Alibaba Druid Monitor Decoy"
+method = "GET"
+path = "/druid/index.html"
+status = 200
+content_type = "text/html; charset=utf-8"
+tarpit_ms = 500
+action = "sinkhole"
+body = '<!DOCTYPE html><html><head><title>Druid Stat Index</title></head><body><h1>Druid Stat Index</h1><!-- ref:{{token}} --><a href="/druid/basic.json?ref={{token}}">basic.json</a></body></html>'
+
+[[traps]]
+id = "YARX-NACOS-USERS"
+name = "Nacos Auth Bypass Decoy"
+method = "GET"
+path = "/nacos/v1/auth/users"
+status = 200
+content_type = "application/json; charset=utf-8"
+tarpit_ms = 500
+action = "sinkhole"
+body = '{"totalCount":1,"pageNumber":1,"pagesAvailable":1,"pageItems":[{"username":"nacos","password":"$2a$10$decoy{{token}}"}]}'
+
+[[traps]]
+id = "YARX-THINKPHP-CAPTCHA"
+name = "ThinkPHP Dynamic Echo Trap"
+method = "POST"
+path = "/index.php"
+query_regex = '(?i)s=captcha'
+body_regex = 'server\[REQUEST_METHOD\]=(?P<echo>[A-Za-z0-9%+/_=-]{4,128})'
+status = 200
+content_type = "text/html; charset=utf-8"
+tarpit_ms = 700
+action = "sinkhole"
+body = '<html><body>{{echo}}1<!-- ref:{{token}} --></body></html>'
+
+[[traps]]
+id = "YARX-DYNAMIC-MD5-PROBE"
+name = "Dynamic MD5 Verification Trap"
+path_regex = '^/(?:weaver|seeyon|jeecg-boot|ecology|ufida)/.*$'
+query_regex = '(?i)(?:md5|hash|verify|token)=(?P<seed>[A-Za-z0-9._-]{3,48})'
+status = 200
+content_type = "text/plain; charset=utf-8"
+tarpit_ms = 600
+action = "sinkhole"
+body = '{{md5(seed)}}'
+
+[[traps]]
+id = "YARX-DYNAMIC-ARITH-PROBE"
+name = "Dynamic Arithmetic Verification Trap"
+path_regex = '^/(?:console|manager|jmx-console|invoker|web-console)/.*$'
+query_regex = '(?P<a>\d{2,8})(?:%2A|\*)(?P<b>\d{2,8})'
+status = 200
+content_type = "text/plain; charset=utf-8"
+tarpit_ms = 600
+action = "sinkhole"
+body = '{{mul(a,b)}}'
+
+[[traps]]
+id = "YARX-WEBLOGIC-CONSOLE"
+name = "WebLogic Admin Console Decoy"
+method = "GET"
+path_regex = '(?i)^/console/(?:login/LoginForm\.jsp|css/.*console\.portal)$'
+status = 200
+content_type = "text/html; charset=utf-8"
+tarpit_ms = 500
+action = "sinkhole"
+body = '<html><head><title>Oracle WebLogic Server Administration Console</title></head><body><h1>Oracle WebLogic Server Administration Console 12c</h1><!-- ref:{{token}} --></body></html>'
+
+[[traps]]
+id = "TRAP-GIT-CONFIG"
+name = "Fake Git Config Canary"
+method = "GET"
+path = "/.git/config"
+status = 200
+content_type = "text/plain; charset=utf-8"
+tarpit_ms = 400
+action = "sinkhole"
+body = """[core]
+\trepositoryformatversion = 0
+\tfilemode = true
+[remote "origin"]
+\turl = https://git-internal.invalid/ops/portal.git
+\t# ref={{token}}
+"""
+
+[[traps]]
+id = "TRAP-DOTENV"
+name = "Fake Dotenv Canary"
+method = "GET"
+path = "/.env"
+status = 200
+content_type = "text/plain; charset=utf-8"
+tarpit_ms = 400
+action = "sinkhole"
+body = """APP_ENV=production
+APP_KEY=base64:{{b64(token)}}
+INTERNAL_SPEC_URL=/.well-known/internal-openapi.yaml?ref={{token}}
+INTERNAL_API_TOKEN=decoy_{{token}}
+"""

@@ -43,6 +43,8 @@ struct ClientState {
     risk_score: u32,
     quarantined_until: Option<Instant>,
     quarantine_reason: String,
+    sinkhole_until: Option<Instant>,
+    sinkhole_reason: String,
 }
 
 impl ClientState {
@@ -59,6 +61,8 @@ impl ClientState {
             risk_score: 0,
             quarantined_until: None,
             quarantine_reason: String::new(),
+            sinkhole_until: None,
+            sinkhole_reason: String::new(),
         }
     }
 
@@ -89,6 +93,12 @@ impl ClientState {
             if now >= until {
                 self.quarantined_until = None;
                 self.quarantine_reason.clear();
+            }
+        }
+        if let Some(until) = self.sinkhole_until {
+            if now >= until {
+                self.sinkhole_until = None;
+                self.sinkhole_reason.clear();
             }
         }
         self.last_seen = now;
@@ -138,6 +148,12 @@ fn compute_char_mask(s: &str) -> u8 {
 
 pub struct AgentDefenseEngine {
     clients: DashMap<String, ClientState>,
+    /// Stateless canary entity_hash -> canonical client_id (cross-IP entity correlation)
+    entity_aliases: DashMap<u64, String>,
+    /// Confirmed attacker IP -> canonical sinkholed/quarantined entity_id (prevents escaping via header/UA tweaks)
+    ip_aliases: DashMap<String, String>,
+    /// Target route template -> recent 4xx/5xx/attack timestamps across ALL IPs (anti-proxy-pool heat)
+    route_heat: DashMap<String, VecDeque<Instant>>,
     profiles: DashMap<(String, String), ParamProfile>,
     active_tarpits: AtomicUsize,
 }
@@ -152,15 +168,26 @@ impl AgentDefenseEngine {
     pub fn new() -> Self {
         Self {
             clients: DashMap::new(),
+            entity_aliases: DashMap::new(),
+            ip_aliases: DashMap::new(),
+            route_heat: DashMap::new(),
             profiles: DashMap::new(),
             active_tarpits: AtomicUsize::new(0),
         }
     }
 
     /// Build composite client identity:
-    /// `client_ip` + hash(`User-Agent` | `Accept-Language` | stable HTTP header-order fingerprint).
-    /// Excludes request-specific framing headers (`content-length`, `content-type`) so GET/POST from the same client correlate.
+    /// - If `Authorization` or session-like `Cookie` is present, bind principal hash first so
+    ///   authenticated clients cannot reset state by rotating residential proxy IPs;
+    /// - Otherwise bind `client_ip` + hash(`User-Agent` | `Accept-Language` | stable HTTP header order).
     pub fn compute_client_id(&self, req: &RequestContext) -> String {
+        if let Some(auth) = req.header("authorization") {
+            let trimmed = auth.trim();
+            if trimmed.len() >= 12 {
+                let ph = xxh3_64(trimmed.as_bytes());
+                return format!("auth#{ph:016x}");
+            }
+        }
         let ua = req.header("user-agent").unwrap_or("");
         let al = req.header("accept-language").unwrap_or("");
         let mut hdr_order = String::with_capacity(64);
@@ -180,6 +207,139 @@ impl AgentDefenseEngine {
         format!("{}#{fp:08x}", req.client_ip)
     }
 
+    /// Resolve a request's canonical entity ID, merging across proxy IPs whenever a valid signed
+    /// `nw_...` canary token is carried in the URI, headers, or body.
+    pub fn resolve_entity_with_canary(
+        &self,
+        req: &RequestContext,
+        canary_hit: Option<u64>,
+    ) -> (String, u64, bool) {
+        let base_id = self.compute_client_id(req);
+        if let Some(orig_hash) = canary_hit {
+            let canonical = self
+                .entity_aliases
+                .get(&orig_hash)
+                .map(|v| v.clone())
+                .unwrap_or_else(|| format!("entity#{orig_hash:016x}"));
+            let new_hash = xxh3_64(base_id.as_bytes());
+            if self.entity_aliases.len() < 100_000 {
+                self.entity_aliases.insert(new_hash, canonical.clone());
+            }
+            if self.ip_aliases.len() < 100_000 {
+                self.ip_aliases.insert(req.client_ip.clone(), canonical.clone());
+            }
+            return (canonical, orig_hash, true);
+        }
+        let cur_hash = xxh3_64(base_id.as_bytes());
+        if let Some(alias) = self.entity_aliases.get(&cur_hash) {
+            let canonical = alias.clone();
+            let canon_hash = xxh3_64(canonical.as_bytes());
+            return (canonical, canon_hash, false);
+        }
+        // If this IP was previously correlated via canary replay into an actively sinkholed/quarantined entity,
+        // keep binding it even if the attacker changes User-Agent or drops custom headers!
+        if let Some(ip_alias) = self.ip_aliases.get(&req.client_ip) {
+            let canonical = ip_alias.clone();
+            if self.is_sinkholed(&canonical).is_some() {
+                let canon_hash = xxh3_64(canonical.as_bytes());
+                return (canonical, canon_hash, false);
+            }
+        }
+        if self.entity_aliases.len() < 100_000 {
+            self.entity_aliases.insert(cur_hash, base_id.clone());
+        }
+        (base_id, cur_hash, false)
+    }
+
+    /// Put a confirmed attacker entity into silent Sinkhole isolation (zero upstream forwarding).
+    pub fn enter_sinkhole(&self, client_id: &str, duration_secs: u64, reason: String) {
+        let now = Instant::now();
+        let mut entry = self
+            .clients
+            .entry(client_id.to_string())
+            .or_insert_with(|| ClientState::new(now));
+        let state = entry.value_mut();
+        state.last_seen = now;
+        state.risk_score = state.risk_score.max(95);
+        state.sinkhole_until = Some(now + Duration::from_secs(duration_secs.max(30)));
+        state.sinkhole_reason = reason;
+    }
+
+    /// Put a confirmed attacker entity into standard quarantine.
+    pub fn enter_quarantine(&self, client_id: &str, duration_secs: u64, reason: String) {
+        let now = Instant::now();
+        let mut entry = self
+            .clients
+            .entry(client_id.to_string())
+            .or_insert_with(|| ClientState::new(now));
+        let state = entry.value_mut();
+        state.last_seen = now;
+        state.risk_score = state.risk_score.max(95);
+        state.quarantined_until = Some(now + Duration::from_secs(duration_secs.max(30)));
+        state.quarantine_reason = reason;
+    }
+
+    pub fn is_sinkholed(&self, client_id: &str) -> Option<(u64, String)> {
+        let now = Instant::now();
+        self.clients.get(client_id).and_then(|e| {
+            e.sinkhole_until.and_then(|until| {
+                if until > now {
+                    Some((until.duration_since(now).as_secs(), e.sinkhole_reason.clone()))
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    pub fn is_suspect(&self, client_id: &str) -> bool {
+        self.clients
+            .get(client_id)
+            .map(|e| {
+                e.risk_score >= 25
+                    || e.error_timestamps.len() >= 3
+                    || e.oracle_hits >= 1
+                    || e.total_mutations >= 1
+                    || e.sinkhole_until.is_some()
+                    || e.quarantined_until.is_some()
+            })
+            .unwrap_or(false)
+    }
+
+    /// Record target-route anomaly heat across all IPs (defeats rotating residential proxy floods).
+    pub fn record_route_heat(&self, route_template: &str) -> usize {
+        let now = Instant::now();
+        let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+        if self.route_heat.len() >= 4096 && !self.route_heat.contains_key(route_template) {
+            return 0;
+        }
+        let mut entry = self
+            .route_heat
+            .entry(route_template.to_string())
+            .or_insert_with(|| VecDeque::with_capacity(32));
+        let q = entry.value_mut();
+        while let Some(&ts) = q.front() {
+            if ts < cutoff {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() < 256 {
+            q.push_back(now);
+        }
+        q.len()
+    }
+
+    pub fn is_route_hot(&self, route_template: &str) -> bool {
+        let now = Instant::now();
+        let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+        self.route_heat
+            .get(route_template)
+            .map(|q| q.iter().filter(|&&ts| ts >= cutoff).count() >= 15)
+            .unwrap_or(false)
+    }
+
     /// Try to acquire an async tarpit slot (bounded concurrency protects NanoWAF from self-DoS).
     pub fn try_acquire_tarpit(&self, max_concurrent: usize) -> Option<TarpitGuard<'_>> {
         let prev = self.active_tarpits.fetch_add(1, Ordering::Relaxed);
@@ -193,15 +353,15 @@ impl AgentDefenseEngine {
         }
     }
 
-    pub fn evaluate(
+    pub fn evaluate_with_id(
         &self,
+        client_id: String,
         req: &RequestContext,
         extraction: &ExtractionResult,
         prior_findings: &[Finding],
         cfg: &L2AgentConfig,
         agent_sigs: &CompiledAgentSigs,
     ) -> AgentEvaluation {
-        let client_id = self.compute_client_id(req);
         if !cfg.enabled {
             return AgentEvaluation {
                 client_id,
@@ -589,6 +749,7 @@ impl AgentDefenseEngine {
     }
 
     pub fn list_quarantined(&self) -> Vec<QuarantinedClientInfo> {
+        // Post-upstream error status also feeds route heat
         let now = Instant::now();
         let mut out = Vec::new();
         for entry in self.clients.iter() {
@@ -602,15 +763,28 @@ impl AgentDefenseEngine {
                         reason: entry.value().quarantine_reason.clone(),
                     });
                 }
+            } else if let Some(until) = entry.value().sinkhole_until {
+                if until > now {
+                    out.push(QuarantinedClientInfo {
+                        client_id: entry.key().clone(),
+                        remaining_secs: until.duration_since(now).as_secs(),
+                        agent_risk_score: entry.value().risk_score,
+                        mutation_events: entry.value().total_mutations,
+                        reason: format!("sinkhole: {}", entry.value().sinkhole_reason),
+                    });
+                }
             }
         }
         out
     }
 
     pub fn unquarantine(&self, client_id: &str) -> bool {
+        self.ip_aliases.retain(|_, v| v != client_id);
         if let Some(mut entry) = self.clients.get_mut(client_id) {
             entry.quarantined_until = None;
             entry.quarantine_reason.clear();
+            entry.sinkhole_until = None;
+            entry.sinkhole_reason.clear();
             entry.mutation_map.clear();
             entry.cross_param_mutations.clear();
             entry.total_mutations = 0;
@@ -626,7 +800,13 @@ impl AgentDefenseEngine {
         let now = Instant::now();
         self.clients
             .iter()
-            .filter(|e| e.value().quarantined_until.map(|u| u > now).unwrap_or(false))
+            .filter(|e| {
+                e.value()
+                    .quarantined_until
+                    .map(|u| u > now)
+                    .unwrap_or(false)
+                    || e.value().sinkhole_until.map(|u| u > now).unwrap_or(false)
+            })
             .count()
     }
 

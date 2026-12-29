@@ -25,6 +25,8 @@ ip_denylist = []
 # Trusted reverse-proxy CIDRs allowed to supply X-Forwarded-For (prevents IP spoofing!)
 trusted_proxies = ["127.0.0.1/32", "::1/128"]
 strict_path_forwarding = true
+# Hide rule IDs/scores/WAF branding even on hard 403 Block responses (Zero-Oracle)
+opaque_block_responses = false
 # Maximum inspected request limits
 max_body_bytes = 2097152
 max_headers = 100
@@ -88,3 +90,4 @@ honeypot_paths = [
 enabled = true
 block_sensitive_leaks = true
 detect_error_oracles = true
+sanitize_5xx_errors = true

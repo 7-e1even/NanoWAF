@@ -1,5 +1,6 @@
 use crate::agent::AgentDefenseEngine;
 use crate::config::{AppConfig, CustomRule, GuardMode};
+use crate::deception::{is_recon_or_scanner_ua, CanarySigner, DeceptionResponse};
 use crate::engine::inspect_web_request;
 use crate::engine::response::{inspect_response_body, ResponseInspection};
 use crate::normalize::{check_protocol_anomalies, extract_fields, ip_matches_any_cidr, truncate};
@@ -64,12 +65,17 @@ impl NanoWafCore {
         cfg.custom_rules.len() < before
     }
 
-    /// Execute the full L0 -> Canonicalization DAG -> External Rules -> L1 (Context-Aware Semantic AST) -> L2 pipeline.
+    /// Execute the full L0 -> Canary Cross-IP Binding -> Deception Traps/Sinkhole -> External Rules -> L1 -> L2 pipeline.
     pub fn inspect_request(&self, req: &RequestContext) -> InspectionDecision {
         let start = Instant::now();
         let cfg = self.config.read().clone();
         let bundle = self.rules.snapshot();
-        let client_id = self.agent.compute_client_id(req);
+        let signer = CanarySigner::global();
+        let canary_extract = signer.extract_from_request(req);
+        let (client_id, entity_hash, canary_correlated) = self
+            .agent
+            .resolve_entity_with_canary(req, canary_extract.as_ref().map(|(h, _)| *h));
+        let fresh_token = signer.issue(entity_hash);
         let route_policy = cfg.match_route(&req.path).policy.clone();
 
         // -1. Fast IP / CIDR Allowlist & Denylist (< 1 μs)
@@ -118,6 +124,9 @@ impl NanoWafCore {
                 findings: vec![finding],
                 client_id,
                 agent_risk_score: 100,
+                is_scanner_or_suspect: true,
+                canary_token: Some(fresh_token),
+                deception_response: None,
             };
             self.record_decision(req, &decision);
             return decision;
@@ -140,6 +149,179 @@ impl NanoWafCore {
         // 2. Full Surface Extraction & Recursive Decode-Parse-Unwrap DAG
         let extraction = extract_fields(req);
 
+        // 2.1 Stateless Canary Token cross-IP correlation -> immediately escalate into Silent Sinkhole!
+        let mut scanner_or_suspect =
+            is_recon_or_scanner_ua(req) || self.agent.is_suspect(&client_id) || canary_correlated;
+        if canary_correlated && bundle.deception.sinkhole.enabled {
+            let tok_sample = canary_extract
+                .as_ref()
+                .map(|(_, t)| t.clone())
+                .unwrap_or_default();
+            self.agent.enter_sinkhole(
+                &client_id,
+                bundle.deception.sinkhole.duration_secs,
+                format!("canary_token_replay({})", req.client_ip),
+            );
+            findings.push(Finding {
+                layer: Layer::L2AntiAgent,
+                category: "canary_correlation".into(),
+                rule_id: "L2-CANARY-CORRELATED".into(),
+                severity: Severity::Critical,
+                score: 95,
+                location: "canary.token".into(),
+                matched_sample: tok_sample,
+                explanation: format!(
+                    "Stateless signed canary token replayed from `{}` — correlated across IPs into entity `{}` and routed to silent sinkhole",
+                    req.client_ip, client_id
+                ),
+                token_trace: Some(format!("entity={client_id} sinkhole=true")),
+            });
+        }
+
+        // 2.2 Deception Plugin: Interactive Honeypot & Yarx Reverse-POC Traps + Scanner Favicon Poisoning + Silent Sinkhole
+        if cfg.server.mode == GuardMode::Deceive && findings.iter().all(|f| f.layer != Layer::L0Protocol)
+        {
+            // Check explicit traps FIRST so multi-step trap chains & Yarx POCs return exact dynamic echoes
+            if let Some(trap_resp) =
+                bundle
+                    .deception
+                    .match_trap(req, &extraction.canonical_path, &fresh_token)
+            {
+                let trap_id = trap_resp.trap_id.clone();
+                let trap_act = trap_resp.trap_action.to_ascii_lowercase();
+                if trap_act == "sinkhole" && bundle.deception.sinkhole.enabled {
+                    self.agent.enter_sinkhole(
+                        &client_id,
+                        bundle.deception.sinkhole.duration_secs,
+                        format!("trap_hit({trap_id})"),
+                    );
+                } else if trap_act == "quarantine" {
+                    self.agent.enter_quarantine(
+                        &client_id,
+                        cfg.l2_agent.quarantine_secs,
+                        format!("trap_hit({trap_id})"),
+                    );
+                }
+
+                let rule_id = if cfg
+                    .l2_agent
+                    .honeypot_paths
+                    .iter()
+                    .any(|hp| extraction.canonical_path.eq_ignore_ascii_case(hp))
+                {
+                    "L2-HONEYPOT-HIT".to_string()
+                } else {
+                    format!("L2-TRAP-{trap_id}")
+                };
+
+                findings.push(Finding {
+                    layer: Layer::L2AntiAgent,
+                    category: "deception_trap".into(),
+                    rule_id,
+                    severity: Severity::Critical,
+                    score: 95,
+                    location: "deception.trap".into(),
+                    matched_sample: trap_resp.matched_summary.clone(),
+                    explanation: format!(
+                        "Matched honeypot/Yarx deception trap `{trap_id}` (action={trap_act}) — serving synthetic echo without touching upstream"
+                    ),
+                    token_trace: Some(format!("trap={trap_id} entity={client_id}")),
+                });
+
+                let latency_us = start.elapsed().as_micros() as u64;
+                let decision = InspectionDecision {
+                    request_id: req.request_id.clone(),
+                    action: Action::Deceive,
+                    total_score: 95,
+                    tarpit_ms: trap_resp.tarpit_ms,
+                    status_code: trap_resp.status,
+                    reason: summarize_findings(&findings),
+                    latency_us,
+                    findings,
+                    client_id,
+                    agent_risk_score: 95,
+                    is_scanner_or_suspect: true,
+                    canary_token: Some(fresh_token),
+                    deception_response: Some(trap_resp),
+                };
+                self.record_decision(req, &decision);
+                return decision;
+            }
+
+            // Scanner/suspect `/favicon.ico` fingerprint hash poisoning (zero impact on real browsers)
+            if extraction.canonical_path.eq_ignore_ascii_case("/favicon.ico")
+                && bundle.deception.fingerprint.enabled
+                && bundle.deception.fingerprint.fake_favicon_enabled
+                && scanner_or_suspect
+            {
+                let ico_bytes = bundle.deception.poisoned_favicon_bytes();
+                let fav_resp = DeceptionResponse {
+                    trap_id: "L2-FAVICON-POISON".into(),
+                    trap_action: "log_only".into(),
+                    status: 200,
+                    content_type: "image/x-icon".into(),
+                    headers: vec![("Cache-Control".into(), "no-store".into())],
+                    body: ico_bytes,
+                    tarpit_ms: 0,
+                    matched_summary: "scanner_favicon_hash_poison".into(),
+                };
+                let latency_us = start.elapsed().as_micros() as u64;
+                let decision = InspectionDecision {
+                    request_id: req.request_id.clone(),
+                    action: Action::Deceive,
+                    total_score: 20,
+                    tarpit_ms: 0,
+                    status_code: 200,
+                    reason: "L2-FAVICON-POISON(fingerprint_chaos)".into(),
+                    latency_us,
+                    findings,
+                    client_id,
+                    agent_risk_score: 20,
+                    is_scanner_or_suspect: true,
+                    canary_token: Some(fresh_token),
+                    deception_response: Some(fav_resp),
+                };
+                self.record_decision(req, &decision);
+                return decision;
+            }
+
+            // Already-confirmed Sinkhole entity -> silently isolate from upstream with plausible context-drain response!
+            if let Some((rem_secs, sink_reason)) = self.agent.is_sinkholed(&client_id) {
+                let sink_resp = bundle.deception.build_sinkhole_response(req, &fresh_token, true);
+                findings.push(Finding {
+                    layer: Layer::L2AntiAgent,
+                    category: "silent_sinkhole".into(),
+                    rule_id: "L2-SINKHOLE-ACTIVE".into(),
+                    severity: Severity::Critical,
+                    score: 100,
+                    location: "session.sinkhole".into(),
+                    matched_sample: format!("remaining={}s reason={}", rem_secs, sink_reason),
+                    explanation: format!(
+                        "Confirmed attacker entity `{client_id}` silently isolated in deterministic sinkhole ({rem_secs}s left)"
+                    ),
+                    token_trace: Some(format!("sinkhole=true entity={client_id}")),
+                });
+                let latency_us = start.elapsed().as_micros() as u64;
+                let decision = InspectionDecision {
+                    request_id: req.request_id.clone(),
+                    action: Action::Deceive,
+                    total_score: 100,
+                    tarpit_ms: sink_resp.tarpit_ms,
+                    status_code: sink_resp.status,
+                    reason: summarize_findings(&findings),
+                    latency_us,
+                    findings,
+                    client_id,
+                    agent_risk_score: 100,
+                    is_scanner_or_suspect: true,
+                    canary_token: Some(fresh_token),
+                    deception_response: Some(sink_resp),
+                };
+                self.record_decision(req, &decision);
+                return decision;
+            }
+        }
+
         // 2.5 External hot-reloadable declarative rule packs (`rules/web_patches.toml` + custom `*.toml`)
         let (pack_allow, pack_findings, pack_forced) =
             evaluate_web_rules(&bundle, req, &extraction);
@@ -157,8 +339,16 @@ impl NanoWafCore {
         // 3. L1 Context-Aware Deterministic Lexical + SQL/JS/HTML5/Shell/EL AST Engines
         findings.extend(inspect_web_request(&extraction, &cfg.l1_web, &route_policy));
 
+        if !findings.is_empty() {
+            self.agent.record_route_heat(&extraction.route_template);
+            scanner_or_suspect = true;
+        } else if self.agent.is_route_hot(&extraction.route_template) {
+            scanner_or_suspect = true;
+        }
+
         // 4. L2 Stateful Anti-AI-Agent Engine & Quorum-Hardened 0-Day Parameter Profiler
-        let agent_eval = self.agent.evaluate(
+        let agent_eval = self.agent.evaluate_with_id(
+            client_id.clone(),
             req,
             &extraction,
             &findings,
@@ -166,6 +356,9 @@ impl NanoWafCore {
             &bundle.agent_sigs,
         );
         findings.extend(agent_eval.findings);
+        if agent_eval.agent_risk_score >= 25 || agent_eval.quarantined {
+            scanner_or_suspect = true;
+        }
 
         // 5. Score Aggregation & Action Selection (with per-route threshold support)
         let total_score: u32 = findings
@@ -235,6 +428,9 @@ impl NanoWafCore {
             findings,
             client_id: agent_eval.client_id,
             agent_risk_score: agent_eval.agent_risk_score,
+            is_scanner_or_suspect: scanner_or_suspect,
+            canary_token: Some(fresh_token),
+            deception_response: None,
         };
 
         self.record_decision(req, &decision);

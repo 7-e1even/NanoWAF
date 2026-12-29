@@ -1,7 +1,8 @@
 use crate::config::GuardMode;
+use crate::deception::{render_template, CompiledDeceptionPack, DeceptionResponse};
 use crate::normalize::resolve_client_ip;
 use crate::pipeline::NanoWafCore;
-use crate::types::{Action, RequestContext};
+use crate::types::{Action, InspectionDecision, RequestContext};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
@@ -23,6 +24,7 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig as TlsServe
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{error, info, warn};
+use xxhash_rust::xxh3::xxh3_64;
 
 type RespBody = BoxBody<Bytes, Infallible>;
 
@@ -170,8 +172,10 @@ async fn handle_request(
         upstream: route.upstream.clone(),
     };
 
-    // Run NanoWAF L0 -> Canonicalization DAG -> External Rules -> L1 (Semantic AST) -> L2 (Anti-AI Agent)
+    // Run NanoWAF L0 -> Canary Cross-IP Binding -> Deception Traps/Sinkhole -> External Rules -> L1 -> L2
     let decision = core.inspect_request(&ctx);
+    let bundle = core.rules.snapshot();
+    let token_str = decision.canary_token.as_deref().unwrap_or("");
 
     match decision.action {
         Action::Deceive | Action::Tarpit => {
@@ -183,17 +187,42 @@ async fn handle_request(
                     tokio::time::sleep(Duration::from_millis(decision.tarpit_ms)).await;
                 }
             }
-            return Ok(json_response(
+            if let Some(ref dresp) = decision.deception_response {
+                return Ok(build_deception_http_response(
+                    dresp,
+                    &bundle.deception,
+                    token_str,
+                    decision.is_scanner_or_suspect,
+                ));
+            }
+            return Ok(json_response_with_chaos(
                 StatusCode::from_u16(decision.status_code).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
                 serde_json::json!({
                     "error": "request_cannot_be_processed",
                     "reference": request_id,
                 }),
+                &bundle.deception,
+                token_str,
+                decision.is_scanner_or_suspect && cfg.server.mode == GuardMode::Deceive,
+                false,
             ));
         }
         Action::Block | Action::Challenge => {
             let status =
                 StatusCode::from_u16(decision.status_code).unwrap_or(StatusCode::FORBIDDEN);
+            if cfg.server.opaque_block_responses {
+                return Ok(json_response_with_chaos(
+                    status,
+                    serde_json::json!({
+                        "error": "request_cannot_be_processed",
+                        "reference": request_id,
+                    }),
+                    &bundle.deception,
+                    token_str,
+                    false,
+                    false,
+                ));
+            }
             return Ok(json_response(
                 status,
                 serde_json::json!({
@@ -213,7 +242,7 @@ async fn handle_request(
         &parts.headers,
         body_bytes,
         &ctx,
-        &decision.client_id,
+        &decision,
         &core,
         &tls_connector,
     )
@@ -255,11 +284,15 @@ async fn forward_to_upstream(
     orig_headers: &HeaderMap,
     body: Bytes,
     ctx: &RequestContext,
-    client_id: &str,
+    decision: &InspectionDecision,
     core: &Arc<NanoWafCore>,
     tls_connector: &TlsConnector,
 ) -> Result<Response<RespBody>> {
+    let client_id = decision.client_id.as_str();
     let cfg = core.get_config();
+    let bundle = core.rules.snapshot();
+    let dec = &bundle.deception;
+    let token_str = decision.canary_token.as_deref().unwrap_or("");
     let upstream_uri: Uri = ctx.upstream.parse()?;
     let scheme = upstream_uri.scheme_str().unwrap_or("http");
     let host = upstream_uri
@@ -365,6 +398,56 @@ async fn forward_to_upstream(
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let is_public_cached = resp_parts
+        .headers
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("public"))
+        .unwrap_or(false);
+
+    // 1. Upstream 5xx error sanitization + subtle timing jitter for scanner/suspect clients (Zero-Oracle)
+    if cfg.response_guard.enabled
+        && cfg.response_guard.sanitize_5xx_errors
+        && status.is_server_error()
+        && decision.is_scanner_or_suspect
+        && cfg.server.mode != GuardMode::Monitor
+    {
+        let jitter_ms = 25 + (xxh3_64(ctx.request_id.as_bytes()) % 75);
+        tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+        return Ok(json_response_with_chaos(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "error": "internal_server_error",
+                "reference": ctx.request_id,
+            }),
+            dec,
+            token_str,
+            cfg.server.mode == GuardMode::Deceive,
+            false,
+        ));
+    }
+
+    // 2. Scanner/suspect 404 Chaos HTML takeover (poisons Wappalyzer/WhatWeb/EHole/ObserverWard/Nuclei without touching real 200 pages!)
+    if cfg.server.mode == GuardMode::Deceive
+        && status == StatusCode::NOT_FOUND
+        && decision.is_scanner_or_suspect
+        && dec.fingerprint.enabled
+        && dec.fingerprint.chaos_html_on_scanner_4xx
+    {
+        let empty_vars = HashMap::new();
+        let html = render_template(&dec.fingerprint.chaos_html_snippet, &empty_vars, token_str);
+        let bytes = Bytes::from(html.into_bytes());
+        let mut b = Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header("content-type", "text/html; charset=utf-8")
+            .header("content-length", bytes.len().to_string())
+            .header("cache-control", "no-store");
+        if dec.fingerprint.chaos_mode {
+            b = append_chaos_headers(b, dec, token_str);
+        }
+        b = append_matching_lure_headers(b, dec, ctx, status, true, is_public_cached, token_str);
+        return Ok(b.body(full_body(bytes)).unwrap());
+    }
 
     let is_sse = resp_ct
         .as_deref()
@@ -386,8 +469,9 @@ async fn forward_to_upstream(
 
     // Peek first chunk(s) up to 32KB on textual responses for L3 DLP & Error-Oracle Guard!
     let mut prefetched: Vec<Frame<Bytes>> = Vec::new();
+    let mut inspect_buf = Vec::new();
+    let mut stream_exhausted = false;
     if is_inspectable_text {
-        let mut inspect_buf = Vec::new();
         while inspect_buf.len() < 32_768 {
             match resp_body.frame().await {
                 Some(Ok(frame)) => {
@@ -396,7 +480,10 @@ async fn forward_to_upstream(
                     }
                     prefetched.push(frame);
                 }
-                Some(Err(_)) | None => break,
+                Some(Err(_)) | None => {
+                    stream_exhausted = true;
+                    break;
+                }
             }
         }
         if !inspect_buf.is_empty() {
@@ -419,14 +506,79 @@ async fn forward_to_upstream(
         }
     }
 
+    // Optional user-enabled HTML/robots lure injection (only on non-cached, small fully-buffered textual responses)
+    let mut mutated_body: Option<Vec<u8>> = None;
+    if cfg.server.mode == GuardMode::Deceive && stream_exhausted && !is_public_cached {
+        let is_html = resp_ct
+            .as_deref()
+            .map(|ct| ct.to_ascii_lowercase().contains("text/html"))
+            .unwrap_or(false);
+        if let Some(new_body) = apply_body_lures(
+            dec,
+            ctx,
+            status,
+            decision.is_scanner_or_suspect,
+            is_html,
+            &inspect_buf,
+            token_str,
+        ) {
+            mutated_body = Some(new_body);
+        }
+    }
+
+    // Determine whether active Fingerprint Chaos headers should be emitted on this response
+    let should_poison_headers = cfg.server.mode == GuardMode::Deceive
+        && dec.fingerprint.enabled
+        && dec.fingerprint.chaos_mode
+        && match dec.fingerprint.poison_mode.as_str() {
+            "off" => false,
+            "all_4xx" => decision.is_scanner_or_suspect || status.is_client_error(),
+            _ => decision.is_scanner_or_suspect,
+        };
+
     let mut builder = Response::builder().status(status);
     for (k, v) in &resp_parts.headers {
+        let kl = k.as_str().to_ascii_lowercase();
+        // Always strip configured real backend tech headers (zero business impact)
+        if dec.fingerprint.enabled && dec.strip_headers_lower.iter().any(|s| s == &kl) {
+            continue;
+        }
+        // If body length changed, replace stale content-length / transfer-encoding
+        if mutated_body.is_some() && matches!(kl.as_str(), "content-length" | "transfer-encoding") {
+            continue;
+        }
         builder = builder.header(k, v);
     }
-    builder = builder.header(
-        HeaderName::from_static("x-protected-by"),
-        HeaderValue::from_static("NanoWAF"),
-    );
+
+    if should_poison_headers {
+        builder = append_chaos_headers(builder, dec, token_str);
+    }
+
+    if cfg.server.mode == GuardMode::Deceive {
+        builder = append_matching_lure_headers(
+            builder,
+            dec,
+            ctx,
+            status,
+            decision.is_scanner_or_suspect,
+            is_public_cached,
+            token_str,
+        );
+    }
+
+    // Keep x-protected-by header on normal traffic; omit when actively poisoning scanners to stay stealthy
+    if !should_poison_headers {
+        builder = builder.header(
+            HeaderName::from_static("x-protected-by"),
+            HeaderValue::from_static("NanoWAF"),
+        );
+    }
+
+    if let Some(new_body) = mutated_body {
+        let bytes = Bytes::from(new_body);
+        builder = builder.header("content-length", bytes.len().to_string());
+        return Ok(builder.body(full_body(bytes)).unwrap());
+    }
 
     // Zero-copy streaming passthrough for remaining frames (and all binary/SSE responses)
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(32);
@@ -446,6 +598,158 @@ async fn forward_to_upstream(
     Ok(builder.body(BodyExt::boxed(StreamBody::new(ReceiverStream::new(rx))))?)
 }
 
+fn lure_trigger_matches(
+    trigger: &str,
+    ctx: &RequestContext,
+    status: StatusCode,
+    is_scanner_or_suspect: bool,
+    is_public_cached: bool,
+) -> bool {
+    if let Some(prefix) = trigger.strip_prefix("path_prefix:") {
+        return !is_public_cached && ctx.path.starts_with(prefix);
+    }
+    match trigger {
+        "4xx" => status.is_client_error(),
+        "scanner" | "suspect" => is_scanner_or_suspect && !is_public_cached,
+        "always" => !is_public_cached,
+        _ => false,
+    }
+}
+
+fn append_chaos_headers(
+    mut builder: http::response::Builder,
+    dec: &CompiledDeceptionPack,
+    token: &str,
+) -> http::response::Builder {
+    let empty_vars = HashMap::new();
+    for h in &dec.fingerprint.chaos_headers {
+        let rendered = render_template(&h.value, &empty_vars, token);
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(h.name.as_bytes()),
+            HeaderValue::from_str(&rendered),
+        ) {
+            builder = builder.header(hn, hv);
+        }
+    }
+    builder
+}
+
+fn append_matching_lure_headers(
+    mut builder: http::response::Builder,
+    dec: &CompiledDeceptionPack,
+    ctx: &RequestContext,
+    status: StatusCode,
+    is_scanner_or_suspect: bool,
+    is_public_cached: bool,
+    token: &str,
+) -> http::response::Builder {
+    let empty_vars = HashMap::new();
+    for lure in &dec.lures {
+        if lure.place != "header" {
+            continue;
+        }
+        if !lure_trigger_matches(&lure.trigger, ctx, status, is_scanner_or_suspect, is_public_cached)
+        {
+            continue;
+        }
+        if let Some(ref hn_str) = lure.header_name {
+            let rendered = render_template(&lure.content, &empty_vars, token);
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(hn_str.as_bytes()),
+                HeaderValue::from_str(&rendered),
+            ) {
+                builder = builder.header(hn, hv);
+            }
+        }
+    }
+    builder
+}
+
+fn apply_body_lures(
+    dec: &CompiledDeceptionPack,
+    ctx: &RequestContext,
+    status: StatusCode,
+    is_scanner_or_suspect: bool,
+    is_html: bool,
+    orig_body: &[u8],
+    token: &str,
+) -> Option<Vec<u8>> {
+    let empty_vars = HashMap::new();
+    let mut additions = String::new();
+    for lure in &dec.lures {
+        if !lure_trigger_matches(&lure.trigger, ctx, status, is_scanner_or_suspect, false) {
+            continue;
+        }
+        match lure.place.as_str() {
+            "html_comment" if is_html => {
+                let c = render_template(&lure.content, &empty_vars, token);
+                additions.push_str("\n<!-- ");
+                additions.push_str(&c);
+                additions.push_str(" -->");
+            }
+            "html_script" if is_html => {
+                let c = render_template(&lure.content, &empty_vars, token);
+                additions.push_str("\n<script>");
+                additions.push_str(&c);
+                additions.push_str("</script>");
+            }
+            "robots" if ctx.path.eq_ignore_ascii_case("/robots.txt") => {
+                let c = render_template(&lure.content, &empty_vars, token);
+                additions.push('\n');
+                additions.push_str(&c);
+            }
+            _ => {}
+        }
+    }
+    if additions.is_empty() {
+        return None;
+    }
+    let mut out = String::from_utf8_lossy(orig_body).into_owned();
+    if is_html {
+        if let Some(idx) = out.to_ascii_lowercase().rfind("</body>") {
+            out.insert_str(idx, &additions);
+        } else {
+            out.push_str(&additions);
+        }
+    } else {
+        out.push_str(&additions);
+    }
+    Some(out.into_bytes())
+}
+
+fn build_deception_http_response(
+    dresp: &DeceptionResponse,
+    dec: &CompiledDeceptionPack,
+    token: &str,
+    include_chaos: bool,
+) -> Response<RespBody> {
+    let status = StatusCode::from_u16(dresp.status).unwrap_or(StatusCode::OK);
+    let bytes = Bytes::from(dresp.body.clone());
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", &dresp.content_type)
+        .header("content-length", bytes.len().to_string())
+        .header("cache-control", "no-store");
+
+    let mut has_server = false;
+    for (k, v) in &dresp.headers {
+        if k.eq_ignore_ascii_case("server") {
+            has_server = true;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            builder = builder.header(hn, hv);
+        }
+    }
+    // Avoid duplicating chaos headers if build_sinkhole_response already embedded them
+    if include_chaos && !has_server && dec.fingerprint.enabled && dec.fingerprint.chaos_mode {
+        builder = append_chaos_headers(builder, dec, token);
+    }
+    builder.body(full_body(bytes)).unwrap()
+}
+
 fn full_body(bytes: Bytes) -> RespBody {
     Full::new(bytes).map_err(|never| match never {}).boxed()
 }
@@ -459,4 +763,27 @@ fn json_response(status: StatusCode, payload: serde_json::Value) -> Response<Res
         .header("x-protected-by", "NanoWAF")
         .body(full_body(bytes))
         .unwrap()
+}
+
+fn json_response_with_chaos(
+    status: StatusCode,
+    payload: serde_json::Value,
+    dec: &CompiledDeceptionPack,
+    token: &str,
+    include_chaos: bool,
+    include_branding: bool,
+) -> Response<RespBody> {
+    let bytes = Bytes::from(payload.to_string());
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", "application/json; charset=utf-8")
+        .header("content-length", bytes.len().to_string())
+        .header("cache-control", "no-store");
+    if include_branding {
+        builder = builder.header("x-protected-by", "NanoWAF");
+    }
+    if include_chaos && dec.fingerprint.enabled && dec.fingerprint.chaos_mode {
+        builder = append_chaos_headers(builder, dec, token);
+    }
+    builder.body(full_body(bytes)).unwrap()
 }

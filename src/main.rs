@@ -44,11 +44,19 @@ enum Commands {
         #[arg(long)]
         mode: Option<String>,
     },
-    /// Export built-in default rule packs (web patches & agent sigs) to disk
+    /// Export built-in default rule packs (web patches, agent sigs & honeypots) to disk
     ExportRules {
         /// Target directory to write external *.toml rule packs
         #[arg(default_value = "rules")]
         dir: PathBuf,
+    },
+    /// Convert a directory of Xray/Yarx YAML POCs into a hot-reloadable NanoWAF `*_traps.toml` pack
+    ImportYarx {
+        /// Directory containing Xray/Yarx *.yml POC files (e.g. ./references/yarx/pocs)
+        pocs_dir: PathBuf,
+        /// Destination TOML file path (drop inside rules/ ending with `_traps.toml` for auto hot-reload)
+        #[arg(short, long, default_value = "rules/yarx_traps.toml")]
+        output: PathBuf,
     },
     /// Run built-in red-team detection, false-positive, anti-AI-agent, and speed benchmarks
     Bench {
@@ -126,13 +134,16 @@ async fn main() -> Result<()> {
             core.rules.spawn_hot_reload_watcher();
             let rs = core.rules.summary();
             info!(
-                "Starting NanoWAF (mode={:?}, proxy={}, admin={}, rules_v{}: {} web, {} agent_ua)",
+                "Starting NanoWAF (mode={:?}, proxy={}, admin={}, rules_v{}: {} web, {} agent_ua, {} lures, {} traps, fp_chaos={})",
                 cfg.server.mode,
                 cfg.server.proxy_listen,
                 cfg.server.admin_listen,
                 rs.version,
                 rs.web_rules_count,
-                rs.agent_ua_signatures_count
+                rs.agent_ua_signatures_count,
+                rs.honeypot_lures_count,
+                rs.honeypot_traps_count,
+                rs.fingerprint_chaos_enabled
             );
 
             let proxy_core = core.clone();
@@ -146,6 +157,22 @@ async fn main() -> Result<()> {
         Commands::ExportRules { dir } => {
             nanowaf::rules::export_default_rules(&dir)?;
             println!("Exported default NanoWAF rule packs to `{}`", dir.display());
+        }
+        Commands::ImportYarx { pocs_dir, output } => {
+            let (toml_content, stats) = nanowaf::deception::import_yarx_pocs_to_toml(&pocs_dir)?;
+            if let Some(parent) = output.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(&output, toml_content)?;
+            println!(
+                "Converted {} traps from {} Yarx/Xray YAML POCs ({} skipped) -> `{}`",
+                stats.traps_generated,
+                stats.files_scanned,
+                stats.files_skipped,
+                output.display()
+            );
         }
         Commands::Bench {
             iterations,

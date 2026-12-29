@@ -2,6 +2,7 @@ pub mod admin;
 pub mod agent;
 pub mod bench;
 pub mod config;
+pub mod deception;
 pub mod engine;
 pub mod normalize;
 pub mod pipeline;
