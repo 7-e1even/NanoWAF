@@ -654,6 +654,34 @@ export interface TrapDef {
   body: string;
 }
 
+export interface HeaderKV {
+  name: string;
+  value: string;
+}
+
+export interface FingerprintConfig {
+  enabled: boolean;
+  strip_headers: string[];
+  poison_mode: 'off' | 'scanners_and_suspects' | 'all_4xx' | string;
+  chaos_mode: boolean;
+  chaos_html_on_scanner_4xx: boolean;
+  chaos_html_snippet: string;
+  fake_favicon_enabled: boolean;
+  fake_favicon_path?: string | null;
+  rotate_favicon: boolean;
+  chaos_headers: HeaderKV[];
+}
+
+export interface SinkholeConfig {
+  enabled: boolean;
+  duration_secs: number;
+  tarpit_ms: number;
+  context_drain_entries: number;
+  canary_prefix: string;
+  realistic_sinkhole: boolean;
+  custom_body?: string | null;
+}
+
 export interface RuleBundleDetail {
   summary: RuleBundleSummary;
   writable_dir?: string | null;
@@ -662,6 +690,8 @@ export interface RuleBundleDetail {
   ai_crawler_signatures?: AgentUaSigDef[];
   honeypot_lures: LureDef[];
   honeypot_traps: TrapDef[];
+  fingerprint?: FingerprintConfig;
+  sinkhole?: SinkholeConfig;
 }
 
 // --- Simulation / Playground ---

@@ -22,6 +22,7 @@ import type {
   DeclarativeRule,
   DnsProviderConfig,
   EventScope,
+  FingerprintConfig,
   GeoDbStatus,
   GeoInfo,
   GlobalSsoConfig,
@@ -45,6 +46,7 @@ import type {
   SavedReport,
   SchemaRegistrySummary,
   SecurityEvent,
+  SinkholeConfig,
   SiteGroup,
   SitesListResponse,
   SlaveNodeStatus,
@@ -629,6 +631,24 @@ export const api = {
         body: JSON.stringify({ enabled }),
       }
     ),
+  updateBundleFingerprint: (fingerprint: FingerprintConfig) =>
+    request<{
+      ok: boolean
+      fingerprint: FingerprintConfig
+      summary: RuleBundleSummary
+    }>('/api/rules/bundle/fingerprint', {
+      method: 'PUT',
+      body: JSON.stringify(fingerprint),
+    }),
+  updateBundleSinkhole: (sinkhole: SinkholeConfig) =>
+    request<{
+      ok: boolean
+      sinkhole: SinkholeConfig
+      summary: RuleBundleSummary
+    }>('/api/rules/bundle/sinkhole', {
+      method: 'PUT',
+      body: JSON.stringify(sinkhole),
+    }),
   deleteBundleTrap: (id: string) =>
     request<{ ok: boolean; deleted: boolean; summary: RuleBundleSummary }>(
       `/api/rules/bundle/traps/${encodeURIComponent(id)}`,

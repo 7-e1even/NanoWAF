@@ -4,6 +4,7 @@ import {
   Bot,
   Crosshair,
   EyeOff,
+  Fingerprint,
   FlaskConical,
   Pencil,
   Plus,
@@ -47,8 +48,15 @@ import { ActionBadge } from '@/components/waf-badges'
 import { AttackQuarantinePage } from '@/features/attack/quarantine-page'
 import { PlaygroundFeature } from '@/features/playground'
 import { AgentSigDialog, LureDialog, TrapDialog } from './bundle-dialogs'
+import { FingerprintPanel } from './fingerprint-panel'
 
-type HoneypotTab = 'traps' | 'lures' | 'scanners' | 'quarantine' | 'test'
+type HoneypotTab =
+  | 'fingerprint'
+  | 'traps'
+  | 'lures'
+  | 'scanners'
+  | 'quarantine'
+  | 'test'
 
 function formatLureTrigger(trigger: string, isZh: boolean): string {
   if (trigger === '4xx') {
@@ -412,7 +420,8 @@ export function DeceptionHubPage() {
                     ? 'outline'
                     : 'secondary'
                 }
-                className='rounded-full px-2.5 py-0.5 text-xs font-normal'
+                className='cursor-pointer rounded-full px-2.5 py-0.5 text-xs font-normal'
+                onClick={() => setTab('fingerprint')}
               >
                 {t('Fingerprint Poisoning', '指纹伪装')}{' '}
                 {bundle?.summary.fingerprint_chaos_enabled
@@ -649,6 +658,13 @@ export function DeceptionHubPage() {
         >
           <div className='flex flex-wrap items-center justify-between gap-3'>
             <TabsList className='h-9 border border-border/70 bg-card p-1'>
+              <TabsTrigger
+                value='fingerprint'
+                className='h-7 gap-1.5 px-3.5 text-xs'
+              >
+                <Fingerprint className='size-3.5' />
+                {t('Fingerprint & Sinkhole', '指纹隐身与混沌')}
+              </TabsTrigger>
               <TabsTrigger value='traps' className='h-7 gap-1.5 px-3.5 text-xs'>
                 <Crosshair className='size-3.5' />
                 {t(`Traps (${allTraps.length})`, `蜜罐陷阱 (${allTraps.length})`)}
@@ -703,6 +719,18 @@ export function DeceptionHubPage() {
               </div>
             )}
           </div>
+
+          {/* Tab 0: Fingerprint Hiding, Chaos & Sinkhole */}
+          <TabsContent value='fingerprint'>
+            <FingerprintPanel
+              fingerprint={bundle?.fingerprint}
+              sinkhole={bundle?.sinkhole}
+              onUpdated={(summary) => {
+                setRuleBundle(summary)
+                loadBundle()
+              }}
+            />
+          </TabsContent>
 
           {/* Tab 1: Traps */}
           <TabsContent value='traps' className='space-y-3'>

@@ -1,4 +1,7 @@
-use crate::deception::{CompiledDeceptionPack, HoneypotPackFile, LureDef, TrapDef};
+use crate::deception::{
+    is_valid_canary_prefix, CompiledDeceptionPack, FingerprintConfig, HoneypotPackFile, LureDef,
+    SinkholeConfig, TrapDef,
+};
 use crate::normalize::{truncate, ExtractionResult};
 use crate::types::{Action, Finding, Layer, RequestContext, Severity};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
@@ -209,6 +212,14 @@ impl RuleStore {
 
     pub fn list_traps(&self) -> Vec<TrapDef> {
         self.snapshot().honeypot_pack.traps.clone()
+    }
+
+    pub fn get_fingerprint(&self) -> FingerprintConfig {
+        self.snapshot().honeypot_pack.fingerprint.clone()
+    }
+
+    pub fn get_sinkhole(&self) -> SinkholeConfig {
+        self.snapshot().honeypot_pack.sinkhole.clone()
     }
 
     /// Atomically reload all rule packs from disk (zero request interruption).
@@ -545,6 +556,93 @@ impl RuleStore {
         )?;
         let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
         Ok((true, summary))
+    }
+
+    pub fn update_fingerprint(
+        &self,
+        mut fp: FingerprintConfig,
+    ) -> Result<(FingerprintConfig, RuleBundleSummary)> {
+        fp.poison_mode = match fp.poison_mode.trim().to_ascii_lowercase().as_str() {
+            "off" => "off".into(),
+            "all_4xx" => "all_4xx".into(),
+            _ => "scanners_and_suspects".into(),
+        };
+        let mut seen_strip = HashSet::new();
+        fp.strip_headers = fp
+            .strip_headers
+            .into_iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && seen_strip.insert(h.clone()))
+            .collect();
+        fp.chaos_headers = fp
+            .chaos_headers
+            .into_iter()
+            .map(|mut kv| {
+                kv.name = kv.name.trim().to_string();
+                kv.value = kv.value.trim().to_string();
+                kv
+            })
+            .filter(|kv| !kv.name.is_empty())
+            .collect();
+        if let Some(ref p) = fp.fake_favicon_path {
+            if p.trim().is_empty() {
+                fp.fake_favicon_path = None;
+            }
+        }
+
+        let _guard = self.edit_lock.lock();
+        let snap = self.snapshot();
+        let mut hp = snap.honeypot_pack.clone();
+        hp.fingerprint = fp.clone();
+        let toml_body = toml::to_string_pretty(&hp)?;
+        let next_bundle = compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            snap.all_web_rules.clone(),
+            snap.agent_sigs.defs.clone(),
+            snap.agent_sigs.ai_crawler_defs.clone(),
+            hp,
+            snap.dictionaries.raw.clone(),
+        )?;
+        let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
+        Ok((fp, summary))
+    }
+
+    pub fn update_sinkhole(
+        &self,
+        mut sh: SinkholeConfig,
+    ) -> Result<(SinkholeConfig, RuleBundleSummary)> {
+        sh.duration_secs = sh.duration_secs.clamp(30, 86_400);
+        sh.tarpit_ms = sh.tarpit_ms.min(10_000);
+        sh.context_drain_entries = sh.context_drain_entries.clamp(2, 64);
+        sh.canary_prefix = sh.canary_prefix.trim().to_string();
+        if !is_valid_canary_prefix(&sh.canary_prefix) {
+            bail!(
+                "canary_prefix must be 2..=12 ASCII chars, start with a letter, and end with '_' or '-'"
+            );
+        }
+        if let Some(ref b) = sh.custom_body {
+            if b.trim().is_empty() {
+                sh.custom_body = None;
+            }
+        }
+
+        let _guard = self.edit_lock.lock();
+        let snap = self.snapshot();
+        let mut hp = snap.honeypot_pack.clone();
+        hp.sinkhole = sh.clone();
+        let toml_body = toml::to_string_pretty(&hp)?;
+        let next_bundle = compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            snap.all_web_rules.clone(),
+            snap.agent_sigs.defs.clone(),
+            snap.agent_sigs.ai_crawler_defs.clone(),
+            hp,
+            snap.dictionaries.raw.clone(),
+        )?;
+        let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
+        Ok((sh, summary))
     }
 
     /// Background watcher: auto-reloads whenever `rules/*.toml` changes on disk.
@@ -1269,6 +1367,22 @@ mod tests {
         assert_eq!(store.list_traps().len(), initial_traps + 1);
         assert_eq!(s6.honeypot_traps_count, initial_active_traps + 1);
 
+        // 4.5. Update Fingerprint & Sinkhole policies online and verify TOML persistence
+        let mut fp = store.get_fingerprint();
+        fp.poison_mode = "all_4xx".into();
+        fp.strip_headers = vec!["Server".into(), "X-Powered-By".into(), "X-Custom-Tech".into()];
+        fp.rotate_favicon = false;
+        let (saved_fp, _) = store.update_fingerprint(fp).unwrap();
+        assert_eq!(saved_fp.poison_mode, "all_4xx");
+        assert_eq!(saved_fp.strip_headers, vec!["server", "x-powered-by", "x-custom-tech"]);
+
+        let mut sh = store.get_sinkhole();
+        sh.duration_secs = 1200;
+        sh.canary_prefix = "req_".into();
+        let (saved_sh, _) = store.update_sinkhole(sh).unwrap();
+        assert_eq!(saved_sh.duration_secs, 1200);
+        assert_eq!(saved_sh.canary_prefix, "req_");
+
         // 5. Cold reload from disk proves every change persisted cleanly as valid TOML
         let reloaded = RuleStore::load(Some(dir.clone())).unwrap();
         assert_eq!(reloaded.list_web_rules().len(), initial_web + 1);
@@ -1286,6 +1400,10 @@ mod tests {
         );
         assert!(reloaded.list_lures().iter().any(|l| l.id == "LURE-CUSTOM-1"));
         assert!(reloaded.list_traps().iter().any(|t| t.id == "TRAP-CUSTOM-1"));
+        assert_eq!(reloaded.get_fingerprint().poison_mode, "all_4xx");
+        assert!(!reloaded.get_fingerprint().rotate_favicon);
+        assert_eq!(reloaded.get_sinkhole().duration_secs, 1200);
+        assert_eq!(reloaded.get_sinkhole().canary_prefix, "req_");
 
         // 6. Delete each created item
         assert!(reloaded.delete_web_rule("VP-CUSTOM-TEST").unwrap().0);

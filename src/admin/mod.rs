@@ -17,7 +17,7 @@ use crate::config::{
     RuleSubscription, SchemaConfig, SiteGroup, SiteType, StealthAntiAiConfig, StorageConfig,
     StreamRouteConfig, TamperBaseline,
 };
-use crate::deception::{LureDef, TrapDef};
+use crate::deception::{FingerprintConfig, LureDef, SinkholeConfig, TrapDef};
 use crate::mirror::UpstreamMirrorSummary;
 use crate::pipeline::{ListenerStatus, NanoWafCore};
 use crate::proxy::upstream::UpstreamHealthStatus;
@@ -261,6 +261,14 @@ pub fn build_admin_router(core: Arc<NanoWafCore>) -> Router {
         .route(
             "/api/rules/bundle/traps/{id}/toggle",
             put(toggle_bundle_trap_handler),
+        )
+        .route(
+            "/api/rules/bundle/fingerprint",
+            put(update_bundle_fingerprint_handler),
+        )
+        .route(
+            "/api/rules/bundle/sinkhole",
+            put(update_bundle_sinkhole_handler),
         )
         .route("/api/rules/reload", post(reload_rules_handler))
         .route(
@@ -3351,6 +3359,8 @@ async fn rule_bundle_handler(State(state): State<AdminState>) -> impl IntoRespon
         "ai_crawler_signatures": state.core.rules.list_ai_crawlers(),
         "honeypot_lures": state.core.rules.list_lures(),
         "honeypot_traps": state.core.rules.list_traps(),
+        "fingerprint": state.core.rules.get_fingerprint(),
+        "sinkhole": state.core.rules.get_sinkhole(),
     }))
 }
 
@@ -3622,6 +3632,38 @@ async fn delete_bundle_trap_handler(
         ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn update_bundle_fingerprint_handler(
+    State(state): State<AdminState>,
+    Json(fp): Json<FingerprintConfig>,
+) -> impl IntoResponse {
+    match state.core.rules.update_fingerprint(fp) {
+        Ok((saved, summary)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "fingerprint": saved, "summary": summary })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn update_bundle_sinkhole_handler(
+    State(state): State<AdminState>,
+    Json(sh): Json<SinkholeConfig>,
+) -> impl IntoResponse {
+    match state.core.rules.update_sinkhole(sh) {
+        Ok((saved, summary)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "sinkhole": saved, "summary": summary })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e.to_string() })),
         ),
     }
