@@ -650,6 +650,7 @@ export interface TrapDef {
   headers: HeaderKV[];
   tarpit_ms: number;
   action: string;
+  scanner_only?: boolean;
   body: string;
 }
 
@@ -796,6 +797,43 @@ export interface L2AgentConfig {
   honeypot_paths: string[];
 }
 
+export interface StealthAntiAiConfig {
+  enabled: boolean;
+  silent_business_null: boolean;
+  mirror_sinkhole: boolean;
+  stealth_canary: boolean;
+  chaos_scanners_only: boolean;
+  detect_differential_probes: boolean;
+  edge_path_prefix: string;
+  cookie_prefix: string;
+}
+
+export interface SiteMirrorStatus {
+  site: string;
+  clean_samples: number;
+  routes_learned: number;
+  has_404_template: boolean;
+  has_400_template: boolean;
+  has_401_template: boolean;
+  has_json_envelope: boolean;
+  median_latency_ms: number;
+  request_id_header?: string | null;
+}
+
+export interface UpstreamMirrorSummary {
+  sites_learned: number;
+  routes_learned: number;
+  templates_404: number;
+  templates_400: number;
+  envelopes_learned: number;
+  sites: SiteMirrorStatus[];
+}
+
+export interface StealthPolicyResponse {
+  stealth: StealthAntiAiConfig;
+  mirror: UpstreamMirrorSummary;
+}
+
 export interface SystemSettingsResponse {
   server: ServerSettings;
   listeners?: ListenerStatus[];
@@ -804,6 +842,7 @@ export interface SystemSettingsResponse {
   response_guard: ResponseGuardConfig;
   l1_web: L1WebConfig;
   l2_agent: L2AgentConfig;
+  stealth?: StealthAntiAiConfig;
 }
 
 // --- SafeLine VIP-Parity Types (100% Free in NanoWAF) ---

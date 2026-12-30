@@ -107,6 +107,23 @@ honeypot_paths = [
     "/actuator/env",
 ]
 
+[stealth]
+# Master switch for Stealth Anti-AI Pentest mode (can also be toggled live in the Web Console):
+# Removes all WAF branding (`x-protected-by`, `blocked_by`) and eliminates honeypot/sinkhole tells.
+enabled = false
+# Answer L1/L2 attack probes with upstream-mirrored business-null responses (empty 200 / 400 / 401 / 404 + jitter) instead of 403/429
+silent_business_null = true
+# Passively mirror real upstream headers, 404/400/200 JSON envelopes & known routes; unknown random paths in sinkhole return real 404
+mirror_sinkhole = true
+# Issue zero-tell salted encrypted RFC 4122 UUID v4 / 32-char hex ETag canary tokens (still verifies legacy nw_ tokens)
+stealth_canary = true
+# Restrict multi-stack Chaos headers & cross-stack middleware traps strictly to classic scanners (Nuclei/EHole/WhatWeb/Xray/fscan)
+chaos_scanners_only = true
+# Detect low-and-slow AI differential parameter probing (paired benign/quote/boolean/encoding probes) without raising 403/429 alarms
+detect_differential_probes = true
+edge_path_prefix = "/_v"
+cookie_prefix = "_v"
+
 [schema]
 enabled = true
 # Directory containing OpenAPI 3.0 / 3.1 JSON specs (`schemas/*.json`)

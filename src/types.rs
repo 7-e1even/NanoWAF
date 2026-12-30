@@ -81,8 +81,14 @@ pub struct InspectionDecision {
     pub agent_risk_score: u32,
     #[serde(default)]
     pub is_scanner_or_suspect: bool,
+    /// True strictly for classic fingerprint/vuln scanners (Nuclei/EHole/WhatWeb/ObserverWard/Xray/fscan)
+    #[serde(default)]
+    pub is_classic_scanner: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canary_token: Option<String>,
+    /// Optional zero-tell 32-char lowercase hex ETag canary for passive `If-None-Match` cross-IP tracking
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stealth_etag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deception_response: Option<DeceptionResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,7 +112,9 @@ impl InspectionDecision {
             client_id,
             agent_risk_score: 0,
             is_scanner_or_suspect: false,
+            is_classic_scanner: false,
             canary_token: None,
+            stealth_etag: None,
             deception_response: None,
             nanoscore: None,
             clear_cookies: Vec::new(),

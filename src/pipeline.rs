@@ -8,10 +8,13 @@ use crate::config::{
     ModuleMode, PolicyModulesConfig, ReportSchedule, RouteConfig, RuleCondition, RuleSubscription,
     SiteGroup, SslCertConfig, StorageConfig, StreamRouteConfig, TamperBaseline,
 };
-use crate::deception::{is_recon_or_scanner_ua, CanarySigner, DeceptionResponse};
+use crate::deception::{
+    is_classic_fingerprint_scanner_ua, is_recon_or_scanner_ua, CanarySigner, DeceptionResponse,
+};
 use crate::engine::inspect_web_request;
 use crate::engine::response::{inspect_response_body, ResponseInspection};
 use crate::geo::{asn_matches, geo_matches, GeoStore};
+use crate::mirror::UpstreamMirror;
 use crate::ml::{extract_syntax_ir_features, FeatureVector, ModelStore, NanoScoreResult};
 use crate::normalize::{inspect_protocol_and_extract, ip_matches_any_cidr, truncate};
 use crate::proxy::acme::AcmeChallengeStore;
@@ -63,6 +66,7 @@ pub struct NanoWafCore {
     pub waiting_room: WaitingRoomManager,
     pub alerts: Arc<AlertDispatcher>,
     pub agent: AgentDefenseEngine,
+    pub mirror: UpstreamMirror,
     pub telemetry: TelemetryStore,
     pub storage: Arc<dyn StorageBackend>,
     pub cluster: Arc<ClusterRegistry>,
@@ -192,6 +196,7 @@ impl NanoWafCore {
             waiting_room: WaitingRoomManager::new(),
             alerts: Arc::new(AlertDispatcher::new()),
             agent: AgentDefenseEngine::new(),
+            mirror: UpstreamMirror::new(),
             telemetry,
             storage,
             cluster: Arc::new(ClusterRegistry::new()),
@@ -1610,7 +1615,14 @@ impl NanoWafCore {
             .max(30);
 
         let canary_prefix = bundle.deception.sinkhole.effective_canary_prefix();
-        let raw_canary = signer.extract_from_request_with_ts_and_prefix(req, &canary_prefix);
+        let stealth_canary = cfg.stealth.active_stealth_canary();
+        let stealth_scanners_only = cfg.stealth.active_chaos_scanners_only();
+        let stealth_mirror_sinkhole = cfg.stealth.active_mirror_sinkhole();
+        let stealth_business_null = cfg.stealth.active_silent_business_null();
+        let is_classic_scanner = is_classic_fingerprint_scanner_ua(req);
+
+        let raw_canary =
+            signer.extract_from_request_with_stealth(req, &canary_prefix, stealth_canary);
         // Any canary token issued before an explicit Unban/Clear — or carried when tracking is disabled/loopback-exempt —
         // must NEVER trigger re-banning; instead mark those cookie names for automatic browser cleanup (`Max-Age=0`).
         let canary_is_stale_or_ignored = match raw_canary {
@@ -1640,7 +1652,16 @@ impl NanoWafCore {
                 &canary_prefix,
                 !session_only,
             );
-        let fresh_token = signer.issue_with_prefix(entity_hash, &canary_prefix);
+        let fresh_token = if stealth_canary {
+            signer.issue_stealth_uuid(entity_hash)
+        } else {
+            signer.issue_with_prefix(entity_hash, &canary_prefix)
+        };
+        let stealth_etag = if stealth_canary {
+            Some(signer.issue_stealth_hex(entity_hash))
+        } else {
+            None
+        };
 
         let route = cfg
             .routes
@@ -1698,7 +1719,9 @@ impl NanoWafCore {
                 client_id,
                 agent_risk_score: 100,
                 is_scanner_or_suspect: true,
+                is_classic_scanner,
                 canary_token: Some(fresh_token),
+                stealth_etag: stealth_etag.clone(),
                 deception_response: None,
                 nanoscore: None,
                 clear_cookies: Vec::new(),
@@ -1746,7 +1769,9 @@ impl NanoWafCore {
                     client_id: client_id.clone(),
                     agent_risk_score: 90,
                     is_scanner_or_suspect: true,
+                    is_classic_scanner,
                     canary_token: Some(fresh_token.clone()),
+                    stealth_etag: stealth_etag.clone(),
                     deception_response: None,
                     nanoscore: None,
                     clear_cookies: Vec::new(),
@@ -1854,11 +1879,20 @@ impl NanoWafCore {
             )
             && findings.iter().all(|f| f.layer != Layer::L0Protocol)
         {
-            if let Some(trap_resp) =
-                bundle
-                    .deception
-                    .match_trap(req, &extraction.canonical_path, &fresh_token)
-            {
+            let mut next_tok = || {
+                if stealth_canary {
+                    signer.issue_stealth_uuid(entity_hash)
+                } else {
+                    fresh_token.clone()
+                }
+            };
+            if let Some(trap_resp) = bundle.deception.match_trap_with_options(
+                req,
+                &extraction.canonical_path,
+                &mut next_tok,
+                stealth_scanners_only,
+                is_classic_scanner,
+            ) {
                 let trap_id = trap_resp.trap_id.clone();
                 let trap_act = trap_resp.trap_action.to_ascii_lowercase();
                 if trap_act == "sinkhole" && effective_sinkhole_enabled {
@@ -1921,7 +1955,9 @@ impl NanoWafCore {
                     client_id,
                     agent_risk_score: 95,
                     is_scanner_or_suspect: true,
+                    is_classic_scanner,
                     canary_token: Some(fresh_token),
+                    stealth_etag,
                     deception_response: Some(trap_resp),
                     nanoscore: None,
                     clear_cookies,
@@ -1933,7 +1969,11 @@ impl NanoWafCore {
             if extraction.canonical_path.eq_ignore_ascii_case("/favicon.ico")
                 && bundle.deception.fingerprint.enabled
                 && bundle.deception.fingerprint.fake_favicon_enabled
-                && scanner_or_suspect
+                && if stealth_scanners_only {
+                    is_classic_scanner
+                } else {
+                    scanner_or_suspect
+                }
             {
                 let ico_bytes = bundle.deception.poisoned_favicon_bytes();
                 let fav_resp = DeceptionResponse {
@@ -1959,7 +1999,9 @@ impl NanoWafCore {
                     client_id,
                     agent_risk_score: 20,
                     is_scanner_or_suspect: true,
+                    is_classic_scanner,
                     canary_token: Some(fresh_token),
+                    stealth_etag,
                     deception_response: Some(fav_resp),
                     nanoscore: None,
                     clear_cookies,
@@ -1970,7 +2012,65 @@ impl NanoWafCore {
 
             if effective_sinkhole_enabled {
                 if let Some((rem_secs, sink_reason)) = self.agent.is_sinkholed(&client_id) {
-                    let sink_resp = bundle.deception.build_sinkhole_response(req, &fresh_token, true);
+                    let sink_resp = if stealth_mirror_sinkhole && !is_classic_scanner {
+                        let micro_items = self
+                            .agent
+                            .get_sinkhole_items(&client_id, &extraction.route_template);
+                        let mut next_tok = || {
+                            if stealth_canary {
+                                signer.issue_stealth_uuid(entity_hash)
+                            } else {
+                                fresh_token.clone()
+                            }
+                        };
+                        let has_injection_query = !req.query.is_empty() && {
+                            let ql = req.query.to_ascii_lowercase();
+                            ql.contains('\'')
+                                || ql.contains("%27")
+                                || ql.contains("union")
+                                || ql.contains("select")
+                                || ql.contains("sleep(")
+                                || ql.contains("--")
+                                || ql.contains("../")
+                                || ql.contains("{{")
+                                || ql.contains("${")
+                        };
+                        if stealth_business_null && has_injection_query {
+                            self.mirror.build_business_null_response(
+                                &route.name,
+                                req,
+                                &extraction.route_template,
+                                &mut next_tok,
+                                stealth_etag.as_deref(),
+                            )
+                        } else {
+                            let (resp, created_item) =
+                                self.mirror.build_isomorphic_sinkhole_response(
+                                    &route.name,
+                                    req,
+                                    &extraction.route_template,
+                                    &mut next_tok,
+                                    stealth_etag.as_deref(),
+                                    &micro_items,
+                                    false,
+                                    bundle.deception.sinkhole.context_drain_entries,
+                                );
+                            if let Some(item) = created_item {
+                                self.agent.record_sinkhole_item(
+                                    &client_id,
+                                    &extraction.route_template,
+                                    item,
+                                );
+                            }
+                            resp
+                        }
+                    } else {
+                        bundle.deception.build_sinkhole_response(
+                            req,
+                            &fresh_token,
+                            !stealth_scanners_only || is_classic_scanner,
+                        )
+                    };
                     findings.push(Finding {
                         layer: Layer::L2AntiAgent,
                         category: "silent_sinkhole".into(),
@@ -1997,7 +2097,9 @@ impl NanoWafCore {
                         client_id,
                         agent_risk_score: 100,
                         is_scanner_or_suspect: true,
+                        is_classic_scanner,
                         canary_token: Some(fresh_token),
+                        stealth_etag,
                         deception_response: Some(sink_resp),
                         nanoscore: None,
                         clear_cookies,
@@ -2061,6 +2163,17 @@ impl NanoWafCore {
         if eff_modules.anti_ai_scanner == ModuleMode::Disable {
             eff_l2_cfg.enabled = false;
         }
+        // In Stealth `chaos_scanners_only` mode, don't fire generic cross-stack `honeypot_paths`
+        // (such as `/wp-login.php` or `/actuator/env`) for non-scanners so AI agents see authentic 404s.
+        if stealth_scanners_only && !is_classic_scanner {
+            eff_l2_cfg.honeypot_paths.retain(|hp| {
+                let hp_l = hp.to_ascii_lowercase();
+                !matches!(
+                    hp_l.as_str(),
+                    "/wp-login.php" | "/actuator/env" | "/phpinfo.php" | "/druid/index.html"
+                )
+            });
+        }
         let agent_input_findings: Vec<Finding> = findings
             .iter()
             .filter(|f| {
@@ -2071,13 +2184,14 @@ impl NanoWafCore {
             })
             .cloned()
             .collect();
-        let agent_eval = self.agent.evaluate_with_id(
+        let agent_eval = self.agent.evaluate_with_id_and_opts(
             client_id.clone(),
             req,
             &extraction,
             &agent_input_findings,
             &eff_l2_cfg,
             &bundle.agent_sigs,
+            cfg.stealth.active_differential_probes(),
         );
         findings.extend(agent_eval.findings);
         if agent_eval.agent_risk_score >= 25
@@ -2204,6 +2318,14 @@ impl NanoWafCore {
                 && (monitor_total_score >= threshold || monitor_max_score >= threshold))
                 || forced_action == Some(Action::Monitor));
 
+        let is_hard_l0_protocol = findings.iter().any(|f| {
+            f.layer == Layer::L0Protocol
+                && (matches!(
+                    f.rule_id.as_str(),
+                    "L0-BODY-SIZE" | "L0-DECOMPRESS-BOMB" | "L0-CONTENT-ENCODING-UNSUPPORTED" | "L0-PATH-DESYNC"
+                ) || matches!(f.category.as_str(), "http_smuggling" | "protocol_limit"))
+        });
+
         let mut deception_response = None;
         let (action, status_code, tarpit_ms, reason) = if !blocking_triggered
             && !monitor_only_triggered
@@ -2229,12 +2351,100 @@ impl NanoWafCore {
             && agent_eval.prefer_sinkhole_response
             && !anti_ai_monitor_only
         {
-            let sink_resp = bundle
-                .deception
-                .build_sinkhole_response(req, &fresh_token, true);
+            let triggered_diff_probe = findings
+                .iter()
+                .any(|f| f.rule_id == "L2-AI-DIFFERENTIAL-PROBE");
+            if triggered_diff_probe && effective_sinkhole_enabled && stealth_mirror_sinkhole {
+                self.agent.enter_sinkhole_scoped(
+                    &agent_eval.client_id,
+                    effective_sinkhole_secs,
+                    "ai_differential_probe".into(),
+                    !session_only,
+                );
+                if !session_only {
+                    self.agent.bind_ip_alias(&req.client_ip, &agent_eval.client_id);
+                }
+            }
+            let sink_resp = if stealth_mirror_sinkhole && !is_classic_scanner {
+                let mut next_tok = || {
+                    if stealth_canary {
+                        signer.issue_stealth_uuid(entity_hash)
+                    } else {
+                        fresh_token.clone()
+                    }
+                };
+                if triggered_diff_probe && stealth_business_null {
+                    // Answer the triggering differential probe with silent business-null so the transition is seamless!
+                    self.mirror.build_business_null_response(
+                        &route.name,
+                        req,
+                        &extraction.route_template,
+                        &mut next_tok,
+                        stealth_etag.as_deref(),
+                    )
+                } else {
+                    let micro_items = self
+                        .agent
+                        .get_sinkhole_items(&agent_eval.client_id, &extraction.route_template);
+                    let (resp, created_item) = self.mirror.build_isomorphic_sinkhole_response(
+                        &route.name,
+                        req,
+                        &extraction.route_template,
+                        &mut next_tok,
+                        stealth_etag.as_deref(),
+                        &micro_items,
+                        false,
+                        bundle.deception.sinkhole.context_drain_entries,
+                    );
+                    if let Some(item) = created_item {
+                        self.agent.record_sinkhole_item(
+                            &agent_eval.client_id,
+                            &extraction.route_template,
+                            item,
+                        );
+                    }
+                    resp
+                }
+            } else {
+                bundle.deception.build_sinkhole_response(
+                    req,
+                    &fresh_token,
+                    !stealth_scanners_only || is_classic_scanner,
+                )
+            };
             let st = sink_resp.status;
-            let tp = agent_eval.tarpit_ms.max(sink_resp.tarpit_ms);
+            let tp = if stealth_mirror_sinkhole && !is_classic_scanner {
+                sink_resp.tarpit_ms
+            } else {
+                agent_eval.tarpit_ms.max(sink_resp.tarpit_ms)
+            };
             deception_response = Some(sink_resp);
+            (Action::Deceive, st, tp, summarize_findings(&findings))
+        } else if eff_mode == GuardMode::Deceive
+            && route.deceive_enabled
+            && stealth_business_null
+            && !is_hard_l0_protocol
+            && !is_classic_scanner
+        {
+            // Stealth Silent Business-Null: answer L1/L2 attack probes with upstream-isomorphic empty 200 / 400 / 401 / 404
+            // + natural skewed jitter so AI pentest agents observe zero WAF 403/429 feedback oracle!
+            let mut next_tok = || {
+                if stealth_canary {
+                    signer.issue_stealth_uuid(entity_hash)
+                } else {
+                    fresh_token.clone()
+                }
+            };
+            let null_resp = self.mirror.build_business_null_response(
+                &route.name,
+                req,
+                &extraction.route_template,
+                &mut next_tok,
+                stealth_etag.as_deref(),
+            );
+            let st = null_resp.status;
+            let tp = null_resp.tarpit_ms;
+            deception_response = Some(null_resp);
             (Action::Deceive, st, tp, summarize_findings(&findings))
         } else if eff_mode == GuardMode::Deceive
             && route.deceive_enabled
@@ -2282,7 +2492,9 @@ impl NanoWafCore {
             client_id: agent_eval.client_id,
             agent_risk_score: agent_eval.agent_risk_score,
             is_scanner_or_suspect: scanner_or_suspect,
+            is_classic_scanner,
             canary_token: Some(fresh_token),
+            stealth_etag,
             deception_response,
             nanoscore: nanoscore_res,
             clear_cookies,
@@ -2621,6 +2833,7 @@ fn module_mode_for_category(category: &str, pm: &PolicyModulesConfig) -> ModuleM
         "response_dlp" | "info_leak" => pm.response_dlp,
         "ai_agent_loop"
         | "ai_mutation_loop"
+        | "ai_differential_probe"
         | "automation_agent"
         | "bot_scanner"
         | "ai_crawler"

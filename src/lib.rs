@@ -8,6 +8,7 @@ pub mod deception;
 pub mod engine;
 pub mod geo;
 pub mod mcp;
+pub mod mirror;
 pub mod ml;
 pub mod normalize;
 pub mod pipeline;

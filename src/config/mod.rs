@@ -1382,6 +1382,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub l2_agent: L2AgentConfig,
     #[serde(default)]
+    pub stealth: StealthAntiAiConfig,
+    #[serde(default)]
     pub schema: SchemaConfig,
     #[serde(default)]
     pub nanoscore: NanoScoreConfig,
@@ -1429,6 +1431,7 @@ impl Default for AppConfig {
             l1_web: L1WebConfig::default(),
             policy_modules: PolicyModulesConfig::default(),
             l2_agent: L2AgentConfig::default(),
+            stealth: StealthAntiAiConfig::default(),
             schema: SchemaConfig::default(),
             nanoscore: NanoScoreConfig::default(),
             response_guard: ResponseGuardConfig::default(),
@@ -2409,6 +2412,82 @@ impl L2AgentConfig {
             "session_only"
         } else {
             "ip_and_session"
+        }
+    }
+}
+
+/// Stealth Anti-AI Pentest Configuration (`[stealth]`).
+/// Eliminates WAF & honeypot tells that strong LLM pentest agents spot immediately,
+/// while preserving all existing Chaos/Yarx/Sinkhole capabilities for traditional scanners.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StealthAntiAiConfig {
+    /// Master switch: hide all WAF branding (`x-protected-by`, `blocked_by`, rule IDs/scores)
+    /// and enable stealth anti-AI pentest defense.
+    pub enabled: bool,
+    /// In `deceive` mode, answer L1/L2 attack probes with upstream-mirrored "business-null"
+    /// responses (empty 200 / 400 validation / 401 / 404 + natural jitter) instead of 403/429.
+    pub silent_business_null: bool,
+    /// Passively mirror real upstream headers, 404/400/200 JSON envelopes, known routes, and latency
+    /// so Sinkhole returns real 404 on unknown random probe paths and schema-isomorphic stateful JSON on known routes.
+    pub mirror_sinkhole: bool,
+    /// Issue zero-tell salted encrypted RFC 4122 UUID v4 / 32-char hex canary tokens and passive ETag tracking
+    /// (still verifies legacy `nw_` / custom-prefix tokens).
+    pub stealth_canary: bool,
+    /// Restrict multi-stack Chaos headers/HTML and cross-stack generic traps strictly to classic fingerprint/vuln scanners
+    /// (Nuclei/EHole/WhatWeb/ObserverWard/Xray/fscan); never emit contradictory multi-stack headers to AI agents.
+    pub chaos_scanners_only: bool,
+    /// Detect low-and-slow AI differential parameter probing (paired benign/quote/boolean/encoding probes)
+    /// and silently route to stealth isolation without raising 403/429 alarms.
+    pub detect_differential_probes: bool,
+    /// Neutral internal edge path prefix when stealth mode is active (legacy `/_nanowaf/...` remains accepted).
+    pub edge_path_prefix: String,
+    /// Neutral edge cookie prefix when stealth mode is active (e.g. `_v` instead of `nanowaf`).
+    pub cookie_prefix: String,
+}
+
+impl Default for StealthAntiAiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            silent_business_null: true,
+            mirror_sinkhole: true,
+            stealth_canary: true,
+            chaos_scanners_only: true,
+            detect_differential_probes: true,
+            edge_path_prefix: "/_v".to_string(),
+            cookie_prefix: "_v".to_string(),
+        }
+    }
+}
+
+impl StealthAntiAiConfig {
+    pub fn active_silent_business_null(&self) -> bool {
+        self.enabled && self.silent_business_null
+    }
+
+    pub fn active_mirror_sinkhole(&self) -> bool {
+        self.enabled && self.mirror_sinkhole
+    }
+
+    pub fn active_stealth_canary(&self) -> bool {
+        self.enabled && self.stealth_canary
+    }
+
+    pub fn active_chaos_scanners_only(&self) -> bool {
+        self.enabled && self.chaos_scanners_only
+    }
+
+    pub fn active_differential_probes(&self) -> bool {
+        self.enabled && self.detect_differential_probes
+    }
+
+    pub fn normalized_edge_prefix(&self) -> String {
+        let trimmed = self.edge_path_prefix.trim().trim_end_matches('/');
+        if trimmed.is_empty() || !trimmed.starts_with('/') || trimmed.contains("..") {
+            "/_v".to_string()
+        } else {
+            trimmed.to_string()
         }
     }
 }

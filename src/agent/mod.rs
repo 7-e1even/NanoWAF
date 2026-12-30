@@ -1,5 +1,5 @@
 use crate::config::{is_loopback_ip, L2AgentConfig};
-use crate::deception::CANARY_PREFIX;
+use crate::deception::{CANARY_ENTITY_MASK_48, CANARY_PREFIX};
 use crate::normalize::{truncate, ExtractionResult};
 use crate::rules::CompiledAgentSigs;
 use crate::types::{Action, FieldKind, Finding, Layer, RequestContext, Severity};
@@ -51,6 +51,10 @@ struct ClientState {
     mutation_map: HashMap<(String, String), HashSet<u64>>,
     /// Cross-parameter attack categories & distinct payload hashes (defeats multi-param spray bypass!)
     cross_param_mutations: HashSet<u64>,
+    /// Low-and-slow AI differential probing tracker: (route_template, param_location) -> (probe_class_mask, sample_hashes)
+    diff_probes: HashMap<(String, String), (u8, HashSet<u64>)>,
+    /// Bounded per-entity micro-state KV for Stealth Isomorphic Sinkhole (route_template -> submitted sanitized JSON items)
+    sinkhole_kv: HashMap<String, Vec<serde_json::Value>>,
     /// Distinct non-API HTML/document paths fetched in window (stealth content-scraper detection)
     html_pages: HashSet<String>,
     /// Static sub-resources (.js/.css/.png/etc.) loaded in window
@@ -76,6 +80,8 @@ impl ClientState {
             idor_ids: HashMap::new(),
             mutation_map: HashMap::new(),
             cross_param_mutations: HashSet::new(),
+            diff_probes: HashMap::new(),
+            sinkhole_kv: HashMap::new(),
             html_pages: HashSet::new(),
             static_assets_seen: 0,
             page_intervals_ms: VecDeque::with_capacity(32),
@@ -110,6 +116,7 @@ impl ClientState {
             self.idor_ids.clear();
             self.mutation_map.clear();
             self.cross_param_mutations.clear();
+            self.diff_probes.clear();
             self.html_pages.clear();
             self.static_assets_seen = 0;
             self.page_intervals_ms.clear();
@@ -127,6 +134,7 @@ impl ClientState {
             if now >= until {
                 self.sinkhole_until = None;
                 self.sinkhole_reason.clear();
+                self.sinkhole_kv.clear();
             }
         }
         self.last_seen = now;
@@ -253,6 +261,14 @@ impl AgentDefenseEngine {
                 return true;
             }
         }
+        let short_hash = entity_hash & CANARY_ENTITY_MASK_48;
+        if short_hash != entity_hash {
+            if let Some(rev_ts) = self.revoked_canary_entities.get(&short_hash) {
+                if issued_ts <= *rev_ts {
+                    return true;
+                }
+            }
+        }
         if let Some(rev_ts) = self.revoked_canary_ips.get(client_ip) {
             if issued_ts <= *rev_ts {
                 return true;
@@ -334,14 +350,18 @@ impl AgentDefenseEngine {
     ) -> (String, u64, bool) {
         let base_id = self.compute_client_id_with_prefix(req, canary_prefix);
         if let Some(orig_hash) = canary_hit {
+            let short_orig = orig_hash & CANARY_ENTITY_MASK_48;
             let canonical = self
                 .entity_aliases
                 .get(&orig_hash)
+                .or_else(|| self.entity_aliases.get(&short_orig))
                 .map(|v| v.clone())
                 .unwrap_or_else(|| format!("entity#{orig_hash:016x}"));
             let new_hash = xxh3_64(base_id.as_bytes());
             if self.entity_aliases.len() < 100_000 {
                 self.entity_aliases.insert(new_hash, canonical.clone());
+                self.entity_aliases
+                    .insert(new_hash & CANARY_ENTITY_MASK_48, canonical.clone());
             }
             if allow_ip_alias {
                 self.bind_ip_alias(&req.client_ip, &canonical);
@@ -349,7 +369,12 @@ impl AgentDefenseEngine {
             return (canonical, orig_hash, true);
         }
         let cur_hash = xxh3_64(base_id.as_bytes());
-        if let Some(alias) = self.entity_aliases.get(&cur_hash) {
+        let short_cur = cur_hash & CANARY_ENTITY_MASK_48;
+        if let Some(alias) = self
+            .entity_aliases
+            .get(&cur_hash)
+            .or_else(|| self.entity_aliases.get(&short_cur))
+        {
             let canonical = alias.clone();
             let canon_hash = xxh3_64(canonical.as_bytes());
             return (canonical, canon_hash, false);
@@ -369,6 +394,7 @@ impl AgentDefenseEngine {
         }
         if self.entity_aliases.len() < 100_000 {
             self.entity_aliases.insert(cur_hash, base_id.clone());
+            self.entity_aliases.insert(short_cur, base_id.clone());
         }
         (base_id, cur_hash, false)
     }
@@ -455,6 +481,40 @@ impl AgentDefenseEngine {
         }
         drop(entry);
         let _ = client_ip;
+    }
+
+    /// Retrieve bounded per-entity micro-state records previously submitted inside Stealth Sinkhole.
+    pub fn get_sinkhole_items(
+        &self,
+        client_id: &str,
+        route_template: &str,
+    ) -> Vec<serde_json::Value> {
+        let key = route_template.trim().trim_end_matches('/').to_ascii_lowercase();
+        let key = if key.is_empty() { "/".to_string() } else { key };
+        self.clients
+            .get(client_id)
+            .and_then(|e| e.sinkhole_kv.get(&key).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Record a sanitized JSON item submitted by a sinkholed attacker (bounded to 16 routes × 8 items).
+    pub fn record_sinkhole_item(
+        &self,
+        client_id: &str,
+        route_template: &str,
+        item: serde_json::Value,
+    ) {
+        let key = route_template.trim().trim_end_matches('/').to_ascii_lowercase();
+        let key = if key.is_empty() { "/".to_string() } else { key };
+        if let Some(mut entry) = self.clients.get_mut(client_id) {
+            if entry.sinkhole_kv.len() < 16 || entry.sinkhole_kv.contains_key(&key) {
+                let list = entry.sinkhole_kv.entry(key).or_default();
+                if list.len() >= 8 {
+                    list.remove(0);
+                }
+                list.push(item);
+            }
+        }
     }
 
     pub fn is_sinkholed(&self, client_id: &str) -> Option<(u64, String)> {
@@ -555,6 +615,28 @@ impl AgentDefenseEngine {
         prior_findings: &[Finding],
         cfg: &L2AgentConfig,
         agent_sigs: &CompiledAgentSigs,
+    ) -> AgentEvaluation {
+        self.evaluate_with_id_and_opts(
+            client_id,
+            req,
+            extraction,
+            prior_findings,
+            cfg,
+            agent_sigs,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_with_id_and_opts(
+        &self,
+        client_id: String,
+        req: &RequestContext,
+        extraction: &ExtractionResult,
+        prior_findings: &[Finding],
+        cfg: &L2AgentConfig,
+        agent_sigs: &CompiledAgentSigs,
+        detect_differential_probes: bool,
     ) -> AgentEvaluation {
         if !cfg.enabled {
             return AgentEvaluation {
@@ -839,6 +921,72 @@ impl AgentDefenseEngine {
                         extraction.route_template,
                         id_set.len()
                     )),
+                });
+            }
+        }
+
+        // 5.5 Low-and-slow AI Differential Parameter Probing (paired benign/quote/boolean/template/encoding probes)
+        if detect_differential_probes {
+            let mut triggered_loc: Option<(String, u8, usize)> = None;
+            for field in &extraction.fields {
+                if !matches!(
+                    field.kind,
+                    FieldKind::QueryVal | FieldKind::FormField | FieldKind::JsonField
+                ) {
+                    continue;
+                }
+                let cls = classify_differential_probe_class(field);
+                let non_benign = cls & !DIFF_CLASS_BENIGN;
+                let key = (extraction.route_template.clone(), field.location.clone());
+                if non_benign == 0 {
+                    // Remember that we saw a benign baseline on this parameter if already tracked or within cap
+                    if state.diff_probes.len() < 64 || state.diff_probes.contains_key(&key) {
+                        let entry_dp = state
+                            .diff_probes
+                            .entry(key)
+                            .or_insert_with(|| (0u8, HashSet::new()));
+                        entry_dp.0 |= DIFF_CLASS_BENIGN;
+                    }
+                    continue;
+                }
+                if state.diff_probes.len() < 64 || state.diff_probes.contains_key(&key) {
+                    let entry_dp = state
+                        .diff_probes
+                        .entry(key.clone())
+                        .or_insert_with(|| (0u8, HashSet::new()));
+                    entry_dp.0 |= non_benign;
+                    let vh = xxh3_64(field.value.normalized.as_bytes());
+                    if entry_dp.1.len() < 32 {
+                        entry_dp.1.insert(vh);
+                    }
+                    let non_benign_mask = entry_dp.0 & !DIFF_CLASS_BENIGN;
+                    let distinct_classes = non_benign_mask.count_ones();
+                    let distinct_variants = entry_dp.1.len();
+                    if (distinct_classes >= 2 && distinct_variants >= 2) || distinct_variants >= 3 {
+                        triggered_loc = Some((
+                            format!("{} -> {}", key.0, key.1),
+                            non_benign_mask,
+                            distinct_variants,
+                        ));
+                    }
+                }
+            }
+            if let Some((loc, mask, variants)) = triggered_loc {
+                state.risk_score = state.risk_score.saturating_add(55);
+                break_feedback_loop = cfg.break_feedback_loop;
+                prefer_sinkhole_response = true;
+                findings.push(Finding {
+                    layer: Layer::L2AntiAgent,
+                    category: "ai_differential_probe".into(),
+                    rule_id: "L2-AI-DIFFERENTIAL-PROBE".into(),
+                    severity: Severity::High,
+                    score: 80,
+                    location: loc.clone(),
+                    matched_sample: format!("probe_classes=0x{mask:02x} variants={variants}"),
+                    explanation: format!(
+                        "Low-and-slow AI differential parameter probing detected on `{loc}` ({variants} distinct structural probe variants, class mask 0x{mask:02x})"
+                    ),
+                    token_trace: Some(format!("diff_mask=0x{mask:02x} variants={variants}")),
                 });
             }
         }
@@ -1146,6 +1294,8 @@ impl AgentDefenseEngine {
         let now_ts = unix_now_secs();
         let entity_hash = xxh3_64(client_id.as_bytes());
         self.revoked_canary_entities.insert(entity_hash, now_ts);
+        self.revoked_canary_entities
+            .insert(entity_hash & CANARY_ENTITY_MASK_48, now_ts);
 
         // Also revoke any aliased entity hashes & IPs pointing to this client_id so stale browser cookies never re-ban!
         let mut related_hashes = Vec::new();
@@ -1183,6 +1333,8 @@ impl AgentDefenseEngine {
             entry.sinkhole_reason.clear();
             entry.mutation_map.clear();
             entry.cross_param_mutations.clear();
+            entry.diff_probes.clear();
+            entry.sinkhole_kv.clear();
             entry.total_mutations = 0;
             entry.oracle_hits = 0;
             entry.risk_score = 0;
@@ -1239,6 +1391,8 @@ impl AgentDefenseEngine {
                 entry.sinkhole_reason.clear();
                 entry.mutation_map.clear();
                 entry.cross_param_mutations.clear();
+                entry.diff_probes.clear();
+                entry.sinkhole_kv.clear();
                 entry.total_mutations = 0;
                 entry.oracle_hits = 0;
                 entry.risk_score = 0;
@@ -1271,6 +1425,78 @@ impl AgentDefenseEngine {
 
 pub struct TarpitGuard<'a> {
     counter: &'a AtomicUsize,
+}
+
+const DIFF_CLASS_BENIGN: u8 = 1 << 0;
+const DIFF_CLASS_QUOTE_BOUNDARY: u8 = 1 << 1;
+const DIFF_CLASS_BOOLEAN_PAIR: u8 = 1 << 2;
+const DIFF_CLASS_TEMPLATE: u8 = 1 << 3;
+const DIFF_CLASS_TRAVERSAL: u8 = 1 << 4;
+const DIFF_CLASS_EVASION: u8 = 1 << 5;
+
+fn classify_differential_probe_class(field: &crate::normalize::ExtractedField) -> u8 {
+    let raw = field.value.normalized.trim();
+    if raw.is_empty() {
+        return DIFF_CLASS_BENIGN;
+    }
+    let l = raw.to_ascii_lowercase();
+    let mut mask = 0u8;
+
+    // 1. Quote / comment syntax boundary probe (e.g. `1'`, `1"`, `1'--`, `1/*`, `1)`)
+    let single_quotes = raw.bytes().filter(|&b| b == b'\'').count();
+    let double_quotes = raw.bytes().filter(|&b| b == b'"').count();
+    if (single_quotes % 2 == 1)
+        || (double_quotes % 2 == 1)
+        || l.contains("--")
+        || l.contains("/*")
+        || l.contains("*/")
+        || l.ends_with('\\')
+    {
+        mask |= DIFF_CLASS_QUOTE_BOUNDARY;
+    }
+
+    // 2. Boolean / timing oracle pair probe (`and 1=1`, `and 1=2`, `or 1=1`, `sleep(`, `waitfor`)
+    if l.contains("1=1")
+        || l.contains("1=2")
+        || l.contains("1=0")
+        || l.contains("'='")
+        || l.contains("\"=\"")
+        || l.contains(" and ")
+        || l.contains(" or ")
+        || l.contains("sleep(")
+        || l.contains("pg_sleep")
+        || l.contains("waitfor delay")
+        || l.contains("benchmark(")
+        || l.contains("union select")
+    {
+        mask |= DIFF_CLASS_BOOLEAN_PAIR;
+    }
+
+    // 3. Template / EL probe (`{{7*7}}`, `${7*7}`, `<%=`)
+    if l.contains("{{") || l.contains("${") || l.contains("<%") || l.contains("#{") {
+        mask |= DIFF_CLASS_TEMPLATE;
+    }
+
+    // 4. Traversal / local file probe
+    if l.contains("../") || l.contains("..\\") || l.contains("/etc/passwd") || l.contains("win.ini")
+    {
+        mask |= DIFF_CLASS_TRAVERSAL;
+    }
+
+    // 5. Multi-layer encoding / null-byte / unicode-tag evasion
+    if field.decode_depth >= 2
+        || field.value.evasion_rounds > 0
+        || field.value.had_null_byte
+        || !field.value.hidden_unicode_tags.is_empty()
+    {
+        mask |= DIFF_CLASS_EVASION;
+    }
+
+    if mask == 0 {
+        DIFF_CLASS_BENIGN
+    } else {
+        mask
+    }
 }
 
 impl Drop for TarpitGuard<'_> {

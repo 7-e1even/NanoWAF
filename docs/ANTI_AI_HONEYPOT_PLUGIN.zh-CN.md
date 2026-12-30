@@ -66,6 +66,17 @@ NanoWAF 的欺骗与反制能力通过 `rules/honeypots.toml`（以及放在 `ru
 - 开启 `[l2_agent].detect_scraper_behavior = true` 后，L2 会识别“在时间窗内连续拉取大量独立 HTML 页面却完全不加载静态子资源（CSS/JS/图片）”或“请求间隔方差极低的机械节奏抓取”的隐蔽抓取器（`L2-AI-SCRAPER-BEHAVIOR`）。
 - 站点开启 PoW 人机验证时，默认启用 `verify_browser_telemetry = true`，会在验证页采集 `navigator.webdriver`、Playwright/Puppeteer/CDP 痕迹、`Event.isTrusted` 与视口等无感遥测信号，拦截无头/自动化点击并回写 L2 风险分（高敏站点可额外开启 `require_browser_telemetry = true`）。
 
+### 7. AI 无感反渗透模式（`[stealth]`）
+
+针对能够主动做差分探针和反蜜罐探测的强 LLM 自动化渗透 Agent，可在控制台 **蜜罐反制** 页顶部的「AI 无感反渗透模式」卡片一键开启（或配置 `[stealth].enabled = true`），且 5 个子能力支持独立开关：
+
+- **全链路隐身**：彻底移除 `x-protected-by: NanoWAF`、`blocked_by` 与规则分值输出，内部边缘路径支持中性前缀（默认 `/_v`）。
+- **假阴性静默拦截（`silent_business_null`）**：在 `deceive` 模式下命中 SQLi/XSS/RCE/越权等渗透探测时，不再返回易暴露 WAF 的 `403`/`429`，而是返回被动学习到的上游同构 `200 空结果` 或 `400/401` 业务校验报错 + 自然随机延迟抖动，彻底消除绕过反馈信号。
+- **上游同构黑洞 & 真 404 门禁（`mirror_sinkhole`）**：正常流量过代理时被动学习真实上游的响应头、404/400/401 模板、200 JSON 外层信封与脱敏字段骨架、已知路由表及延迟基线（不保存真实 PII）。黑洞内访问未知随机探针路径一律返回上游真实 404，已知路由返回同构微状态 JSON（支持 `POST`→`GET` 闭环）。
+- **无痕加密金丝雀 & ETag（`stealth_canary`）**：使用 122-bit Feistel 加密签发带随机盐的标准 RFC 4122 UUID v4 与 32 位小写 hex `ETag`（同一响应每处各不相同、无 `nw_` 前缀、支持 `If-None-Match` 被动跨 IP 归并，并隐藏非扫描器 `robots.txt` 动态 `?ref=` 诱饵）。
+- **Chaos 仅限传统扫描器（`chaos_scanners_only`）**：多技术栈 Chaos 响应头、混沌 404、假 Favicon 与标有 `scanner_only = true` 的跨栈中间件陷阱仅对 Nuclei/EHole/WhatWeb/ObserverWard/Xray/fscan 等扫描器触发，不对 AI 暴露矛盾多栈特征。
+- **低频差分探针捕获（`detect_differential_probes`）**：L2 识别同参数成对的引号/布尔对/模板/编码试探（`L2-AI-DIFFERENTIAL-PROBE`），静默切入同构黑洞。
+
 ## 配置示例
 
 ```toml

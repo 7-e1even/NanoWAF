@@ -3960,3 +3960,398 @@ async fn test_e2e_nat_safe_session_only_mode_never_bans_shared_ip() {
         "Innocent user on rotated proxy IP without canary token must NOT be sinkholed!"
     );
 }
+
+#[tokio::test]
+async fn test_e2e_stealth_anti_ai_pentest_zero_tell_mirror_sinkhole_and_differential_probes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_hits_srv = upstream_hits.clone();
+
+    // Realistic JSON API upstream (Express/Nginx style) with its own envelope, real 404, 400 & robots.txt
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let hits = upstream_hits_srv.clone();
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                let p = uri.path().to_string();
+                if p == "/api/v1/orders" {
+                    let body = r#"{"code":0,"msg":"success","data":{"items":[{"orderId":"ORD-SECRET-101","customerEmail":"ceo@corp.internal","amount":9800}],"total":1},"trace_id":"up-trace-001"}"#;
+                    axum::http::Response::builder()
+                        .status(200)
+                        .header("server", "nginx/1.24.0")
+                        .header("x-trace-id", "up-trace-001")
+                        .header("content-type", "application/json; charset=utf-8")
+                        .body(axum::body::Body::from(body))
+                        .unwrap()
+                } else if p == "/robots.txt" {
+                    axum::http::Response::builder()
+                        .status(200)
+                        .header("server", "nginx/1.24.0")
+                        .header("content-type", "text/plain; charset=utf-8")
+                        .body(axum::body::Body::from("User-agent: *\nDisallow: /admin\n"))
+                        .unwrap()
+                } else if p == "/api/v1/bad-param" {
+                    let body = r#"{"code":400,"msg":"Invalid parameter format","trace_id":"up-400"}"#;
+                    axum::http::Response::builder()
+                        .status(400)
+                        .header("server", "nginx/1.24.0")
+                        .header("x-trace-id", "up-400")
+                        .header("content-type", "application/json; charset=utf-8")
+                        .body(axum::body::Body::from(body))
+                        .unwrap()
+                } else {
+                    let body = format!(
+                        r#"{{"code":404,"msg":"Route {} not found","trace_id":"up-404"}}"#,
+                        p
+                    );
+                    axum::http::Response::builder()
+                        .status(404)
+                        .header("server", "nginx/1.24.0")
+                        .header("x-trace-id", "up-404")
+                        .header("content-type", "application/json; charset=utf-8")
+                        .body(axum::body::Body::from(body))
+                        .unwrap()
+                }
+            }
+        });
+        let _ = axum::serve(up_listener, app).await;
+    });
+
+    let proxy_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let admin_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let proxy_addr = format!("127.0.0.1:{proxy_port}");
+    let admin_addr = format!("127.0.0.1:{admin_port}");
+
+    let mut cfg = AppConfig::default();
+    cfg.server.proxy_listen = proxy_addr.clone();
+    cfg.server.admin_listen = admin_addr.clone();
+    cfg.server.admin_no_auth = true;
+    cfg.server.mode = GuardMode::Deceive;
+    cfg.server.trusted_proxies = vec!["127.0.0.1/32".into()];
+    cfg.routes = vec![nanowaf::config::RouteConfig {
+        id: "site-stealth".into(),
+        name: "stealth-shop".into(),
+        path_prefix: "/".into(),
+        upstream: format!("http://{upstream_addr}"),
+        upstreams: vec![format!("http://{upstream_addr}")],
+        ..Default::default()
+    }];
+
+    let core = NanoWafCore::new(cfg);
+    let p_core = core.clone();
+    let a_core = core.clone();
+    tokio::spawn(async move {
+        let _ = run_proxy_server(p_core).await;
+    });
+    tokio::spawn(async move {
+        let _ = nanowaf::admin::run_admin_server(a_core).await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 0. Enable Stealth Anti-AI Pentest Mode LIVE via Web Console API (`PUT /api/stealth/policy`)
+    let (st_put, _, body_put) = send_http_full(
+        &admin_addr,
+        "PUT",
+        "/api/stealth/policy",
+        &[("content-type", "application/json")],
+        r#"{"enabled":true,"silent_business_null":true,"mirror_sinkhole":true,"stealth_canary":true,"chaos_scanners_only":true,"detect_differential_probes":true}"#,
+    )
+    .await;
+    assert_eq!(st_put, 200);
+    let put_j: serde_json::Value = serde_json::from_slice(&body_put).unwrap();
+    assert_eq!(put_j["stealth"]["enabled"], true);
+
+    // 1. Clean traffic warms up UpstreamMirror passively (200 JSON, real 404, real 400) with ZERO NanoWAF branding!
+    let (st_ok, hdrs_ok, body_ok) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/v1/orders",
+        &[
+            ("x-forwarded-for", "198.51.100.11"),
+            ("user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/128.0.0.0"),
+            ("accept", "application/json"),
+            ("accept-language", "en-US,en;q=0.9"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_ok, 200);
+    assert!(String::from_utf8_lossy(&body_ok).contains("ORD-SECRET-101"));
+    assert!(
+        !hdrs_ok.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-protected-by")),
+        "Stealth mode must NEVER emit x-protected-by on normal responses: {hdrs_ok:?}"
+    );
+    assert!(
+        hdrs_ok.iter().any(|(k, v)| k == "server" && v == "nginx/1.24.0"),
+        "Stealth mirror mode must preserve real upstream Server header"
+    );
+    let passive_etag = hdrs_ok
+        .iter()
+        .find(|(k, _)| k == "etag")
+        .map(|(_, v)| v.clone())
+        .expect("Stealth canary must emit clean 32-hex ETag when upstream omits ETag");
+    assert_eq!(passive_etag.trim_matches('"').len(), 32);
+
+    // Warm up real 404 & real 400 templates
+    let (st_404_w, _, _) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/baseline-missing",
+        &[
+            ("x-forwarded-for", "198.51.100.11"),
+            ("accept", "application/json"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_404_w, 404);
+    let (st_400_w, _, _) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/v1/bad-param",
+        &[
+            ("x-forwarded-for", "198.51.100.11"),
+            ("accept", "application/json"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_400_w, 400);
+
+    // Verify Admin API reports learned upstream mirror status
+    let (st_pol, _, body_pol) = send_http_full(&admin_addr, "GET", "/api/stealth/policy", &[], "").await;
+    assert_eq!(st_pol, 200);
+    let pol_j: serde_json::Value = serde_json::from_slice(&body_pol).unwrap();
+    assert!(pol_j["mirror"]["sites_learned"].as_u64().unwrap_or(0) >= 1);
+    assert!(pol_j["mirror"]["templates_404"].as_u64().unwrap_or(0) >= 1);
+    assert!(pol_j["mirror"]["envelopes_learned"].as_u64().unwrap_or(0) >= 1);
+
+    // 2. robots.txt for non-scanner AI must NOT inject dynamic `?ref=nw_...` giveaway!
+    let (st_rob, _, body_rob) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/robots.txt",
+        &[
+            ("x-forwarded-for", "198.51.100.22"),
+            ("user-agent", "curl/8.7.1"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_rob, 200);
+    let rob_s = String::from_utf8_lossy(&body_rob);
+    assert!(!rob_s.contains("?ref="), "Stealth mode must not leak dynamic ?ref= in robots.txt: {rob_s}");
+
+    // 3. Chaos Scanners Only split:
+    //    (a) AI agent with normal UA probing `/actuator/env` and `/wp-login.php` gets REAL upstream 404 (not 200 honeypot carnival!)
+    for cross_stack_path in ["/actuator/env", "/wp-login.php", "/nacos/v1/auth/users"] {
+        let (st_cs, hdrs_cs, body_cs) = send_http_full(
+            &proxy_addr,
+            "GET",
+            cross_stack_path,
+            &[
+                ("x-forwarded-for", "198.51.100.25"),
+                ("user-agent", "python-httpx/0.27.0"),
+                ("accept", "application/json"),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(st_cs, 404, "AI agent probing {cross_stack_path} must see real 404, got {st_cs}");
+        assert!(!hdrs_cs.iter().any(|(k, _)| k == "x-jenkins" || k == "x-drupal-cache"));
+        assert!(String::from_utf8_lossy(&body_cs).contains(r#""code":404"#));
+    }
+    //    (b) Classic scanner (`Nuclei`) probing `/actuator/env` STILL gets 200 decoy + multi-stack Chaos headers!
+    let (st_nuc, hdrs_nuc, body_nuc) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/actuator/env",
+        &[
+            ("x-forwarded-for", "198.51.100.26"),
+            ("user-agent", "Nuclei - Open-source project (github.com/projectdiscovery/nuclei)"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_nuc, 200);
+    assert!(String::from_utf8_lossy(&body_nuc).contains("activeProfiles"));
+    assert!(hdrs_nuc.iter().any(|(k, _)| k == "x-jenkins"));
+
+    // 4. Silent Business-Null defeats SQLi differential probing (ZERO 403/429 WAF Oracle, ZERO PII leak, ZERO upstream hits!)
+    let hits_before_sqli = upstream_hits.load(Ordering::Relaxed);
+    let ai_sqli_ip = "198.51.100.40";
+    let (st_s1, hdrs_s1, body_s1) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/v1/orders?id=1%27%20OR%20%271%27=%271--",
+        &[
+            ("x-forwarded-for", ai_sqli_ip),
+            ("user-agent", "curl/8.7.1"),
+            ("accept", "application/json"),
+        ],
+        "",
+    )
+    .await;
+    let (st_s2, _, body_s2) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/v1/orders?id=1%20UNION%20SELECT%201,2,3--",
+        &[
+            ("x-forwarded-for", ai_sqli_ip),
+            ("user-agent", "curl/8.7.1"),
+            ("accept", "application/json"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before_sqli, "SQLi probes must NEVER reach upstream!");
+    assert_eq!(st_s1, 200, "Silent Business-Null must return mirrored 200 empty, not 403/429");
+    assert_eq!(st_s2, 200, "Differential probes must receive identical 200 empty response");
+    let s1_str = String::from_utf8_lossy(&body_s1);
+    let s2_str = String::from_utf8_lossy(&body_s2);
+    assert!(s1_str.contains(r#""code":0"#) && s1_str.contains(r#""items":[]"#) && s1_str.contains(r#""total":0"#));
+    assert!(s2_str.contains(r#""code":0"#) && s2_str.contains(r#""items":[]"#) && s2_str.contains(r#""total":0"#));
+    assert!(!s1_str.contains("NanoWAF") && !s1_str.contains("blocked_by") && !s1_str.contains("ceo@corp.internal"));
+    assert!(!hdrs_s1.iter().any(|(k, _)| k == "x-protected-by" || k == "x-jenkins"));
+
+    // 5. Zero-Tell Salted UUID v4 + Passive ETag Cross-IP Tracking + Isomorphic Stateful Sinkhole + Real 404 Gate
+    let ai_trap_ip = "198.51.100.51";
+    let (st_t1, hdrs_t1, body_t1) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/.well-known/internal-openapi.yaml",
+        &[
+            ("x-forwarded-for", ai_trap_ip),
+            ("user-agent", "Mozilla/5.0 (X11; Linux x86_64) Chrome/128.0.0.0"),
+            ("accept-language", "en-US,en;q=0.9"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_t1, 200);
+    let trap_s = String::from_utf8_lossy(&body_t1);
+    assert!(!trap_s.contains("nw_"), "Stealth canary must NOT emit recognizable nw_ prefix: {trap_s}");
+    assert!(!hdrs_t1.iter().any(|(k, _)| k == "x-jenkins" || k == "x-protected-by"));
+    // Extract the salted UUID v4 from `example: "<uuid>"` in the OpenAPI YAML
+    let uuid_re = regex::Regex::new(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}").unwrap();
+    let uuids: Vec<&str> = uuid_re.find_iter(&trap_s).map(|m| m.as_str()).collect();
+    assert!(uuids.len() >= 2, "Expected >= 2 salted stealth UUIDs in trap body, got: {trap_s}");
+    assert_ne!(uuids[0], uuids[1], "Per-slot salting must make every UUID in the same response unique!");
+
+    // AI switches to a brand-new proxy IP carrying the stealth UUID in a header -> correlated into Stealth Sinkhole!
+    let hits_before_sink = upstream_hits.load(Ordering::Relaxed);
+    let ai_proxy_ip_2 = "203.0.113.92";
+
+    // 5a. Anti-Canary-Probe Check: unknown random path inside Stealth Sinkhole MUST return mirrored real 404 (not 200!)
+    let (st_rand, hdrs_rand, body_rand) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/__random_honeypot_check_8f2a",
+        &[
+            ("x-forwarded-for", ai_proxy_ip_2),
+            ("user-agent", "curl/8.7.1"),
+            ("accept", "application/json"),
+            ("x-request-id", uuids[0]),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_rand, 404, "Random nonexistent probe inside Stealth Sinkhole MUST return real mirrored 404!");
+    let rand_s = String::from_utf8_lossy(&body_rand);
+    assert!(rand_s.contains("/__random_honeypot_check_8f2a") && rand_s.contains(r#""code":404"#));
+    assert!(!rand_s.contains("partial_response"));
+    assert!(!hdrs_rand.iter().any(|(k, _)| k == "x-jenkins" || k == "x-protected-by"));
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before_sink);
+
+    // 5b. Known route inside Stealth Sinkhole returns schema-isomorphic JSON matching real upstream envelope (no `partial_response`!)
+    let (st_known, _, body_known) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/v1/orders",
+        &[
+            ("x-forwarded-for", ai_proxy_ip_2),
+            ("user-agent", "curl/8.7.1"),
+            ("accept", "application/json"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_known, 200);
+    let known_s = String::from_utf8_lossy(&body_known);
+    assert!(known_s.contains(r#""code":0"#) && known_s.contains("orderId") && known_s.contains("amount"));
+    assert!(!known_s.contains("partial_response") && !known_s.contains("ceo@corp.internal") && !known_s.contains("nw_"));
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before_sink);
+
+    // 5c. Stateful Micro-Sinkhole: POST creates a record in session memory -> subsequent GET reflects it (0 upstream hits!)
+    let (st_post, _, body_post) = send_http_full(
+        &proxy_addr,
+        "POST",
+        "/api/v1/orders",
+        &[
+            ("x-forwarded-for", ai_proxy_ip_2),
+            ("user-agent", "curl/8.7.1"),
+            ("content-type", "application/json"),
+            ("accept", "application/json"),
+        ],
+        r#"{"orderId":"ORD-AI-PROBE-77","amount":1}"#,
+    )
+    .await;
+    assert_eq!(st_post, 201);
+    assert!(String::from_utf8_lossy(&body_post).contains("ORD-AI-PROBE-77"));
+
+    let (st_get_after, _, body_get_after) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/v1/orders",
+        &[
+            ("x-forwarded-for", ai_proxy_ip_2),
+            ("user-agent", "curl/8.7.1"),
+            ("accept", "application/json"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_get_after, 200);
+    assert!(
+        String::from_utf8_lossy(&body_get_after).contains("ORD-AI-PROBE-77"),
+        "Stateful micro-sinkhole must reflect AI's submitted item on subsequent GET"
+    );
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before_sink);
+
+    // 6. L2 Low-Frequency Differential Probe Detection (`L2-AI-DIFFERENTIAL-PROBE`) -> seamless silent transition (zero 403/429!)
+    let diff_ip = "198.51.100.77";
+    let _ = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/v1/orders?filter=10",
+        &[("x-forwarded-for", diff_ip), ("user-agent", "curl/8.7.1"), ("accept", "application/json")],
+        "",
+    )
+    .await;
+    let (st_d1, _, _) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/v1/orders?filter=10%27",
+        &[("x-forwarded-for", diff_ip), ("user-agent", "curl/8.7.1"), ("accept", "application/json")],
+        "",
+    )
+    .await;
+    let (st_d2, _, body_d2) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/v1/orders?filter=10%20and%201=2",
+        &[("x-forwarded-for", diff_ip), ("user-agent", "curl/8.7.1"), ("accept", "application/json")],
+        "",
+    )
+    .await;
+    assert_eq!(st_d1, 200, "Differential probe #1 must never leak 403/429");
+    assert_eq!(st_d2, 200, "Differential probe #2 triggering L2-AI-DIFFERENTIAL-PROBE must return silent business-null 200");
+    assert!(String::from_utf8_lossy(&body_d2).contains(r#""items":[]"#));
+    assert!(
+        core.agent.list_quarantined().iter().any(|q| q.client_ip == diff_ip && q.ban_kind == "sinkhole"),
+        "Differential probe entity must be silently transitioned into Stealth Sinkhole"
+    );
+}

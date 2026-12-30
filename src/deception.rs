@@ -24,8 +24,12 @@ use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_secret};
 
 /// Prefix for stateless signed canary tokens so request scanning stays O(N) with near-zero false positives.
 pub const CANARY_PREFIX: &str = "nw_";
+/// 48-bit entity hash mask shared between legacy 64-bit tokens and zero-tell 122-bit stealth UUID/ETag tokens.
+pub const CANARY_ENTITY_MASK_48: u64 = 0x0000_ffff_ffff_ffff;
 const CANARY_B64_LEN: usize = 27; // 20 raw bytes encoded with base64url no-pad = 27 chars
 const CANARY_TTL_SECS: u64 = 24 * 3600;
+const FEISTEL_MASK_61: u64 = (1u64 << 61) - 1;
+const STEALTH_MAC_MASK_34: u64 = (1u64 << 34) - 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeaderKV {
@@ -202,6 +206,10 @@ pub struct TrapDef {
     /// "sinkhole" | "quarantine" | "tarpit" | "log_only"
     #[serde(default = "default_trap_action")]
     pub action: String,
+    /// When true (and Stealth Anti-AI `chaos_scanners_only` is active), only trigger for confirmed
+    /// classic fingerprint/vuln scanners so AI pentest agents don't see 20 contradictory middleware traps return 200.
+    #[serde(default)]
+    pub scanner_only: bool,
     #[serde(default)]
     pub body: String,
     /// Kept last so `toml::to_string_pretty` never emits primitive values after an array-of-tables.
@@ -425,10 +433,26 @@ impl CompiledDeceptionPack {
         canonical_path: &str,
         token: &str,
     ) -> Option<DeceptionResponse> {
+        self.match_trap_with_options(req, canonical_path, || token.to_string(), false, false)
+    }
+
+    /// Match traps with optional stealth scanner-only filtering and per-occurrence token generation
+    /// (so multiple `{{token}}` slots in the same response receive distinct salted UUID v4 tokens).
+    pub fn match_trap_with_options(
+        &self,
+        req: &RequestContext,
+        canonical_path: &str,
+        mut next_token: impl FnMut() -> String,
+        stealth_scanners_only: bool,
+        is_classic_scanner: bool,
+    ) -> Option<DeceptionResponse> {
         let path_lower = canonical_path.to_ascii_lowercase();
         let body_cow = req.body_str();
 
         'trap_loop: for trap in &self.traps {
+            if stealth_scanners_only && !is_classic_scanner && trap.raw.scanner_only {
+                continue;
+            }
             if let Some(ref m) = trap.raw.method {
                 if !m.is_empty() && !m.eq_ignore_ascii_case(&req.method) {
                     continue;
@@ -487,10 +511,13 @@ impl CompiledDeceptionPack {
                 continue;
             }
 
-            let rendered_body = render_template(&trap.raw.body, &vars, token);
+            let rendered_body = render_template_with_gen(&trap.raw.body, &vars, &mut next_token);
             let mut headers = Vec::with_capacity(trap.raw.headers.len());
             for h in &trap.raw.headers {
-                headers.push((h.name.clone(), render_template(&h.value, &vars, token)));
+                headers.push((
+                    h.name.clone(),
+                    render_template_with_gen(&h.value, &vars, &mut next_token),
+                ));
             }
             let summary = if vars.is_empty() {
                 format!("{} {} -> trap {}", req.method, canonical_path, trap.raw.id)
@@ -777,6 +804,202 @@ impl CanarySigner {
         self.extract_from_request_with_ts_and_prefix(req, CANARY_PREFIX)
     }
 
+    /// Issue a zero-tell, per-emit randomly salted encrypted RFC 4122 UUID v4 bound to `entity_hash & CANARY_ENTITY_MASK_48`.
+    /// Every call returns a cryptographically distinct UUID v4 with zero recognizable prefix (`nw_`),
+    /// yet verifies back to the exact same entity in O(1) with < 1e-10 false positive rate.
+    pub fn issue_stealth_uuid(&self, entity_hash: u64) -> String {
+        let bytes = self.encrypt_stealth_16(entity_hash);
+        format_uuid_v4(&bytes)
+    }
+
+    /// Issue a zero-tell, per-emit salted encrypted 32-char lowercase hex token (ideal for `ETag: "<hex>"`).
+    pub fn issue_stealth_hex(&self, entity_hash: u64) -> String {
+        let bytes = self.encrypt_stealth_16(entity_hash);
+        format_hex_16(&bytes)
+    }
+
+    fn encrypt_stealth_16(&self, entity_hash: u64) -> [u8; 16] {
+        static SALT_COUNTER: AtomicUsize = AtomicUsize::new(1);
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entity_48 = entity_hash & CANARY_ENTITY_MASK_48;
+        let ts_24 = now_secs & 0x00ff_ffff;
+        let u = uuid::Uuid::new_v4();
+        let ub = u.as_bytes();
+        let c = SALT_COUNTER.fetch_add(1, Ordering::Relaxed) as u16;
+        let salt_16 = (u16::from_be_bytes([ub[0], ub[1]]) ^ c) as u64;
+
+        let mac_34 = self.stealth_mac_34(entity_48, ts_24, salt_16);
+        let mut l = (entity_48 << 13) | ((ts_24 >> 11) & 0x1fff);
+        let mut r = ((ts_24 & 0x7ff) << 50) | (salt_16 << 34) | mac_34;
+        for round in 0u8..4 {
+            let f = self.feistel_f(round, r);
+            let next_l = r;
+            let next_r = (l ^ f) & FEISTEL_MASK_61;
+            l = next_l;
+            r = next_r;
+        }
+        let bits: u128 = ((l as u128) << 61) | (r as u128);
+        pack_122_into_uuid_v4(bits)
+    }
+
+    fn decrypt_stealth_16(&self, bytes: &[u8; 16]) -> Option<(u64, u64)> {
+        // Fast RFC 4122 v4 version + variant bit gate before running Feistel
+        if (bytes[6] & 0xf0) != 0x40 || (bytes[8] & 0xc0) != 0x80 {
+            return None;
+        }
+        let bits = unpack_uuid_v4_122(bytes);
+        let mut l = ((bits >> 61) as u64) & FEISTEL_MASK_61;
+        let mut r = (bits as u64) & FEISTEL_MASK_61;
+        for round in (0u8..4).rev() {
+            let f = self.feistel_f(round, l);
+            let prev_r = l;
+            let prev_l = (r ^ f) & FEISTEL_MASK_61;
+            l = prev_l;
+            r = prev_r;
+        }
+        let entity_48 = l >> 13;
+        let ts_24 = ((l & 0x1fff) << 11) | (r >> 50);
+        let salt_16 = (r >> 34) & 0xffff;
+        let got_mac = r & STEALTH_MAC_MASK_34;
+        let expected_mac = self.stealth_mac_34(entity_48, ts_24, salt_16);
+        if got_mac != expected_mac {
+            return None;
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let now_mod = now_secs & 0x00ff_ffff;
+        let delta = (now_mod + 0x0100_0000 - ts_24) & 0x00ff_ffff;
+        if delta > CANARY_TTL_SECS {
+            return None;
+        }
+        let issued_ts = now_secs.saturating_sub(delta);
+        Some((entity_48, issued_ts))
+    }
+
+    fn stealth_mac_34(&self, entity_48: u64, ts_24: u64, salt_16: u64) -> u64 {
+        let mut buf = [0u8; 11];
+        let eb = entity_48.to_be_bytes();
+        buf[0..6].copy_from_slice(&eb[2..8]);
+        let tb = ts_24.to_be_bytes();
+        buf[6..9].copy_from_slice(&tb[5..8]);
+        let sb = (salt_16 as u16).to_be_bytes();
+        buf[9..11].copy_from_slice(&sb);
+        xxh3_64_with_secret(&buf, &self.secret) & STEALTH_MAC_MASK_34
+    }
+
+    fn feistel_f(&self, round: u8, half: u64) -> u64 {
+        let mut buf = [0u8; 9];
+        buf[0] = round;
+        buf[1..9].copy_from_slice(&half.to_be_bytes());
+        xxh3_64_with_secret(&buf, &self.secret) & FEISTEL_MASK_61
+    }
+
+    /// Verify a zero-tell stealth UUID v4 token and return `(entity_hash_48, issued_unix_secs)`.
+    pub fn verify_stealth_uuid(&self, token: &str) -> Option<(u64, u64)> {
+        let bytes = parse_uuid_v4_bytes(token)?;
+        self.decrypt_stealth_16(&bytes)
+    }
+
+    /// Verify a zero-tell stealth 32-char lowercase hex token (e.g. from `If-None-Match` ETag).
+    pub fn verify_stealth_hex(&self, token: &str) -> Option<(u64, u64)> {
+        let bytes = parse_hex_16_bytes(token)?;
+        self.decrypt_stealth_16(&bytes)
+    }
+
+    /// Fast O(N) scan checking legacy `prefix`/`nw_` tokens, and when `scan_stealth == true`,
+    /// also verifying zero-tell salted UUID v4 tokens and passive `If-None-Match` ETag hex tokens.
+    pub fn extract_from_request_with_stealth(
+        &self,
+        req: &RequestContext,
+        prefix: &str,
+        scan_stealth: bool,
+    ) -> Option<(u64, u64, String)> {
+        if let Some(hit) = self.extract_from_request_with_ts_and_prefix(req, prefix) {
+            return Some(hit);
+        }
+        if !scan_stealth {
+            return None;
+        }
+        // 1. Passive ETag / If-None-Match 32-char hex tracking
+        if let Some(inm) = req.header("if-none-match") {
+            if let Some(hit) = self.scan_etag_hex_in_str(inm) {
+                return Some(hit);
+            }
+        }
+        // 2. Fast O(N) RFC 4122 UUID v4 scan across URI, headers, and first 64KB of body
+        if let Some(hit) = self.scan_stealth_uuid_in_str(&req.raw_uri) {
+            return Some(hit);
+        }
+        for (_, v) in &req.headers {
+            if let Some(hit) = self.scan_stealth_uuid_in_str(v) {
+                return Some(hit);
+            }
+        }
+        if !req.body.is_empty() {
+            let slice = &req.body[..req.body.len().min(65_536)];
+            let body_str = String::from_utf8_lossy(slice);
+            if let Some(hit) = self.scan_stealth_uuid_in_str(&body_str) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    fn scan_etag_hex_in_str(&self, s: &str) -> Option<(u64, u64, String)> {
+        for part in s.split(',') {
+            let trimmed = part.trim();
+            let stripped = trimmed
+                .strip_prefix("W/")
+                .or_else(|| trimmed.strip_prefix("w/"))
+                .unwrap_or(trimmed)
+                .trim()
+                .trim_matches('"');
+            if stripped.len() == 32 {
+                if let Some((eh, ts)) = self.verify_stealth_hex(stripped) {
+                    return Some((eh, ts, stripped.to_string()));
+                }
+            } else if stripped.len() == 36 {
+                if let Some((eh, ts)) = self.verify_stealth_uuid(stripped) {
+                    return Some((eh, ts, stripped.to_string()));
+                }
+            }
+        }
+        None
+    }
+
+    fn scan_stealth_uuid_in_str(&self, haystack: &str) -> Option<(u64, u64, String)> {
+        let bytes = haystack.as_bytes();
+        if bytes.len() < 36 {
+            return None;
+        }
+        let mut i = 0;
+        let last = bytes.len() - 36;
+        while i <= last {
+            if bytes[i + 8] == b'-'
+                && bytes[i + 13] == b'-'
+                && bytes[i + 14] == b'4'
+                && bytes[i + 18] == b'-'
+                && matches!(bytes[i + 19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
+                && bytes[i + 23] == b'-'
+            {
+                if let Ok(cand) = std::str::from_utf8(&bytes[i..i + 36]) {
+                    if let Some((eh, ts)) = self.verify_stealth_uuid(cand) {
+                        return Some((eh, ts, cand.to_string()));
+                    }
+                }
+                i += 36;
+                continue;
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// Fast O(N) scan checking both `prefix` and default `CANARY_PREFIX`.
     pub fn extract_from_request_with_ts_and_prefix(
         &self,
@@ -1061,6 +1284,16 @@ fn build_context_aware_sinkhole_json(
 /// Evaluate lightweight Yarx-compatible template expressions:
 /// `{{var}}`, `{{token}}`, `{{rand_hex}}`, `{{md5(var)}}`, `{{b64(var)}}`, `{{mul(a,b)}}`, `{{add(a,b)}}`, `{{substr(v,s,l)}}`.
 pub fn render_template(tpl: &str, vars: &HashMap<String, String>, token: &str) -> String {
+    render_template_with_gen(tpl, vars, || token.to_string())
+}
+
+/// Evaluate template expressions where each `{{token}}` / `{{rand_hex}}` evaluation invokes `next_token()`,
+/// allowing zero-tell stealth mode to emit distinct salted UUID v4 tokens at every slot in one response.
+pub fn render_template_with_gen(
+    tpl: &str,
+    vars: &HashMap<String, String>,
+    mut next_token: impl FnMut() -> String,
+) -> String {
     if !tpl.contains("{{") {
         return tpl.to_string();
     }
@@ -1071,7 +1304,8 @@ pub fn render_template(tpl: &str, vars: &HashMap<String, String>, token: &str) -
         let after = &rest[start + 2..];
         if let Some(end) = after.find("}}") {
             let expr = after[..end].trim();
-            out.push_str(&eval_template_expr(expr, vars, token));
+            let tok = next_token();
+            out.push_str(&eval_template_expr(expr, vars, &tok));
             rest = &after[end + 2..];
         } else {
             out.push_str("{{");
@@ -1145,44 +1379,66 @@ fn resolve_arg(arg: &str, vars: &HashMap<String, String>, token: &str) -> String
     a.to_string()
 }
 
+/// Detect strictly classic fingerprint / vulnerability scanners (EHole, ObserverWard, WhatWeb,
+/// Wappalyzer, Nuclei, Xray, Fscan, Nikto, FFUF, Gobuster, etc.) — distinct from headless/AI browsers
+/// and LLM pentest agents using normal UAs or `curl`/`python`.
+pub fn is_classic_fingerprint_scanner_ua(req: &RequestContext) -> bool {
+    let ua = req.header("user-agent").unwrap_or("");
+    if ua.is_empty() {
+        return false;
+    }
+    let l = ua.to_ascii_lowercase();
+    // Distinguish ProjectDiscovery `httpx` scanner from Python's `python-httpx` HTTP library
+    if (l.starts_with("httpx") || l.contains("httpx -") || l.contains("projectdiscovery"))
+        && !l.contains("python-httpx")
+    {
+        return true;
+    }
+    const CLASSIC_SCANNERS: &[&str] = &[
+        "ehole",
+        "observer_ward",
+        "observerward",
+        "whatweb",
+        "wappalyzer",
+        "tidefinger",
+        "nuclei",
+        "xray",
+        "afrog",
+        "fscan",
+        "goby",
+        "sqlmap",
+        "nikto",
+        "dirsearch",
+        "ffuf",
+        "gobuster",
+        "feroxbuster",
+        "acunetix",
+        "nessus",
+        "masscan",
+        "zgrab",
+        "nmap",
+        "wpscan",
+    ];
+    CLASSIC_SCANNERS.iter().any(|sig| l.contains(sig))
+}
+
 /// Detect whether a request comes from a fingerprint / vulnerability scanner or automation tool
 /// (distinct from normal browsers & clean business API clients).
 pub fn is_recon_or_scanner_ua(req: &RequestContext) -> bool {
+    if is_classic_fingerprint_scanner_ua(req) {
+        return true;
+    }
     let ua = req.header("user-agent").unwrap_or("");
     if !ua.is_empty() {
         let l = ua.to_ascii_lowercase();
-        const RECON_UAS: &[&str] = &[
-            "httpx",
-            "ehole",
-            "observer_ward",
-            "observerward",
-            "whatweb",
-            "wappalyzer",
-            "tidefinger",
-            "nuclei",
-            "xray",
-            "afrog",
-            "fscan",
-            "goby",
-            "sqlmap",
-            "nikto",
-            "dirsearch",
-            "ffuf",
-            "gobuster",
-            "feroxbuster",
-            "acunetix",
-            "nessus",
-            "masscan",
-            "zgrab",
-            "nmap",
-            "wpscan",
+        const HEADLESS_UAS: &[&str] = &[
             "headlesschrome",
             "playwright",
             "puppeteer",
             "browser-use",
             "stagehand",
         ];
-        if RECON_UAS.iter().any(|sig| l.contains(sig)) {
+        if HEADLESS_UAS.iter().any(|sig| l.contains(sig)) {
             return true;
         }
         // Spoofed modern Chrome lacking all browser coherence headers
@@ -1196,6 +1452,113 @@ pub fn is_recon_or_scanner_ua(req: &RequestContext) -> bool {
         }
     }
     false
+}
+
+fn pack_122_into_uuid_v4(bits: u128) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[0] = ((bits >> 114) & 0xff) as u8;
+    b[1] = ((bits >> 106) & 0xff) as u8;
+    b[2] = ((bits >> 98) & 0xff) as u8;
+    b[3] = ((bits >> 90) & 0xff) as u8;
+    b[4] = ((bits >> 82) & 0xff) as u8;
+    b[5] = ((bits >> 74) & 0xff) as u8;
+    b[6] = 0x40 | (((bits >> 70) & 0x0f) as u8);
+    b[7] = ((bits >> 62) & 0xff) as u8;
+    b[8] = 0x80 | (((bits >> 56) & 0x3f) as u8);
+    b[9] = ((bits >> 48) & 0xff) as u8;
+    b[10] = ((bits >> 40) & 0xff) as u8;
+    b[11] = ((bits >> 32) & 0xff) as u8;
+    b[12] = ((bits >> 24) & 0xff) as u8;
+    b[13] = ((bits >> 16) & 0xff) as u8;
+    b[14] = ((bits >> 8) & 0xff) as u8;
+    b[15] = (bits & 0xff) as u8;
+    b
+}
+
+fn unpack_uuid_v4_122(b: &[u8; 16]) -> u128 {
+    ((b[0] as u128) << 114)
+        | ((b[1] as u128) << 106)
+        | ((b[2] as u128) << 98)
+        | ((b[3] as u128) << 90)
+        | ((b[4] as u128) << 82)
+        | ((b[5] as u128) << 74)
+        | (((b[6] & 0x0f) as u128) << 70)
+        | ((b[7] as u128) << 62)
+        | (((b[8] & 0x3f) as u128) << 56)
+        | ((b[9] as u128) << 48)
+        | ((b[10] as u128) << 40)
+        | ((b[11] as u128) << 32)
+        | ((b[12] as u128) << 24)
+        | ((b[13] as u128) << 16)
+        | ((b[14] as u128) << 8)
+        | (b[15] as u128)
+}
+
+fn format_uuid_v4(b: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn format_hex_16(b: &[u8; 16]) -> String {
+    let mut s = String::with_capacity(32);
+    for byte in b {
+        s.push_str(&format!("{byte:02x}"));
+    }
+    s
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex_16_bytes(s: &str) -> Option<[u8; 16]> {
+    let b = s.as_bytes();
+    if b.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        let hi = hex_nibble(b[i * 2])?;
+        let lo = hex_nibble(b[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn parse_uuid_v4_bytes(s: &str) -> Option<[u8; 16]> {
+    let b = s.as_bytes();
+    if b.len() != 36
+        || b[8] != b'-'
+        || b[13] != b'-'
+        || b[18] != b'-'
+        || b[23] != b'-'
+    {
+        return None;
+    }
+    let mut hex = [0u8; 32];
+    let mut j = 0;
+    for (idx, &ch) in b.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            continue;
+        }
+        hex[j] = ch;
+        j += 1;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        let hi = hex_nibble(hex[i * 2])?;
+        let lo = hex_nibble(hex[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
 }
 
 /// Pure-Rust RFC 1321 MD5 implementation (zero extra crate dependency).
@@ -1469,6 +1832,7 @@ pub fn import_yarx_pocs_to_toml(pocs_dir: &Path) -> Result<(String, YarxImportSt
                 headers: Vec::new(),
                 tarpit_ms: 800,
                 action: "sinkhole".into(),
+                scanner_only: false,
                 body,
             });
             converted_any = true;
@@ -1792,5 +2156,62 @@ mod tests {
                 toml::from_str(&toml_out).expect("generated traps TOML must parse cleanly");
             assert_eq!(parsed.traps.len(), stats.traps_generated);
         }
+    }
+
+    #[test]
+    fn test_zero_tell_stealth_uuid_and_etag_canary() {
+        let signer = CanarySigner::with_seed("stealth-feistel-secret");
+        let entity: u64 = 0xaabb_1122_3344_5566;
+        let expected_48 = entity & CANARY_ENTITY_MASK_48;
+
+        let u1 = signer.issue_stealth_uuid(entity);
+        let u2 = signer.issue_stealth_uuid(entity);
+        let hex_etag = signer.issue_stealth_hex(entity);
+
+        // Must look like authentic RFC 4122 UUID v4 with zero `nw_` prefix and distinct salted outputs!
+        assert_eq!(u1.len(), 36);
+        assert_eq!(u2.len(), 36);
+        assert_ne!(u1, u2, "Per-emit salt must produce distinct UUIDs for the same entity");
+        assert!(!u1.contains("nw_"));
+        assert_eq!(u1.as_bytes()[14], b'4');
+        assert!(matches!(u1.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+
+        assert_eq!(signer.verify_stealth_uuid(&u1).map(|(h, _)| h), Some(expected_48));
+        assert_eq!(signer.verify_stealth_uuid(&u2).map(|(h, _)| h), Some(expected_48));
+        assert_eq!(hex_etag.len(), 32);
+        assert_eq!(signer.verify_stealth_hex(&hex_etag).map(|(h, _)| h), Some(expected_48));
+
+        // Arbitrary random UUID v4 must NOT verify (1 in 17 billion FP rate)
+        for _ in 0..64 {
+            let rand_u = uuid::Uuid::new_v4().to_string();
+            assert_eq!(signer.verify_stealth_uuid(&rand_u), None);
+        }
+
+        // Single-bit tamper must be rejected
+        let mut tampered = u1.clone().into_bytes();
+        tampered[0] = if tampered[0] == b'a' { b'b' } else { b'a' };
+        let tampered_str = String::from_utf8(tampered).unwrap();
+        assert_eq!(signer.verify_stealth_uuid(&tampered_str), None);
+
+        // Passive If-None-Match ETag extraction across requests
+        let mut hm = HashMap::new();
+        hm.insert("if-none-match".into(), format!("\"{hex_etag}\""));
+        let req = RequestContext {
+            request_id: "r-etag".into(),
+            client_ip: "203.0.113.77".into(),
+            method: "GET".into(),
+            raw_uri: "/api/orders".into(),
+            path: "/api/orders".into(),
+            query: String::new(),
+            version: "HTTP/1.1".into(),
+            headers: vec![("if-none-match".into(), format!("\"{hex_etag}\""))],
+            header_map: hm,
+            body: Vec::new(),
+            route_name: "default".into(),
+            upstream: "http://127.0.0.1:3000".into(),
+            ja4: None,
+        };
+        let extracted = signer.extract_from_request_with_stealth(&req, CANARY_PREFIX, true);
+        assert_eq!(extracted.map(|(h, _, _)| h), Some(expected_48));
     }
 }

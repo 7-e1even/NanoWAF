@@ -3,11 +3,13 @@ import { useSearch } from '@tanstack/react-router'
 import {
   Bot,
   Crosshair,
+  EyeOff,
   FlaskConical,
   Pencil,
   Plus,
   Radar,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   Trash2,
@@ -17,7 +19,9 @@ import type {
   AgentUaSigDef,
   LureDef,
   RuleBundleDetail,
+  StealthAntiAiConfig,
   TrapDef,
+  UpstreamMirrorSummary,
 } from '@/types/api'
 import { api } from '@/lib/api'
 import { tr, useI18n } from '@/lib/i18n'
@@ -103,6 +107,10 @@ export function DeceptionHubPage() {
 
   const [tab, setTab] = useState<HoneypotTab>(search.tab ?? 'traps')
   const [bundle, setBundle] = useState<RuleBundleDetail | null>(null)
+  const [stealth, setStealth] = useState<StealthAntiAiConfig | null>(null)
+  const [mirror, setMirror] = useState<UpstreamMirrorSummary | null>(null)
+  const [savingStealth, setSavingStealth] = useState(false)
+  const [resettingMirror, setResettingMirror] = useState(false)
   const [query, setQuery] = useState('')
   const [reloading, setReloading] = useState(false)
 
@@ -140,9 +148,66 @@ export function DeceptionHubPage() {
     }
   }, [setRuleBundle])
 
+  const loadStealth = useCallback(async () => {
+    try {
+      const res = await api.getStealthPolicy()
+      setStealth(res.stealth)
+      setMirror(res.mirror)
+    } catch {
+      // Non-fatal if older backend version
+    }
+  }, [])
+
   useEffect(() => {
     loadBundle()
-  }, [loadBundle])
+    loadStealth()
+  }, [loadBundle, loadStealth])
+
+  const handlePatchStealth = async (
+    patch: Partial<StealthAntiAiConfig>,
+    successMsg: string
+  ) => {
+    const prev = stealth
+    if (prev) setStealth({ ...prev, ...patch })
+    setSavingStealth(true)
+    try {
+      const res = await api.updateStealthPolicy(patch)
+      setStealth(res.stealth)
+      setMirror(res.mirror)
+      toast.success(successMsg)
+    } catch (err) {
+      if (prev) setStealth(prev)
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to update stealth settings', '更新隐身反制配置失败')
+      )
+    } finally {
+      setSavingStealth(false)
+    }
+  }
+
+  const handleResetMirror = async () => {
+    setResettingMirror(true)
+    try {
+      const res = await api.resetStealthMirror()
+      setMirror(res.mirror)
+      toast.success(
+        t(
+          'Cleared learned upstream mirror templates',
+          '已重置被动学习的上游响应画像'
+        )
+      )
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to reset mirror', '重置上游画像失败')
+      )
+    } finally {
+      setResettingMirror(false)
+    }
+  }
 
   const handleReload = async () => {
     setReloading(true)
@@ -333,19 +398,28 @@ export function DeceptionHubPage() {
         <PageHeader
           title={t('Deception', '蜜罐反制')}
           badge={
-            <Badge
-              variant={
-                bundle?.summary.fingerprint_chaos_enabled
-                  ? 'default'
-                  : 'secondary'
-              }
-              className='rounded-full px-2.5 py-0.5 text-xs font-normal'
-            >
-              {t('Fingerprint Poisoning', '指纹伪装')}{' '}
-              {bundle?.summary.fingerprint_chaos_enabled
-                ? t('On', '已开启')
-                : t('Off', '已关闭')}
-            </Badge>
+            <div className='flex flex-wrap items-center gap-1.5'>
+              <Badge
+                variant={stealth?.enabled ? 'default' : 'secondary'}
+                className='rounded-full px-2.5 py-0.5 text-xs font-normal'
+              >
+                {t('AI Stealth', 'AI 无感隐身')}{' '}
+                {stealth?.enabled ? t('On', '已开启') : t('Off', '已关闭')}
+              </Badge>
+              <Badge
+                variant={
+                  bundle?.summary.fingerprint_chaos_enabled
+                    ? 'outline'
+                    : 'secondary'
+                }
+                className='rounded-full px-2.5 py-0.5 text-xs font-normal'
+              >
+                {t('Fingerprint Poisoning', '指纹伪装')}{' '}
+                {bundle?.summary.fingerprint_chaos_enabled
+                  ? t('On', '已开启')
+                  : t('Off', '已关闭')}
+              </Badge>
+            </div>
           }
           description={t(
             'Detect vulnerability scanners and AI agents, deploy decoy traps and lures, and divert attackers into a sinkhole.',
@@ -393,6 +467,177 @@ export function DeceptionHubPage() {
             )
           }
         />
+
+        {stealth && (
+          <div className='rounded-xl border border-border/70 bg-card p-4 shadow-xs space-y-3.5'>
+            <div className='flex flex-wrap items-center justify-between gap-3'>
+              <div className='flex items-start gap-2.5'>
+                <div
+                  className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border ${
+                    stealth.enabled
+                      ? 'border-primary/30 bg-primary/10 text-primary'
+                      : 'border-border bg-muted/50 text-muted-foreground'
+                  }`}
+                >
+                  <EyeOff className='size-4' />
+                </div>
+                <div className='space-y-0.5'>
+                  <div className='flex flex-wrap items-center gap-2'>
+                    <span className='text-sm font-semibold'>
+                      {t('Stealth Anti-AI Pentest Mode', 'AI 无感反渗透模式')}
+                    </span>
+                    <Badge
+                      variant={stealth.enabled ? 'default' : 'secondary'}
+                      className='h-5 rounded-full px-2 text-[11px] font-normal'
+                    >
+                      {stealth.enabled
+                        ? t('Stealth Active', '隐身生效中')
+                        : t('Standard Mode', '标准模式')}
+                    </Badge>
+                    {mirror && (
+                      <span className='inline-flex items-center gap-1 rounded-full border border-border/70 bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground'>
+                        {mirror.sites_learned > 0
+                          ? t(
+                              `Upstream mirror: ${mirror.sites_learned} site(s) · ${mirror.routes_learned} route(s) · ${mirror.templates_404} 404 tpl`,
+                              `已学习上游画像: ${mirror.sites_learned} 站点 · ${mirror.routes_learned} 路由 · ${mirror.templates_404} 套 404`
+                            )
+                          : t(
+                              'Upstream mirror: passively learns on normal traffic',
+                              '上游画像: 正常流量经过后自动被动学习'
+                            )}
+                      </span>
+                    )}
+                    {mirror && mirror.sites_learned > 0 && (
+                      <Button
+                        variant='ghost'
+                        size='sm'
+                        className='h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground'
+                        disabled={resettingMirror}
+                        onClick={handleResetMirror}
+                        title={t(
+                          'Reset learned upstream templates',
+                          '清空已学习的上游响应画像'
+                        )}
+                      >
+                        <RotateCcw
+                          className={`size-3 ${resettingMirror ? 'animate-spin' : ''}`}
+                        />
+                        {t('Reset', '重置')}
+                      </Button>
+                    )}
+                  </div>
+                  <p className='text-xs text-muted-foreground'>
+                    {t(
+                      'Eliminates WAF headers, 403/429 feedback oracles, nw_ token giveaways, and multi-stack honeypot tells so frontier LLM pentest agents cannot detect WAF intervention.',
+                      '抹除 WAF 响应头、403/429 拦截预言机、nw_ 追踪痕迹与多技术栈蜜罐破绽，让强 AI 自动化渗透难以察觉 WAF 介入。'
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              <div className='flex items-center gap-2.5'>
+                <span className='text-xs font-medium text-muted-foreground'>
+                  {stealth.enabled
+                    ? t('Enabled', '已开启')
+                    : t('Disabled', '已关闭')}
+                </span>
+                <Switch
+                  checked={stealth.enabled}
+                  disabled={savingStealth}
+                  onCheckedChange={(v) =>
+                    handlePatchStealth(
+                      { enabled: v },
+                      v
+                        ? t(
+                            'Stealth Anti-AI Pentest mode enabled',
+                            '已开启 AI 无感反渗透模式'
+                          )
+                        : t(
+                            'Stealth Anti-AI Pentest mode disabled',
+                            '已关闭 AI 无感反渗透模式'
+                          )
+                    )
+                  }
+                />
+              </div>
+            </div>
+
+            <div
+              className={`grid gap-2.5 pt-1 sm:grid-cols-2 lg:grid-cols-5 ${
+                stealth.enabled ? '' : 'opacity-65'
+              }`}
+            >
+              {(
+                [
+                  {
+                    key: 'silent_business_null' as const,
+                    title: t('Silent Business-Null', '假阴性静默拦截'),
+                    desc: t(
+                      'Return upstream-mirrored empty 200 / 400 + jitter instead of 403/429',
+                      '注入/越权返上游同构空结果或 400 + 自然抖动，消除 403 反馈'
+                    ),
+                  },
+                  {
+                    key: 'mirror_sinkhole' as const,
+                    title: t('Isomorphic Sinkhole', '同构黑洞 & 真 404'),
+                    desc: t(
+                      'Unknown probe paths return real 404; known routes return stateful JSON',
+                      '未知随机探针路径返上游真 404，已知路由返同构微状态 JSON'
+                    ),
+                  },
+                  {
+                    key: 'stealth_canary' as const,
+                    title: t('Zero-Tell UUID & ETag', '无痕金丝雀 & ETag'),
+                    desc: t(
+                      'Salted encrypted UUID v4 & passive ETag tracking without nw_ prefix',
+                      '加盐加密 UUID v4 与被动 ETag 跨 IP 追踪，告别 nw_ 前缀'
+                    ),
+                  },
+                  {
+                    key: 'chaos_scanners_only' as const,
+                    title: t('Chaos Scanners Only', 'Chaos 仅限传统扫描器'),
+                    desc: t(
+                      'Multi-stack headers & cross-stack traps fire only for Nuclei/EHole/etc.',
+                      '多栈混乱头与跨栈陷阱只针对 Nuclei/EHole 等扫描器下发'
+                    ),
+                  },
+                  {
+                    key: 'detect_differential_probes' as const,
+                    title: t('Differential Probe Trap', '低频差分探针捕获'),
+                    desc: t(
+                      'Catch paired quote/boolean/encoding probes and isolate silently',
+                      '静默识别同参数引号/布尔对/编码试探并无感转入隔离'
+                    ),
+                  },
+                ] as const
+              ).map((item) => (
+                <div
+                  key={item.key}
+                  className='flex items-start justify-between gap-2 rounded-lg border border-border/60 bg-muted/20 p-2.5'
+                >
+                  <div className='min-w-0 space-y-0.5'>
+                    <div className='truncate text-xs font-medium'>
+                      {item.title}
+                    </div>
+                    <div className='text-[11px] leading-snug text-muted-foreground'>
+                      {item.desc}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={stealth[item.key]}
+                    disabled={savingStealth}
+                    onCheckedChange={(v) =>
+                      handlePatchStealth(
+                        { [item.key]: v },
+                        `${item.title} ${v ? t('enabled', '已开启') : t('disabled', '已关闭')}`
+                      )
+                    }
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         <Tabs
           value={tab}
@@ -523,8 +768,16 @@ export function DeceptionHubPage() {
                           />
                         </TableCell>
                         <TableCell className='max-w-[220px] whitespace-normal'>
-                          <div className='text-sm font-medium'>
-                            {trap.name || trap.id}
+                          <div className='flex flex-wrap items-center gap-1.5 text-sm font-medium'>
+                            <span>{trap.name || trap.id}</span>
+                            {trap.scanner_only && (
+                              <Badge
+                                variant='outline'
+                                className='h-4 rounded px-1 text-[10px] font-normal text-muted-foreground'
+                              >
+                                {t('Scanners Only', '仅扫描器')}
+                              </Badge>
+                            )}
                           </div>
                           <div className='font-mono text-xs text-muted-foreground'>
                             {trap.id}

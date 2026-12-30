@@ -49,6 +49,8 @@ import type {
   SitesListResponse,
   SlaveNodeStatus,
   SslCertConfig,
+  StealthAntiAiConfig,
+  StealthPolicyResponse,
   StorageConfig,
   StorageStats,
   StreamListenerStatus,
@@ -444,6 +446,23 @@ export const api = {
   clearAllBans: () =>
     request<{ ok: boolean; cleared_quarantines: number; cleared_cc_bans: number }>(
       '/api/bans/clear',
+      { method: 'POST' }
+    ),
+
+  // --- Stealth Anti-AI Pentest Policy & Passive Upstream Mirror ---
+  getStealthPolicy: () => request<StealthPolicyResponse>('/api/stealth/policy'),
+  updateStealthPolicy: (patch: Partial<StealthAntiAiConfig>) =>
+    request<{
+      ok: boolean
+      stealth: StealthAntiAiConfig
+      mirror: StealthPolicyResponse['mirror']
+    }>('/api/stealth/policy', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  resetStealthMirror: () =>
+    request<{ ok: boolean; mirror: StealthPolicyResponse['mirror'] }>(
+      '/api/stealth/mirror/reset',
       { method: 'POST' }
     ),
 

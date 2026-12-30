@@ -14,10 +14,11 @@ use crate::config::{
     CustomErrorPagesConfig, CustomRule, DnsProviderConfig, GlobalSsoConfig, GuardMode,
     IpFeedGroup, IpListEntry, Ja4BlacklistEntry, L1WebConfig, L2AgentConfig, NanoScoreConfig,
     PolicyModulesConfig, ReportSchedule, ResponseGuardConfig, RouteConfig, RuleCondition,
-    RuleSubscription, SchemaConfig, SiteGroup, SiteType, StorageConfig, StreamRouteConfig,
-    TamperBaseline,
+    RuleSubscription, SchemaConfig, SiteGroup, SiteType, StealthAntiAiConfig, StorageConfig,
+    StreamRouteConfig, TamperBaseline,
 };
 use crate::deception::{LureDef, TrapDef};
+use crate::mirror::UpstreamMirrorSummary;
 use crate::pipeline::{ListenerStatus, NanoWafCore};
 use crate::proxy::upstream::UpstreamHealthStatus;
 use crate::proxy::vip::{
@@ -193,6 +194,12 @@ pub fn build_admin_router(core: Arc<NanoWafCore>) -> Router {
         .route("/api/bans/clear", post(clear_quarantine_handler))
         .route("/api/bans/unban-and-allow", post(unban_and_allow_handler))
         .route("/api/bans/{id}", delete(unban_entry_handler))
+        // Stealth Anti-AI Pentest Policy & Passive Upstream Mirror Status
+        .route(
+            "/api/stealth/policy",
+            get(get_stealth_policy_handler).put(update_stealth_policy_handler),
+        )
+        .route("/api/stealth/mirror/reset", post(reset_stealth_mirror_handler))
         // Protections: Policy Modules, Custom Rules, IP Lists, CC Rules
         .route(
             "/api/policy/modules",
@@ -2684,6 +2691,89 @@ async fn update_ban_policy_handler(
     }))
 }
 
+#[derive(Serialize)]
+struct StealthPolicyResponse {
+    stealth: StealthAntiAiConfig,
+    mirror: UpstreamMirrorSummary,
+}
+
+async fn get_stealth_policy_handler(State(state): State<AdminState>) -> Json<StealthPolicyResponse> {
+    let cfg = state.core.get_config();
+    Json(StealthPolicyResponse {
+        stealth: cfg.stealth,
+        mirror: state.core.mirror.snapshot_summary(),
+    })
+}
+
+#[derive(Deserialize, Default)]
+struct UpdateStealthPolicyRequest {
+    enabled: Option<bool>,
+    silent_business_null: Option<bool>,
+    mirror_sinkhole: Option<bool>,
+    stealth_canary: Option<bool>,
+    chaos_scanners_only: Option<bool>,
+    detect_differential_probes: Option<bool>,
+    edge_path_prefix: Option<String>,
+    cookie_prefix: Option<String>,
+}
+
+async fn update_stealth_policy_handler(
+    State(state): State<AdminState>,
+    Json(body): Json<UpdateStealthPolicyRequest>,
+) -> impl IntoResponse {
+    state.core.update_config(|cfg| {
+        if let Some(v) = body.enabled {
+            cfg.stealth.enabled = v;
+        }
+        if let Some(v) = body.silent_business_null {
+            cfg.stealth.silent_business_null = v;
+        }
+        if let Some(v) = body.mirror_sinkhole {
+            cfg.stealth.mirror_sinkhole = v;
+        }
+        if let Some(v) = body.stealth_canary {
+            cfg.stealth.stealth_canary = v;
+        }
+        if let Some(v) = body.chaos_scanners_only {
+            cfg.stealth.chaos_scanners_only = v;
+        }
+        if let Some(v) = body.detect_differential_probes {
+            cfg.stealth.detect_differential_probes = v;
+        }
+        if let Some(ref p) = body.edge_path_prefix {
+            let trimmed = p.trim().trim_end_matches('/');
+            if trimmed.starts_with('/') && !trimmed.contains("..") && trimmed.len() <= 32 {
+                cfg.stealth.edge_path_prefix = trimmed.to_string();
+            }
+        }
+        if let Some(ref c) = body.cookie_prefix {
+            let trimmed = c.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 16
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                cfg.stealth.cookie_prefix = trimmed.to_string();
+            }
+        }
+    });
+    let cfg = state.core.get_config();
+    Json(json!({
+        "ok": true,
+        "stealth": cfg.stealth,
+        "mirror": state.core.mirror.snapshot_summary(),
+    }))
+}
+
+async fn reset_stealth_mirror_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    state.core.mirror.clear();
+    Json(json!({
+        "ok": true,
+        "mirror": state.core.mirror.snapshot_summary(),
+    }))
+}
+
 async fn unban_entry_handler(
     State(state): State<AdminState>,
     Path(id): Path<String>,
@@ -3717,6 +3807,7 @@ struct SystemSettingsResponse {
     response_guard: ResponseGuardConfig,
     l1_web: L1WebConfig,
     l2_agent: L2AgentConfig,
+    stealth: StealthAntiAiConfig,
 }
 
 async fn get_system_settings_handler(
@@ -3753,6 +3844,7 @@ async fn get_system_settings_handler(
         response_guard: cfg.response_guard,
         l1_web: cfg.l1_web,
         l2_agent: cfg.l2_agent,
+        stealth: cfg.stealth,
     })
 }
 
@@ -3809,6 +3901,7 @@ struct SystemSettingsPatch {
     response_guard: Option<Value>,
     l1_web: Option<Value>,
     l2_agent: Option<Value>,
+    stealth: Option<Value>,
 }
 
 fn merge_struct_patch<T: Serialize + serde::de::DeserializeOwned>(
@@ -3919,6 +4012,21 @@ async fn update_system_settings_handler(
         None => None,
     };
 
+    let next_stealth = match patch.stealth {
+        Some(ref v) => match merge_struct_patch(&current.stealth, v) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(
+                        json!({ "ok": false, "error": format!("Invalid stealth settings: {e}") }),
+                    ),
+                );
+            }
+        },
+        None => None,
+    };
+
     state.core.update_config(|cfg| {
         if let Some(srv) = patch.server {
             if let Some(v) = srv.proxy_listen {
@@ -4020,6 +4128,9 @@ async fn update_system_settings_handler(
         }
         if let Some(l2) = next_l2_agent {
             cfg.l2_agent = l2;
+        }
+        if let Some(st) = next_stealth {
+            cfg.stealth = st;
         }
     });
 

@@ -1258,6 +1258,7 @@ mod tests {
                 content_type: "application/json".into(),
                 tarpit_ms: 250,
                 action: "sinkhole".into(),
+                scanner_only: false,
                 body: r#"{"token":"{{token}}"}"#.into(),
                 headers: vec![HeaderKV {
                     name: "X-Trap".into(),

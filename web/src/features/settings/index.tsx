@@ -20,6 +20,7 @@ import type {
   ResponseGuardConfig,
   ServerSettings,
   SslCertConfig,
+  StealthAntiAiConfig,
 } from '@/types/api'
 import { api } from '@/lib/api'
 import { formatDateTimeFull } from '@/lib/format'
@@ -96,6 +97,7 @@ export function Settings() {
   const [savingListen, setSavingListen] = useState(false)
   const [l1, setL1] = useState<L1WebConfig | null>(null)
   const [respGuard, setRespGuard] = useState<ResponseGuardConfig | null>(null)
+  const [stealth, setStealth] = useState<StealthAntiAiConfig | null>(null)
   const [trustedProxiesText, setTrustedProxiesText] = useState('')
   const [savingProxy, setSavingProxy] = useState(false)
   const [savingLimits, setSavingLimits] = useState(false)
@@ -132,6 +134,7 @@ export function Settings() {
       setListeners(sys.listeners || [])
       setL1(sys.l1_web)
       setRespGuard(sys.response_guard)
+      setStealth(sys.stealth ?? null)
       setTrustedProxiesText((sys.server.trusted_proxies || []).join('\n'))
       setCerts(certRes.certs || [])
       setRelatedSites(certRes.related_sites || {})
@@ -287,6 +290,7 @@ export function Settings() {
           max_header_bytes: server.max_header_bytes,
           max_json_depth: server.max_json_depth,
         },
+        ...(stealth ? { stealth: { enabled: stealth.enabled } } : {}),
       })
       toast.success(
         t('Block page and protocol limits saved', '拦截页与协议限额已保存')
@@ -953,6 +957,30 @@ export function Settings() {
                             }
                           />
                         </div>
+                        {stealth && (
+                          <div className='flex items-center justify-between rounded-lg border p-3.5'>
+                            <div className='pe-3'>
+                              <div className='text-sm font-medium'>
+                                {t('Stealth Anti-AI Mode', 'AI 无感反渗透隐身模式')}
+                              </div>
+                              <div className='text-xs text-muted-foreground'>
+                                {t(
+                                  'Remove x-protected-by globally and mirror upstream responses for stealth anti-AI defense',
+                                  '全局隐藏 x-protected-by 与 WAF 标识，启用上游同构假阴性拦截与无痕黑洞（细项可在「蜜罐反制」页调整）'
+                                )}
+                              </div>
+                            </div>
+                            <Switch
+                              checked={stealth.enabled}
+                              onCheckedChange={(v) =>
+                                setStealth({
+                                  ...stealth,
+                                  enabled: v,
+                                })
+                              }
+                            />
+                          </div>
+                        )}
                       </div>
 
                       {/* Live Preview */}

@@ -66,6 +66,17 @@ For shared NAT/corporate/campus egress environments, set `[l2_agent].ban_scope =
 - When `[l2_agent].detect_scraper_behavior = true`, L2 flags stealth HTML content scrapers that fetch many distinct HTML pages with zero static sub-resources (CSS/JS/images) or with ultra-regular robotic cadence (`L2-AI-SCRAPER-BEHAVIOR`).
 - Site PoW challenges enable `verify_browser_telemetry = true` by default to inspect `navigator.webdriver`, Playwright/Puppeteer/CDP markers, `Event.isTrusted`, and viewport coherence, rejecting automated browser solvers and escalating their L2 risk score (`require_browser_telemetry = true` can also be enabled to reject raw telemetry-less solvers).
 
+### 7. Stealth Anti-AI Pentest Mode (`[stealth]`)
+
+To neutralize frontier LLM pentest agents that run differential probes and random-path honeypot checks, toggle **Stealth Anti-AI Pentest Mode** directly on the **Deception** page in the Web Console (or set `[stealth].enabled = true`). Each sub-capability can be toggled independently:
+
+- **Zero WAF Branding**: removes `x-protected-by: NanoWAF`, `blocked_by`, rule IDs, and risk scores globally, and accepts a neutral internal edge prefix (default `/_v`).
+- **Silent Business-Null (`silent_business_null`)**: answers L1/L2 attack probes in `deceive` mode with upstream-mirrored empty `200` / `400` validation / `401` / `404` responses plus skewed natural jitter instead of `403`/`429`, removing the WAF bypass feedback oracle.
+- **Upstream-Mirrored Isomorphic Sinkhole & Real 404 Gate (`mirror_sinkhole`)**: passively learns real upstream headers, `404`/`400`/`401` templates, PII-scrubbed `200` JSON envelopes, known routes, and latency baseline. Unknown random probe paths inside the sinkhole return the mirrored real `404`; known routes return schema-isomorphic micro-stateful JSON (`POST` -> `GET` loop without touching upstream).
+- **Zero-Tell Salted UUID v4 & ETag Canary (`stealth_canary`)**: issues 122-bit Feistel-encrypted RFC 4122 UUID v4 tokens (unique per slot via random 16-bit salt, no `nw_` prefix) and passive `ETag`/`If-None-Match` cross-IP tracking while suppressing dynamic `?ref=` lures in `/robots.txt` for non-scanners.
+- **Chaos Scanners Only (`chaos_scanners_only`)**: restricts contradictory multi-stack Chaos headers/HTML, fake `/favicon.ico`, and `scanner_only = true` cross-stack traps strictly to classic fingerprint/vuln scanners (`Nuclei`, `EHole`, `WhatWeb`, `ObserverWard`, `Xray`, `fscan`, etc.).
+- **Low-Frequency Differential Probe Detection (`detect_differential_probes`)**: flags paired quote/boolean/template/encoding parameter probes (`L2-AI-DIFFERENTIAL-PROBE`) and silently transitions the entity into the stealth sinkhole.
+
 ## Configuration Example
 
 ```toml

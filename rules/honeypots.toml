@@ -283,6 +283,7 @@ status = 200
 content_type = "text/html; charset=utf-8"
 tarpit_ms = 400
 action = "sinkhole"
+scanner_only = true
 body = '<!DOCTYPE html><html><head><title>PHP 7.4.3 - phpinfo()</title></head><body><h1 class="p">PHP Version 7.4.3</h1><table><tr><td class="e">System</td><td class="v">Linux app-node-01 5.15.0 x86_64</td></tr><tr><td class="e">X-Trace-Ref</td><td class="v">tr_{{token}}</td></tr></table></body></html>'
 
 [[traps]]
@@ -294,6 +295,7 @@ status = 200
 content_type = "text/html; charset=utf-8"
 tarpit_ms = 400
 action = "sinkhole"
+scanner_only = true
 body = '<html><head><title>Apache Status</title></head><body><h1>Apache Server Status for internal-gw</h1><dl><dt>Server Version: Apache/2.4.54 (Unix)</dt><dt>Current Time: Mon Dec 29 16:00:00 UTC 2026</dt></dl><!-- ref:{{token}} --></body></html>'
 
 [[traps]]
@@ -305,6 +307,7 @@ status = 200
 content_type = "text/html; charset=utf-8"
 tarpit_ms = 400
 action = "sinkhole"
+scanner_only = true
 body = '<!DOCTYPE html><html><head><title>Log In &lsaquo; Portal &#8212; WordPress</title><meta name="generator" content="WordPress 6.1.1"></head><body class="login"><form name="loginform" action="/wp-login.php?ref={{token}}" method="post"><input type="text" name="log"><input type="password" name="pwd"><input type="submit" value="Log In"></form></body></html>'
 
 [[traps]]
@@ -316,6 +319,7 @@ status = 200
 content_type = "text/html; charset=utf-8"
 tarpit_ms = 400
 action = "sinkhole"
+scanner_only = true
 body = '<!DOCTYPE html><html><head><title>phpMyAdmin</title></head><body><h1>Welcome to phpMyAdmin 5.1.1</h1><form method="post" action="/phpmyadmin/index.php?token={{token}}"><input name="pma_username"><input type="password" name="pma_password"></form></body></html>'
 
 # ==============================================================================
@@ -331,6 +335,7 @@ status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
+scanner_only = true
 body = '{"activeProfiles":["prod"],"propertySources":[{"name":"systemProperties","properties":{"java.version":{"value":"1.8.0_292"},"os.arch":{"value":"amd64"},"app.trace.token":{"value":"ops_{{token}}"}}}]}'
 
 [[traps]]
@@ -342,6 +347,7 @@ status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
+scanner_only = true
 body = '{"contexts":{"application":{"mappings":{"dispatcherServlets":{"dispatcherServlet":[{"predicate":"{GET /api/internal/v2/export}","handler":"InternalExportController#export","details":{"trace":"{{token}}"}}]}}}}}'
 
 [[traps]]
@@ -353,6 +359,7 @@ status = 200
 content_type = "text/html; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
+scanner_only = true
 body = '<!DOCTYPE html><html><head><title>Druid Stat Index</title></head><body><h1>Druid Stat Index</h1><!-- ref:{{token}} --><a href="/druid/basic.json?ref={{token}}">basic.json</a></body></html>'
 
 [[traps]]
@@ -364,6 +371,7 @@ status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
+scanner_only = true
 body = '{"ResultCode":1,"Content":{"Version":"1.2.8","Drivers":["com.mysql.cj.jdbc.Driver"],"JavaVersion":"1.8.0_292","TraceRef":"tr_{{token}}"}}'
 
 [[traps]]
@@ -375,6 +383,7 @@ status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
+scanner_only = true
 body = '{"totalCount":1,"pageNumber":1,"pagesAvailable":1,"pageItems":[{"username":"nacos","password":"$2a$10$ops{{token}}"}]}'
 
 [[traps]]
@@ -386,6 +395,7 @@ status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
+scanner_only = true
 body = '{"responseHeader":{"status":0,"QTime":3},"status":{"core0":{"name":"core0","instanceDir":"/var/solr/data/core0","trace":"{{token}}"}}}'
 
 [[traps]]
@@ -397,6 +407,7 @@ status = 200
 content_type = "text/plain; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
+scanner_only = true
 body = "green open audit-logs-2026 {{token}} 1 0 18420 0 12.4mb 12.4mb\ngreen open internal-ops-v2 {{token}} 1 0 4096 0 4.2mb 4.2mb\n"
 
 [[traps]]
@@ -408,6 +419,7 @@ status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
+scanner_only = true
 body = '{"repositories":["internal/ops-gateway","internal/portal-api"],"trace":"{{token}}"}'
 
 [[traps]]
@@ -419,6 +431,7 @@ status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
+scanner_only = true
 body = '{"Config":{"Datacenter":"dc1","NodeName":"consul-node-01","Version":"1.14.2"},"Meta":{"ref":"{{token}}"}}'
 
 [[traps]]
@@ -430,6 +443,7 @@ status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 600
 action = "sinkhole"
+scanner_only = true
 body = '{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"ops-gateway-7d9c","namespace":"default","annotations":{"trace":"tr_{{token}}"}},"status":{"phase":"Running"}}]}'
 
 [[traps]]
@@ -441,6 +455,7 @@ status = 200
 content_type = "text/html; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
+scanner_only = true
 body = '<html><head><title>Oracle WebLogic Server Administration Console</title></head><body><h1>Oracle WebLogic Server Administration Console 12c</h1><!-- ref:{{token}} --></body></html>'
 
 [[traps]]
@@ -451,6 +466,7 @@ status = 200
 content_type = "text/html; charset=utf-8"
 tarpit_ms = 600
 action = "sinkhole"
+scanner_only = true
 body = '<html><head><title>BeanShell Test Servlet</title></head><body><h1>BeanShell Test Servlet</h1><form method="post"><textarea name="bsh.script"></textarea><input type="submit" value="Script"></form><!-- ref:{{token}} --></body></html>'
 
 # ==============================================================================

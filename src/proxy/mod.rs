@@ -554,6 +554,38 @@ fn build_tls_connector(enable_h2: bool) -> TlsConnector {
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_request(
+    req: Request<Incoming>,
+    peer_addr: SocketAddr,
+    local_port: u16,
+    core: Arc<NanoWafCore>,
+    tls_connector: TlsConnector,
+    tls_connector_h2: TlsConnector,
+    upstream_pool: Arc<UpstreamPool>,
+    conn_ja4: Option<String>,
+    is_https: bool,
+) -> Result<Response<RespBody>, Infallible> {
+    let stealth_on = core.config.read().stealth.enabled;
+    let Ok(mut resp) = handle_request_inner(
+        req,
+        peer_addr,
+        local_port,
+        core,
+        tls_connector,
+        tls_connector_h2,
+        upstream_pool,
+        conn_ja4,
+        is_https,
+    )
+    .await;
+    if stealth_on {
+        resp.headers_mut().remove("x-protected-by");
+        resp.headers_mut().remove("x-nanowaf-tamper-restored");
+    }
+    Ok(resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_request_inner(
     mut req: Request<Incoming>,
     peer_addr: SocketAddr,
     local_port: u16,
@@ -577,7 +609,23 @@ async fn handle_request(
     let (parts, incoming_body) = req.into_parts();
     let method = parts.method.to_string();
     let raw_uri = parts.uri.to_string();
-    let path = parts.uri.path().to_string();
+    let orig_path = parts.uri.path().to_string();
+    // Accept neutral stealth edge prefix (e.g. `/_v/...`) seamlessly alongside `/_nanowaf/...`
+    let edge_prefix = cfg.stealth.normalized_edge_prefix();
+    let path = if cfg.stealth.enabled && orig_path.starts_with(&edge_prefix) {
+        let rest = &orig_path[edge_prefix.len()..];
+        if rest.starts_with("/challenge/")
+            || rest.starts_with("/auth/")
+            || rest.starts_with("/sso/")
+            || rest.starts_with("/waiting-room/")
+        {
+            format!("/_nanowaf{rest}")
+        } else {
+            orig_path
+        }
+    } else {
+        orig_path
+    };
     let query = parts.uri.query().unwrap_or("").to_string();
     let version = format!("{:?}", parts.version);
 
@@ -1608,6 +1656,11 @@ async fn handle_request(
     let eff_mode = route.mode.unwrap_or(cfg.server.mode);
     let include_chaos_cookies =
         !(cfg.l2_agent.exempt_loopback_auto_ban && is_loopback_ip(&ctx.client_ip));
+    let allow_chaos_for_client = if cfg.stealth.active_chaos_scanners_only() {
+        decision.is_classic_scanner
+    } else {
+        decision.is_scanner_or_suspect
+    };
 
     match decision.action {
         Action::Deceive | Action::Tarpit => {
@@ -1630,12 +1683,13 @@ async fn handle_request(
                     details: format!("Client triggered deception trap {} (action: {})", dresp.trap_id, dresp.trap_action),
                 });
                 core.telemetry.record_http_status(&route.name, dresp.status);
+                let is_stealth_synth = dresp.trap_id.starts_with("STEALTH-");
                 return Ok(build_deception_http_response(
                     dresp,
                     &bundle.deception,
                     token_str,
-                    decision.is_scanner_or_suspect,
-                    include_chaos_cookies,
+                    !is_stealth_synth && allow_chaos_for_client,
+                    !is_stealth_synth && include_chaos_cookies,
                     &decision.clear_cookies,
                 ));
             }
@@ -1651,7 +1705,7 @@ async fn handle_request(
                 }),
                 &bundle.deception,
                 token_str,
-                decision.is_scanner_or_suspect
+                allow_chaos_for_client
                     && eff_mode == GuardMode::Deceive
                     && route.deceive_enabled,
                 include_chaos_cookies,
@@ -1666,13 +1720,16 @@ async fn handle_request(
                 core.telemetry
                     .record_http_status(&route.name, status.as_u16());
                 if wants_html {
-                    let html = gates::build_captcha_page(
+                    let mut html = gates::build_captcha_page(
                         &route.id,
                         &route.name,
                         &ctx.client_ip,
                         route.captcha.difficulty,
                         &ctx.raw_uri,
                     );
+                    if cfg.stealth.enabled {
+                        html = scrub_stealth_html(&html, &cfg.stealth.normalized_edge_prefix());
+                    }
                     return Ok(html_response(status, html));
                 }
                 let (nonce, ticket) = gates::issue_challenge_ticket(
@@ -1680,6 +1737,25 @@ async fn handle_request(
                     &ctx.client_ip,
                     route.captcha.difficulty,
                 );
+                let verify_url = if cfg.stealth.enabled {
+                    format!("{}/challenge/verify", cfg.stealth.normalized_edge_prefix())
+                } else {
+                    gates::CHALLENGE_VERIFY_PATH.to_string()
+                };
+                if cfg.stealth.enabled || cfg.server.opaque_block_responses {
+                    return Ok(json_response(
+                        status,
+                        serde_json::json!({
+                            "error": "verification_required",
+                            "challenge": {
+                                "nonce": nonce,
+                                "ticket": ticket,
+                                "difficulty": route.captcha.difficulty.clamp(6, 20),
+                                "verify_url": verify_url,
+                            }
+                        }),
+                    ));
+                }
                 return Ok(json_response(
                     status,
                     serde_json::json!({
@@ -1691,7 +1767,7 @@ async fn handle_request(
                             "nonce": nonce,
                             "ticket": ticket,
                             "difficulty": route.captcha.difficulty.clamp(6, 20),
-                            "verify_url": gates::CHALLENGE_VERIFY_PATH,
+                            "verify_url": verify_url,
                         }
                     }),
                 ));
@@ -1722,7 +1798,7 @@ async fn handle_request(
             }
             core.telemetry
                 .record_http_status(&route.name, status.as_u16());
-            if cfg.server.opaque_block_responses {
+            if cfg.stealth.enabled || cfg.server.opaque_block_responses {
                 return Ok(json_response_with_chaos(
                     status,
                     serde_json::json!({
@@ -1973,6 +2049,7 @@ async fn forward_to_upstream(
         upstream_candidates.to_vec()
     };
 
+    let upstream_started = Instant::now();
     let mut chosen_result: Option<(
         UpstreamKey,
         Option<SendRequest<Full<Bytes>>>,
@@ -2305,6 +2382,15 @@ async fn forward_to_upstream(
         .map(|v| v.to_ascii_lowercase().contains("public"))
         .unwrap_or(false);
 
+    let include_chaos_cookies =
+        !(cfg.l2_agent.exempt_loopback_auto_ban && is_loopback_ip(&ctx.client_ip));
+    let allow_chaos_for_client = if cfg.stealth.active_chaos_scanners_only() {
+        decision.is_classic_scanner
+    } else {
+        decision.is_scanner_or_suspect
+    };
+    let upstream_latency_ms = upstream_started.elapsed().as_millis() as u64;
+
     // 1. Upstream 5xx error sanitization + subtle timing jitter for scanner/suspect clients (Zero-Oracle)
     if cfg.response_guard.enabled
         && cfg.response_guard.sanitize_5xx_errors
@@ -2324,20 +2410,17 @@ async fn forward_to_upstream(
             }),
             dec,
             token_str,
-            eff_deceive,
-            !(cfg.l2_agent.exempt_loopback_auto_ban && is_loopback_ip(&ctx.client_ip)),
+            eff_deceive && allow_chaos_for_client,
+            include_chaos_cookies && allow_chaos_for_client,
             false,
             &decision.clear_cookies,
         ));
     }
 
-    let include_chaos_cookies =
-        !(cfg.l2_agent.exempt_loopback_auto_ban && is_loopback_ip(&ctx.client_ip));
-
     // 2. Scanner/suspect 404 Chaos HTML takeover (poisons Wappalyzer/WhatWeb/EHole/ObserverWard/Nuclei without touching real 200 pages!)
     if eff_deceive
         && status == StatusCode::NOT_FOUND
-        && decision.is_scanner_or_suspect
+        && allow_chaos_for_client
         && dec.fingerprint.enabled
         && dec.fingerprint.chaos_html_on_scanner_4xx
     {
@@ -2390,14 +2473,19 @@ async fn forward_to_upstream(
         .any(|r| r.enabled && r.is_response_phase());
     let wants_compression =
         (route.gzip_enabled || route.brotli_enabled) && !is_encoded_resp && !is_sse && is_text_ct;
+    let wants_mirror_sample = route.deceive_enabled && is_text_ct && !is_sse;
     let should_buffer_text = (cfg.response_guard.enabled
         || dynamic_eligible
         || route.tamper.enabled
         || wants_compression
-        || has_response_custom_rules)
+        || has_response_custom_rules
+        || wants_mirror_sample)
         && !is_sse
         && is_text_ct;
     let mut buffer_limit = 0usize;
+    if wants_mirror_sample {
+        buffer_limit = buffer_limit.max(16_384);
+    }
     if cfg.response_guard.enabled {
         buffer_limit = buffer_limit.max(32_768);
     }
@@ -2444,6 +2532,12 @@ async fn forward_to_upstream(
             if guard_res.should_block_leak && eff_mode != GuardMode::Monitor {
                 core.telemetry
                     .record_http_status(&ctx.route_name, StatusCode::BAD_GATEWAY.as_u16());
+                if cfg.stealth.enabled || cfg.server.opaque_block_responses {
+                    return Ok(json_response(
+                        StatusCode::BAD_GATEWAY,
+                        serde_json::json!({ "error": "upstream_error" }),
+                    ));
+                }
                 return Ok(json_response(
                     StatusCode::BAD_GATEWAY,
                     serde_json::json!({
@@ -2464,6 +2558,12 @@ async fn forward_to_upstream(
                 if resp_act == Action::Block && eff_mode != GuardMode::Monitor {
                     core.telemetry
                         .record_http_status(&ctx.route_name, StatusCode::FORBIDDEN.as_u16());
+                    if cfg.stealth.enabled || cfg.server.opaque_block_responses {
+                        return Ok(json_response(
+                            StatusCode::FORBIDDEN,
+                            serde_json::json!({ "error": "forbidden" }),
+                        ));
+                    }
                     return Ok(json_response(
                         StatusCode::FORBIDDEN,
                         serde_json::json!({
@@ -2552,11 +2652,53 @@ async fn forward_to_upstream(
         }
     }
 
+    // Passively feed real upstream response characteristics into UpstreamMirror (zero extra upstream calls, zero PII stored)
+    if route.deceive_enabled && status.as_u16() < 500 {
+        let (route_tpl, _) = crate::normalize::normalize_route_template(&ctx.path);
+        let raw_hdrs: Vec<(String, String)> = resp_parts
+            .headers
+            .iter()
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|vs| (k.as_str().to_string(), vs.to_string()))
+            })
+            .collect();
+        let mirror_body_owned: Option<Vec<u8>> = if stream_exhausted && !inspect_buf.is_empty() {
+            if let Some(ref enc) = resp_encoding {
+                if inspect_buf.len() <= 16_384 {
+                    dynamic::decompress_response_body(enc, &inspect_buf, 16_384)
+                } else {
+                    None
+                }
+            } else if inspect_buf.len() <= 16_384 {
+                Some(inspect_buf.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        core.mirror.observe_response(
+            &route.name,
+            &ctx.path,
+            &route_tpl,
+            status.as_u16(),
+            &raw_hdrs,
+            resp_ct.as_deref(),
+            mirror_body_owned.as_deref(),
+            upstream_latency_ms,
+            decision.findings.is_empty(),
+        );
+    }
+
     if eff_deceive && stream_exhausted && !is_public_cached && !is_encoded_resp && mutated_body.is_none() {
         let is_html = resp_ct
             .as_deref()
             .map(|ct| ct.to_ascii_lowercase().contains("text/html"))
             .unwrap_or(false);
+        let suppress_robots_lure =
+            cfg.stealth.active_stealth_canary() && !decision.is_classic_scanner;
         if let Some(new_body) = apply_body_lures(
             dec,
             ctx,
@@ -2565,6 +2707,7 @@ async fn forward_to_upstream(
             is_html,
             &inspect_buf,
             token_str,
+            suppress_robots_lure,
         ) {
             mutated_body = Some(new_body);
         }
@@ -2645,17 +2788,25 @@ async fn forward_to_upstream(
         && dec.fingerprint.chaos_mode
         && match dec.fingerprint.poison_mode.as_str() {
             "off" => false,
-            "all_4xx" => decision.is_scanner_or_suspect || status.is_client_error(),
-            _ => decision.is_scanner_or_suspect,
+            "all_4xx" => allow_chaos_for_client || (!cfg.stealth.active_chaos_scanners_only() && status.is_client_error()),
+            _ => allow_chaos_for_client,
         };
 
     let mut builder = Response::builder().status(status);
     let mut has_vary_accept_encoding = false;
+    let mut has_upstream_etag = false;
     for (k, v) in &resp_parts.headers {
         let kl = k.as_str().to_ascii_lowercase();
         // Always strip configured real backend tech headers (zero business impact)
-        if dec.fingerprint.enabled && dec.strip_headers_lower.iter().any(|s| s == &kl) {
+        // Note: in Stealth Mirror mode, preserve real Server/tech headers so upstream looks 100% consistent!
+        if dec.fingerprint.enabled
+            && !cfg.stealth.active_mirror_sinkhole()
+            && dec.strip_headers_lower.iter().any(|s| s == &kl)
+        {
             continue;
+        }
+        if kl == "etag" {
+            has_upstream_etag = true;
         }
         // If body length changed, replace stale content-length / transfer-encoding
         if mutated_body.is_some() && matches!(kl.as_str(), "content-length" | "transfer-encoding") {
@@ -2714,8 +2865,22 @@ async fn forward_to_upstream(
         );
     }
 
-    // Keep x-protected-by header on normal traffic; omit when actively poisoning scanners to stay stealthy
-    if !should_poison_headers {
+    // Passive zero-tell ETag cross-IP canary tracking on normal responses when stealth_canary is active
+    if eff_deceive
+        && cfg.stealth.active_stealth_canary()
+        && !has_upstream_etag
+        && matches!(status.as_u16(), 200 | 404)
+    {
+        if let Some(ref et_hex) = decision.stealth_etag {
+            let hv_str = format!("\"{et_hex}\"");
+            if let Ok(hv) = HeaderValue::from_str(&hv_str) {
+                builder = builder.header("etag", hv);
+            }
+        }
+    }
+
+    // Keep x-protected-by header on normal traffic; omit in Stealth Mode or when actively poisoning scanners
+    if !should_poison_headers && !cfg.stealth.enabled {
         builder = builder.header(
             HeaderName::from_static("x-protected-by"),
             HeaderValue::from_static("NanoWAF"),
@@ -3417,6 +3582,7 @@ fn append_matching_lure_headers(
     builder
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_body_lures(
     dec: &CompiledDeceptionPack,
     ctx: &RequestContext,
@@ -3425,6 +3591,7 @@ fn apply_body_lures(
     is_html: bool,
     orig_body: &[u8],
     token: &str,
+    suppress_robots_lure: bool,
 ) -> Option<Vec<u8>> {
     let empty_vars = HashMap::new();
     let mut additions = String::new();
@@ -3445,7 +3612,7 @@ fn apply_body_lures(
                 additions.push_str(&c);
                 additions.push_str("</script>");
             }
-            "robots" if ctx.path.eq_ignore_ascii_case("/robots.txt") => {
+            "robots" if !suppress_robots_lure && ctx.path.eq_ignore_ascii_case("/robots.txt") => {
                 let c = render_template(&lure.content, &empty_vars, token);
                 additions.push('\n');
                 additions.push_str(&c);
@@ -3469,6 +3636,16 @@ fn apply_body_lures(
     Some(out.into_bytes())
 }
 
+fn scrub_stealth_html(html: &str, edge_prefix: &str) -> String {
+    html.replace("/_nanowaf/", &format!("{edge_prefix}/"))
+        .replace("Protected by NanoWAF • Anti-Bot", "Security Verification")
+        .replace("Protected by NanoWAF • Challenge v2", "Security Verification")
+        .replace("Protected by NanoWAF • Access Gateway", "Access Verification")
+        .replace("Protected by NanoWAF Waiting Room", "Traffic Queue")
+        .replace("NanoWAF Access Auth", "Access Verification")
+        .replace("NanoWAF", "Gateway")
+}
+
 fn build_deception_http_response(
     dresp: &DeceptionResponse,
     dec: &CompiledDeceptionPack,
@@ -3479,11 +3656,14 @@ fn build_deception_http_response(
 ) -> Response<RespBody> {
     let status = StatusCode::from_u16(dresp.status).unwrap_or(StatusCode::OK);
     let bytes = Bytes::from(dresp.body.clone());
+    let is_stealth_synth = dresp.trap_id.starts_with("STEALTH-");
     let mut builder = Response::builder()
         .status(status)
         .header("content-type", &dresp.content_type)
-        .header("content-length", bytes.len().to_string())
-        .header("cache-control", "no-store");
+        .header("content-length", bytes.len().to_string());
+    if !is_stealth_synth {
+        builder = builder.header("cache-control", "no-store");
+    }
 
     let mut has_server = false;
     for (k, v) in &dresp.headers {
