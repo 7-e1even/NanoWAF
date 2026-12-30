@@ -15,6 +15,8 @@ import { toast } from 'sonner'
 import type { CustomRule, IpListEntry } from '@/types/api'
 import { api } from '@/lib/api'
 import { formatDateTimeFull, makeId } from '@/lib/format'
+import { tr, useI18n } from '@/lib/i18n'
+import { useWafStore } from '@/stores/waf-store'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -30,16 +32,19 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Main } from '@/components/layout/main'
-import { PageHeader } from '@/components/layout/page-header'
 import { WafHeader } from '@/components/layout/waf-header'
 import { ScopedEventsPanel } from '@/components/scoped-event-views'
 import { ActionBadge } from '@/components/waf-badges'
 import { RuleDialog } from '@/features/protections/rule-dialog'
+import { ActiveBansPanel } from './active-bans-panel'
 
 export function AclPage() {
+  const { t } = useI18n()
   const search = useSearch({ from: '/_authenticated/acl/' })
-  const [activeTab, setActiveTab] = useState<'ip' | 'rules' | 'logs'>(
-    search.tab ?? 'ip'
+  const quarantinedCount = useWafStore((s) => s.quarantinedCount)
+  const setQuarantinedCount = useWafStore((s) => s.setQuarantinedCount)
+  const [activeTab, setActiveTab] = useState<'bans' | 'ip' | 'rules' | 'logs'>(
+    search.tab ?? 'bans'
   )
   const [ruleKind, setRuleKind] = useState<'all' | 'allow' | 'deny'>(
     search.kind ?? 'all'
@@ -52,6 +57,7 @@ export function AclPage() {
 
   const [rules, setRules] = useState<CustomRule[]>([])
   const [ipLists, setIpLists] = useState<IpListEntry[]>([])
+  const [activeBansCount, setActiveBansCount] = useState(quarantinedCount)
   const [loading, setLoading] = useState(true)
 
   // Custom rule modal
@@ -73,15 +79,30 @@ export function AclPage() {
   const loadData = useCallback(async () => {
     setLoading(true)
     try {
-      const [r, ips] = await Promise.all([api.getRules(), api.getIpLists()])
+      const [r, ips, bansRes] = await Promise.all([
+        api.getRules(),
+        api.getIpLists(),
+        api.getBans().catch(() => null),
+      ])
       setRules(r)
       setIpLists(ips)
+      if (bansRes) {
+        setActiveBansCount(bansRes.total)
+        setQuarantinedCount(bansRes.total)
+      }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载黑白名单配置失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : tr(
+              'Failed to load access control configuration',
+              '加载封禁与黑白名单配置失败'
+            )
+      )
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [setQuarantinedCount])
 
   useEffect(() => {
     loadData()
@@ -90,10 +111,10 @@ export function AclPage() {
   const handleSaveRule = async (rule: CustomRule, isEdit: boolean) => {
     if (isEdit) {
       await api.updateRule(rule.id, rule)
-      toast.success(`规则「${rule.name}」已更新`)
+      toast.success(t(`Rule "${rule.name}" updated`, `规则「${rule.name}」已更新`))
     } else {
       await api.createRule(rule)
-      toast.success(`规则「${rule.name}」已创建`)
+      toast.success(t(`Rule "${rule.name}" created`, `规则「${rule.name}」已创建`))
     }
     await loadData()
   }
@@ -105,10 +126,17 @@ export function AclPage() {
     )
     try {
       await api.toggleRule(rule.id, next)
-      toast.success(`规则「${rule.name}」已${next ? '启用' : '停用'}`)
+      toast.success(
+        t(
+          `Rule "${rule.name}" ${next ? 'enabled' : 'disabled'}`,
+          `规则「${rule.name}」已${next ? '启用' : '停用'}`
+        )
+      )
     } catch (err) {
       setRules((prev) => prev.map((r) => (r.id === rule.id ? rule : r)))
-      toast.error(err instanceof Error ? err.message : '切换失败')
+      toast.error(
+        err instanceof Error ? err.message : t('Failed to toggle rule', '切换失败')
+      )
     }
   }
 
@@ -117,11 +145,18 @@ export function AclPage() {
     setDeletingRule(true)
     try {
       await api.deleteRule(deleteRuleTarget.id)
-      toast.success(`规则「${deleteRuleTarget.name}」已删除`)
+      toast.success(
+        t(
+          `Rule "${deleteRuleTarget.name}" deleted`,
+          `规则「${deleteRuleTarget.name}」已删除`
+        )
+      )
       setDeleteRuleTarget(null)
       await loadData()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
+      toast.error(
+        err instanceof Error ? err.message : t('Failed to delete rule', '删除失败')
+      )
     } finally {
       setDeletingRule(false)
     }
@@ -147,13 +182,20 @@ export function AclPage() {
         created_at: new Date().toISOString(),
       })
       toast.success(
-        `已将 ${cidr} 加入 IP ${ipType === 'deny' ? '黑名单' : '白名单'}`
+        t(
+          `Added ${cidr} to IP ${ipType === 'deny' ? 'blocklist' : 'allowlist'}`,
+          `已将 ${cidr} 加入 IP ${ipType === 'deny' ? '黑名单' : '白名单'}`
+        )
       )
       setNewCidr('')
       setNewComment('')
       await loadData()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '添加失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to add IP entry', '添加失败')
+      )
     } finally {
       setAddingIp(false)
     }
@@ -164,11 +206,17 @@ export function AclPage() {
     setDeletingIp(true)
     try {
       await api.deleteIpEntry(deleteIpTarget.id)
-      toast.success(`已移除 ${deleteIpTarget.cidr}`)
+      toast.success(
+        t(`Removed ${deleteIpTarget.cidr}`, `已移除 ${deleteIpTarget.cidr}`)
+      )
       setDeleteIpTarget(null)
       await loadData()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '移除失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to remove IP entry', '移除失败')
+      )
     } finally {
       setDeletingIp(false)
     }
@@ -190,61 +238,80 @@ export function AclPage() {
     <>
       <WafHeader />
 
-      <Main className='space-y-6'>
-        <PageHeader
-          title='黑白名单'
-          description='管理 L0 IP/CIDR 黑白名单与多条件自定义规则（AND / OR 组合路径、Header、UA 等），实时生效'
-          actions={
-            <>
+      <Main className='space-y-4'>
+        <Tabs
+          value={activeTab}
+          onValueChange={(v) =>
+            setActiveTab(v as 'bans' | 'ip' | 'rules' | 'logs')
+          }
+          className='space-y-4'
+        >
+          {/* Single SafeLine-style white top toolbar: Tabs on left, primary actions on right */}
+          <div className='flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/60 bg-card px-4 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.03)]'>
+            <TabsList className='h-8 bg-muted p-0.5'>
+              <TabsTrigger value='bans' className='h-7 gap-1.5 px-3 text-xs'>
+                <ShieldBan className='size-3.5' />
+                {t('Banned IPs', '已封禁 IP')}
+                {activeBansCount > 0 && (
+                  <Badge
+                    variant='destructive'
+                    className='ms-0.5 rounded-full px-1.5 py-0 font-mono text-[10px]'
+                  >
+                    {activeBansCount}
+                  </Badge>
+                )}
+              </TabsTrigger>
+              <TabsTrigger value='ip' className='h-7 gap-1.5 px-3 text-xs'>
+                <ListFilter className='size-3.5' />
+                {t('IP Lists', '静态黑白名单')} ({ipLists.length})
+              </TabsTrigger>
+              <TabsTrigger value='rules' className='h-7 gap-1.5 px-3 text-xs'>
+                <FileCode2 className='size-3.5' />
+                {t('Custom Rules', '自定义规则')} ({rules.length})
+              </TabsTrigger>
+              <TabsTrigger value='logs' className='h-7 gap-1.5 px-3 text-xs'>
+                <ShieldAlert className='size-3.5' />
+                {t('Match Logs', '命中记录')}
+              </TabsTrigger>
+            </TabsList>
+
+            <div className='flex items-center gap-2'>
               <Button
                 variant='outline'
                 size='sm'
-                className='h-9 bg-card text-xs'
+                className='h-8 text-xs'
                 onClick={loadData}
                 disabled={loading}
               >
                 <RefreshCw
                   className={`size-3.5 ${loading ? 'animate-spin' : ''}`}
                 />
-                刷新
+                {t('Refresh', '刷新')}
               </Button>
               <Button
                 size='sm'
-                className='h-9 px-3.5 text-xs'
+                className='h-8 px-3 text-xs'
                 onClick={() => {
                   setActiveTab('rules')
                   setEditingRule(null)
                   setRuleDialogOpen(true)
                 }}
               >
-                <Plus className='size-4' />
-                新建自定义规则
+                <Plus className='size-3.5' />
+                {t('New Rule', '添加规则')}
               </Button>
-            </>
-          }
-        />
+            </div>
+          </div>
 
-        <Tabs
-          value={activeTab}
-          onValueChange={(v) => setActiveTab(v as 'ip' | 'rules' | 'logs')}
-          className='space-y-5'
-        >
-          <TabsList className='h-9 border border-border/70 bg-card p-1'>
-            <TabsTrigger value='ip' className='h-7 gap-1.5 px-3.5 text-xs'>
-              <ListFilter className='size-3.5' />
-              IP 黑白名单 ({ipLists.length})
-            </TabsTrigger>
-            <TabsTrigger value='rules' className='h-7 gap-1.5 px-3.5 text-xs'>
-              <FileCode2 className='size-3.5' />
-              自定义规则 ({rules.length})
-            </TabsTrigger>
-            <TabsTrigger value='logs' className='h-7 gap-1.5 px-3.5 text-xs'>
-              <ShieldAlert className='size-3.5' />
-              命中记录
-            </TabsTrigger>
-          </TabsList>
+          {/* Tab 0: Unified Active IP Bans & Auto-Ban Switches */}
+          <TabsContent value='bans'>
+            <ActiveBansPanel
+              onBansChanged={setActiveBansCount}
+              onAllowlisted={loadData}
+            />
+          </TabsContent>
 
-          {/* Tab 1: IP 黑白名单 */}
+          {/* Tab 1: IP Lists */}
           <TabsContent value='ip' className='space-y-4'>
             <div className='overflow-hidden rounded-xl border border-border/70 bg-card shadow-2xs'>
               <div className='flex flex-col justify-between gap-3 border-b border-border/60 bg-muted/20 px-5 py-3.5 lg:flex-row lg:items-center'>
@@ -258,7 +325,7 @@ export function AclPage() {
                         : 'text-muted-foreground hover:text-foreground'
                     }`}
                   >
-                    黑名单 ({denyIpCount})
+                    {t('Blocklist', '黑名单')} ({denyIpCount})
                   </button>
                   <button
                     type='button'
@@ -269,7 +336,7 @@ export function AclPage() {
                         : 'text-muted-foreground hover:text-foreground'
                     }`}
                   >
-                    白名单 ({allowIpCount})
+                    {t('Allowlist', '白名单')} ({allowIpCount})
                   </button>
                 </div>
 
@@ -280,13 +347,16 @@ export function AclPage() {
                   <Input
                     value={newCidr}
                     onChange={(e) => setNewCidr(e.target.value)}
-                    placeholder='IP 或 CIDR（如 203.0.113.5/32）'
+                    placeholder={t(
+                      'IP or CIDR (e.g. 203.0.113.5/32)',
+                      'IP 或 CIDR（如 203.0.113.5/32）'
+                    )}
                     className='h-8 flex-1 bg-background font-mono text-xs'
                   />
                   <Input
                     value={newComment}
                     onChange={(e) => setNewComment(e.target.value)}
-                    placeholder='备注（可选）'
+                    placeholder={t('Note (optional)', '备注（可选）')}
                     className='h-8 w-36 bg-background text-xs'
                   />
                   <Button
@@ -296,7 +366,9 @@ export function AclPage() {
                     disabled={addingIp || !newCidr.trim()}
                   >
                     <Plus className='size-3.5' />
-                    加入{ipType === 'deny' ? '黑名单' : '白名单'}
+                    {ipType === 'deny'
+                      ? t('Add to Blocklist', '加入黑名单')
+                      : t('Add to Allowlist', '加入白名单')}
                   </Button>
                 </form>
               </div>
@@ -305,10 +377,12 @@ export function AclPage() {
                 <TableHeader>
                   <TableRow className='bg-muted/30 hover:bg-muted/30'>
                     <TableHead className='ps-5'>IP / CIDR</TableHead>
-                    <TableHead>名单类型</TableHead>
-                    <TableHead>备注</TableHead>
-                    <TableHead>添加时间</TableHead>
-                    <TableHead className='pe-5 text-right'>操作</TableHead>
+                    <TableHead>{t('List', '名单类型')}</TableHead>
+                    <TableHead>{t('Note', '备注')}</TableHead>
+                    <TableHead>{t('Created', '添加时间')}</TableHead>
+                    <TableHead className='pe-5 text-right'>
+                      {t('Actions', '操作')}
+                    </TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -322,8 +396,15 @@ export function AclPage() {
                             <ShieldCheck className='size-6 opacity-50' />
                           )}
                           <p className='text-sm'>
-                            暂无 IP {ipType === 'deny' ? '黑名单' : '白名单'}
-                            记录，可在上方快捷添加
+                            {ipType === 'deny'
+                              ? t(
+                                  'No IP blocklist entries yet. Add one above.',
+                                  '暂无 IP 黑名单记录，可在上方快捷添加'
+                                )
+                              : t(
+                                  'No IP allowlist entries yet. Add one above.',
+                                  '暂无 IP 白名单记录，可在上方快捷添加'
+                                )}
                           </p>
                         </div>
                       </TableCell>
@@ -342,7 +423,9 @@ export function AclPage() {
                                 : 'outline'
                             }
                           >
-                            {item.list_type === 'deny' ? '黑名单' : '白名单'}
+                            {item.list_type === 'deny'
+                              ? t('Blocklist', '黑名单')
+                              : t('Allowlist', '白名单')}
                           </Badge>
                         </TableCell>
                         <TableCell className='text-xs text-muted-foreground'>
@@ -359,7 +442,7 @@ export function AclPage() {
                             onClick={() => setDeleteIpTarget(item)}
                           >
                             <Trash2 className='size-3.5' />
-                            移除
+                            {t('Remove', '移除')}
                           </Button>
                         </TableCell>
                       </TableRow>
@@ -370,20 +453,23 @@ export function AclPage() {
             </div>
           </TabsContent>
 
-          {/* Tab 2: 自定义规则 */}
+          {/* Tab 2: Custom Rules */}
           <TabsContent value='rules'>
             <div className='overflow-hidden rounded-xl border border-border/70 bg-card shadow-2xs'>
               <div className='flex flex-wrap items-center justify-between gap-3 border-b border-border/60 bg-muted/20 px-5 py-3.5'>
                 <div className='flex flex-wrap items-center gap-1.5'>
                   {[
-                    { id: 'all' as const, label: `全部规则 (${rules.length})` },
+                    {
+                      id: 'all' as const,
+                      label: `${t('All Rules', '全部规则')} (${rules.length})`,
+                    },
                     {
                       id: 'allow' as const,
-                      label: `白名单放行 (${allowRulesCount})`,
+                      label: `${t('Allow Rules', '白名单放行')} (${allowRulesCount})`,
                     },
                     {
                       id: 'deny' as const,
-                      label: `黑名单拦截 (${denyRulesCount})`,
+                      label: `${t('Block Rules', '黑名单拦截')} (${denyRulesCount})`,
                     },
                   ].map((pill) => (
                     <button
@@ -405,12 +491,16 @@ export function AclPage() {
               <Table>
                 <TableHeader>
                   <TableRow className='bg-muted/30 hover:bg-muted/30'>
-                    <TableHead className='w-16 ps-5'>启用</TableHead>
-                    <TableHead>规则名称</TableHead>
-                    <TableHead>匹配条件</TableHead>
-                    <TableHead>动作 / 评分</TableHead>
-                    <TableHead>备注</TableHead>
-                    <TableHead className='pe-5 text-right'>操作</TableHead>
+                    <TableHead className='w-16 ps-5'>
+                      {t('Enabled', '启用')}
+                    </TableHead>
+                    <TableHead>{t('Rule', '规则名称')}</TableHead>
+                    <TableHead>{t('Conditions', '匹配条件')}</TableHead>
+                    <TableHead>{t('Action / Score', '动作 / 评分')}</TableHead>
+                    <TableHead>{t('Note', '备注')}</TableHead>
+                    <TableHead className='pe-5 text-right'>
+                      {t('Actions', '操作')}
+                    </TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -419,7 +509,12 @@ export function AclPage() {
                       <TableCell colSpan={6} className='py-14 text-center'>
                         <div className='flex flex-col items-center gap-2.5 text-muted-foreground'>
                           <FileCode2 className='size-6 opacity-50' />
-                          <p className='text-sm'>暂无匹配的自定义访问控制规则</p>
+                          <p className='text-sm'>
+                            {t(
+                              'No matching custom access control rules',
+                              '暂无匹配的自定义访问控制规则'
+                            )}
+                          </p>
                           <Button
                             size='sm'
                             onClick={() => {
@@ -428,7 +523,7 @@ export function AclPage() {
                             }}
                           >
                             <Plus className='size-4' />
-                            新建自定义规则
+                            {t('New Custom Rule', '新建自定义规则')}
                           </Button>
                         </div>
                       </TableCell>
@@ -500,7 +595,7 @@ export function AclPage() {
                                 variant='ghost'
                                 size='icon'
                                 className='size-8'
-                                title='编辑规则'
+                                title={t('Edit rule', '编辑规则')}
                                 onClick={() => {
                                   setEditingRule(r)
                                   setRuleDialogOpen(true)
@@ -512,7 +607,7 @@ export function AclPage() {
                                 variant='ghost'
                                 size='icon'
                                 className='size-8 text-muted-foreground hover:text-destructive'
-                                title='删除规则'
+                                title={t('Delete rule', '删除规则')}
                                 onClick={() => setDeleteRuleTarget(r)}
                               >
                                 <Trash2 className='size-3.5' />
@@ -528,15 +623,21 @@ export function AclPage() {
             </div>
           </TabsContent>
 
-          {/* Tab 3: 命中记录 */}
+          {/* Tab 3: Match Logs */}
           <TabsContent value='logs'>
             <ScopedEventsPanel
               scope='acl'
               defaultView='events'
-              eventTabLabel='命中事件'
-              logTabLabel='命中日志'
-              emptyEventsText='暂无黑白名单或自定义规则命中事件'
-              emptyLogsText='暂无黑白名单或自定义规则命中日志'
+              eventTabLabel={t('Events', '命中事件')}
+              logTabLabel={t('Logs', '命中日志')}
+              emptyEventsText={t(
+                'No access control or custom rule match events',
+                '暂无黑白名单或自定义规则命中事件'
+              )}
+              emptyLogsText={t(
+                'No access control or custom rule match logs',
+                '暂无黑白名单或自定义规则命中日志'
+              )}
             />
           </TabsContent>
         </Tabs>
@@ -551,9 +652,12 @@ export function AclPage() {
         <ConfirmDialog
           open={Boolean(deleteRuleTarget)}
           onOpenChange={(o) => !o && setDeleteRuleTarget(null)}
-          title='删除自定义规则'
-          desc={`确定删除规则「${deleteRuleTarget?.name ?? ''}」吗？`}
-          confirmText='删除规则'
+          title={t('Delete Custom Rule', '删除自定义规则')}
+          desc={t(
+            `Delete rule "${deleteRuleTarget?.name ?? ''}"?`,
+            `确定删除规则「${deleteRuleTarget?.name ?? ''}」吗？`
+          )}
+          confirmText={t('Delete Rule', '删除规则')}
           destructive
           isLoading={deletingRule}
           handleConfirm={handleConfirmDeleteRule}
@@ -561,9 +665,12 @@ export function AclPage() {
         <ConfirmDialog
           open={Boolean(deleteIpTarget)}
           onOpenChange={(o) => !o && setDeleteIpTarget(null)}
-          title='移除 IP 名单记录'
-          desc={`确定从${deleteIpTarget?.list_type === 'deny' ? '黑名单' : '白名单'}中移除 ${deleteIpTarget?.cidr ?? ''} 吗？`}
-          confirmText='确认移除'
+          title={t('Remove IP List Entry', '移除 IP 名单记录')}
+          desc={t(
+            `Remove ${deleteIpTarget?.cidr ?? ''} from the ${deleteIpTarget?.list_type === 'deny' ? 'blocklist' : 'allowlist'}?`,
+            `确定从${deleteIpTarget?.list_type === 'deny' ? '黑名单' : '白名单'}中移除 ${deleteIpTarget?.cidr ?? ''} 吗？`
+          )}
+          confirmText={t('Remove', '确认移除')}
           destructive
           isLoading={deletingIp}
           handleConfirm={handleConfirmDeleteIp}

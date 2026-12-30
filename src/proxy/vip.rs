@@ -266,7 +266,7 @@ pub fn build_waiting_room_page(
             &pages.waiting_room_465_html,
             site_name,
             request_id,
-            &format!("排队位置 #{position}/{queue_len}（当前在线 {active_count}/{max_concurrent}）"),
+            &format!("Queue position #{position}/{queue_len} (active {active_count}/{max_concurrent})"),
             client_ip,
             &pages.accent_color,
         );
@@ -281,11 +281,11 @@ pub fn build_waiting_room_page(
     };
     format!(
         r#"<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>排队等候室 · {safe_site}</title>
+<title>Waiting Room · {safe_site}</title>
 <style>
   *{{box-sizing:border-box}}
   body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f6f7f9;color:#09090b;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:24px}}
@@ -307,14 +307,14 @@ pub fn build_waiting_room_page(
 <body>
 <div class="card">
   <div class="logo">{BRAND_LOGO_SVG}</div>
-  <h1>当前访问高峰，您正在排队中</h1>
-  <p><b>{safe_site}</b> 当前并发访问量较大，系统已为您锁定排队号位，轮到您后将自动进入页面，请勿关闭窗口。</p>
+  <h1>You are in the waiting room</h1>
+  <p><b>{safe_site}</b> is experiencing high traffic. Your place in line is reserved and you will be redirected automatically when it is your turn.</p>
   <div class="stats">
-    <div class="stat"><div class="stat-label">当前排位</div><div class="stat-val" id="pos">#{position}</div></div>
-    <div class="stat"><div class="stat-label">预计等待</div><div class="stat-val" id="eta">约 {eta_secs}s</div></div>
+    <div class="stat"><div class="stat-label">Queue Position</div><div class="stat-val" id="pos">#{position}</div></div>
+    <div class="stat"><div class="stat-label">Estimated Wait</div><div class="stat-val" id="eta">~{eta_secs}s</div></div>
   </div>
   <div class="bar-wrap"><div class="bar" id="bar"></div></div>
-  <div class="hint" id="hint">正在线 {active_count} / {max_concurrent} · 队列共 {queue_len} 人 · 每 3 秒自动刷新</div>
+  <div class="hint" id="hint">Active {active_count} / {max_concurrent} · {queue_len} waiting · Auto-refreshes every 3s</div>
   <div class="meta">Protected by NanoWAF Waiting Room</div>
 </div>
 <script>
@@ -324,14 +324,14 @@ async function poll() {{
     const res = await fetch('{WAITING_ROOM_STATUS_PATH}?target=' + encodeURIComponent(REDIRECT), {{ credentials: 'same-origin' }});
     const d = await res.json();
     if (d.admitted) {{
-      document.getElementById('hint').textContent = '已轮到您，正在进入页面...';
+      document.getElementById('hint').textContent = 'It is your turn, redirecting...';
       document.getElementById('bar').style.width = '100%';
       setTimeout(() => location.replace(REDIRECT || '/'), 250);
       return;
     }}
     if (d.position) document.getElementById('pos').textContent = '#' + d.position;
-    if (d.eta_secs !== undefined) document.getElementById('eta').textContent = '约 ' + d.eta_secs + 's';
-    document.getElementById('hint').textContent = '正在线 ' + d.active_count + ' / ' + d.max_concurrent + ' · 队列共 ' + d.queue_len + ' 人 · 自动刷新中';
+    if (d.eta_secs !== undefined) document.getElementById('eta').textContent = '~' + d.eta_secs + 's';
+    document.getElementById('hint').textContent = 'Active ' + d.active_count + ' / ' + d.max_concurrent + ' · ' + d.queue_len + ' waiting · Auto-refreshing';
   }} catch (e) {{}}
   setTimeout(poll, 3000);
 }}
@@ -494,11 +494,11 @@ pub fn build_maintenance_page(
     let accent = safe_css_color(&pages.accent_color);
     format!(
         r#"<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>应用维护中 · {safe_site}</title>
+<title>Under Maintenance · {safe_site}</title>
 <style>
   *{{box-sizing:border-box}}
   body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f6f7f9;color:#09090b;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:24px}}
@@ -514,9 +514,9 @@ pub fn build_maintenance_page(
 <body>
 <div class="card">
   <div class="logo">{BRAND_LOGO_SVG}</div>
-  <div class="badge">503 维护中</div>
-  <h1>{safe_site} 正在例行维护</h1>
-  <p>站点管理员已临时开启应用维护模式，服务升级完成后将自动恢复访问，请稍后再试。</p>
+  <div class="badge">503 Maintenance</div>
+  <h1>{safe_site} is under maintenance</h1>
+  <p>The administrator has temporarily placed this site in maintenance mode. Service will resume shortly.</p>
   <div class="meta">Event ID: {safe_id}</div>
 </div>
 </body>
@@ -564,61 +564,61 @@ pub fn apply_header_rules_to_map(
 
 pub fn render_report_markdown(r: &SavedReport) -> String {
     let mut md = String::new();
-    md.push_str(&format!("# {} — NanoWAF 安全防护报告\n\n", r.name));
-    md.push_str(&format!("- **报告编号**：`{}`\n", r.id));
-    md.push_str(&format!("- **生成时间**：{}\n", r.created_at));
+    md.push_str(&format!("# {} — NanoWAF Security Report\n\n", r.name));
+    md.push_str(&format!("- **Report ID**: `{}`\n", r.id));
+    md.push_str(&format!("- **Generated**: {}\n", r.created_at));
     md.push_str(&format!(
-        "- **统计范围**：{}\n",
-        r.site_filter.as_deref().unwrap_or("全部防护应用")
+        "- **Scope**: {}\n",
+        r.site_filter.as_deref().unwrap_or("All protected sites")
     ));
-    md.push_str(&format!("- **时间窗口**：近 {} 分钟\n\n", r.window_mins));
+    md.push_str(&format!("- **Window**: Last {} minutes\n\n", r.window_mins));
 
-    md.push_str("## 一、核心指标总览\n\n");
-    md.push_str("| 指标 | 数值 |\n|---|---:|\n");
-    md.push_str(&format!("| 总请求量 | {} |\n", r.total_requests));
-    md.push_str(&format!("| 拦截总数 | {} |\n", r.blocked_total));
-    md.push_str(&format!("| 反 AI 欺骗 / 拖延 | {} |\n", r.deceived_total));
-    md.push_str(&format!("| 独立访客 IP | {} |\n", r.visitor_ips));
-    md.push_str(&format!("| 攻击源 IP | {} |\n", r.attack_ips));
-    md.push_str(&format!("| 4xx 错误率 | {:.2}% |\n", r.error_4xx_rate));
-    md.push_str(&format!("| 5xx 错误率 | {:.2}% |\n\n", r.error_5xx_rate));
+    md.push_str("## 1. Summary\n\n");
+    md.push_str("| Metric | Value |\n|---|---:|\n");
+    md.push_str(&format!("| Total Requests | {} |\n", r.total_requests));
+    md.push_str(&format!("| Blocked Requests | {} |\n", r.blocked_total));
+    md.push_str(&format!("| Deceived / Tarpitted | {} |\n", r.deceived_total));
+    md.push_str(&format!("| Unique Visitor IPs | {} |\n", r.visitor_ips));
+    md.push_str(&format!("| Attack Source IPs | {} |\n", r.attack_ips));
+    md.push_str(&format!("| 4xx Error Rate | {:.2}% |\n", r.error_4xx_rate));
+    md.push_str(&format!("| 5xx Error Rate | {:.2}% |\n\n", r.error_5xx_rate));
 
-    md.push_str("## 二、七维安全态势明细\n\n");
-    md.push_str("| 防护维度 | 命中次数 |\n|---|---:|\n");
-    md.push_str(&format!("| 攻击防护（语义/虚拟补丁） | {} |\n", r.attack_count));
-    md.push_str(&format!("| 黑白名单 / JA4 指纹 | {} |\n", r.acl_count));
-    md.push_str(&format!("| CC 频率限制 | {} |\n", r.cc_count));
-    md.push_str(&format!("| 等候室排队 | {} |\n", r.waiting_room_count));
-    md.push_str(&format!("| 人机验证挑战 | {} |\n", r.captcha_count));
-    md.push_str(&format!("| 身份认证拦截 | {} |\n", r.auth_count));
-    md.push_str(&format!("| 网页防篡改告警/恢复 | {} |\n\n", r.tamper_count));
+    md.push_str("## 2. Protection Breakdown\n\n");
+    md.push_str("| Dimension | Hits |\n|---|---:|\n");
+    md.push_str(&format!("| Attack Protection (Semantic / Virtual Patches) | {} |\n", r.attack_count));
+    md.push_str(&format!("| Access Control / JA4 Fingerprint | {} |\n", r.acl_count));
+    md.push_str(&format!("| Rate Limiting (CC) | {} |\n", r.cc_count));
+    md.push_str(&format!("| Waiting Room Queue | {} |\n", r.waiting_room_count));
+    md.push_str(&format!("| Bot Challenge (CAPTCHA) | {} |\n", r.captcha_count));
+    md.push_str(&format!("| Access Auth Blocks | {} |\n", r.auth_count));
+    md.push_str(&format!("| Anti-Tamper Alerts / Restores | {} |\n\n", r.tamper_count));
 
     let write_rank = |out: &mut String, title: &str, items: &[crate::telemetry::RankedItem]| {
         out.push_str(&format!("## {title}\n\n"));
         if items.is_empty() {
-            out.push_str("_暂无记录_\n\n");
+            out.push_str("_No records_\n\n");
             return;
         }
-        out.push_str("| 排名 | 对象 | 次数 |\n|---:|---|---:|\n");
+        out.push_str("| Rank | Target | Hits |\n|---:|---|---:|\n");
         for (i, item) in items.iter().enumerate() {
             out.push_str(&format!("| {} | `{}` | {} |\n", i + 1, item.name, item.count));
         }
         out.push('\n');
     };
 
-    write_rank(&mut md, "三、Top 攻击类型分布", &r.top_attack_categories);
-    write_rank(&mut md, "四、Top 攻击源 IP", &r.top_attack_ips);
-    write_rank(&mut md, "五、Top 受攻击页面", &r.top_attack_pages);
-    write_rank(&mut md, "六、Top 受攻击域名/应用", &r.top_attack_domains);
+    write_rank(&mut md, "3. Top Attack Categories", &r.top_attack_categories);
+    write_rank(&mut md, "4. Top Attack Source IPs", &r.top_attack_ips);
+    write_rank(&mut md, "5. Top Targeted Paths", &r.top_attack_pages);
+    write_rank(&mut md, "6. Top Targeted Domains / Sites", &r.top_attack_domains);
     md
 }
 
 pub fn render_report_html(r: &SavedReport) -> String {
     let title = html_escape(&r.name);
-    let site_scope = html_escape(r.site_filter.as_deref().unwrap_or("全部防护应用"));
+    let site_scope = html_escape(r.site_filter.as_deref().unwrap_or("All protected sites"));
     let render_rows = |items: &[crate::telemetry::RankedItem]| -> String {
         if items.is_empty() {
-            return r#"<tr><td colspan="3" style="text-align:center;color:#71717a;padding:18px">暂无数据</td></tr>"#.to_string();
+            return r#"<tr><td colspan="3" style="text-align:center;color:#71717a;padding:18px">No data</td></tr>"#.to_string();
         }
         items
             .iter()
@@ -637,10 +637,10 @@ pub fn render_report_html(r: &SavedReport) -> String {
 
     format!(
         r#"<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>{title} · NanoWAF 防护报告</title>
+<title>{title} · NanoWAF Security Report</title>
 <style>
   *{{box-sizing:border-box}}
   body{{margin:0;background:#f6f7f9;color:#09090b;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:32px}}
@@ -674,49 +674,49 @@ pub fn render_report_html(r: &SavedReport) -> String {
       {BRAND_LOGO_SVG}
       <div>
         <h1>{title}</h1>
-        <div class="sub">NanoWAF 安全防护报告 · 范围：{site_scope} · 生成时间：{} · 窗口：近 {} 分钟</div>
+        <div class="sub">NanoWAF Security Report · Scope: {site_scope} · Generated: {} · Window: last {} min</div>
       </div>
     </div>
     <div class="sub">ID: {}</div>
   </div>
 
   <div class="kpis">
-    <div class="kpi"><div class="kpi-l">总请求量</div><div class="kpi-v">{}</div></div>
-    <div class="kpi"><div class="kpi-l">拦截总数</div><div class="kpi-v" style="color:#dc2626">{}</div></div>
-    <div class="kpi"><div class="kpi-l">反 AI 欺骗</div><div class="kpi-v" style="color:#d97706">{}</div></div>
-    <div class="kpi"><div class="kpi-l">独立访客 / 攻击 IP</div><div class="kpi-v">{} / {}</div></div>
+    <div class="kpi"><div class="kpi-l">Total Requests</div><div class="kpi-v">{}</div></div>
+    <div class="kpi"><div class="kpi-l">Blocked</div><div class="kpi-v" style="color:#dc2626">{}</div></div>
+    <div class="kpi"><div class="kpi-l">Deceived</div><div class="kpi-v" style="color:#d97706">{}</div></div>
+    <div class="kpi"><div class="kpi-l">Visitors / Attack IPs</div><div class="kpi-v">{} / {}</div></div>
   </div>
 
-  <h2>七维安全态势汇总</h2>
+  <h2>Protection Breakdown</h2>
   <div class="dims">
-    <div class="dim"><div class="dim-l">攻击防护</div><div class="dim-v">{}</div></div>
-    <div class="dim"><div class="dim-l">黑白名单</div><div class="dim-v">{}</div></div>
-    <div class="dim"><div class="dim-l">CC 限频</div><div class="dim-v">{}</div></div>
-    <div class="dim"><div class="dim-l">等候室</div><div class="dim-v">{}</div></div>
-    <div class="dim"><div class="dim-l">人机验证</div><div class="dim-v">{}</div></div>
-    <div class="dim"><div class="dim-l">身份认证</div><div class="dim-v">{}</div></div>
-    <div class="dim"><div class="dim-l">防篡改</div><div class="dim-v">{}</div></div>
+    <div class="dim"><div class="dim-l">Attacks</div><div class="dim-v">{}</div></div>
+    <div class="dim"><div class="dim-l">ACL</div><div class="dim-v">{}</div></div>
+    <div class="dim"><div class="dim-l">Rate Limit</div><div class="dim-v">{}</div></div>
+    <div class="dim"><div class="dim-l">Queue</div><div class="dim-v">{}</div></div>
+    <div class="dim"><div class="dim-l">CAPTCHA</div><div class="dim-v">{}</div></div>
+    <div class="dim"><div class="dim-l">Auth</div><div class="dim-v">{}</div></div>
+    <div class="dim"><div class="dim-l">Tamper</div><div class="dim-v">{}</div></div>
   </div>
 
   <div class="grid2">
     <div>
-      <h2>Top 攻击类型分布</h2>
-      <table><thead><tr><th>#</th><th>类型</th><th style="text-align:right">次数</th></tr></thead><tbody>{}</tbody></table>
+      <h2>Top Attack Categories</h2>
+      <table><thead><tr><th>#</th><th>Category</th><th style="text-align:right">Hits</th></tr></thead><tbody>{}</tbody></table>
     </div>
     <div>
-      <h2>Top 攻击源 IP</h2>
-      <table><thead><tr><th>#</th><th>源 IP</th><th style="text-align:right">次数</th></tr></thead><tbody>{}</tbody></table>
+      <h2>Top Attack Source IPs</h2>
+      <table><thead><tr><th>#</th><th>Source IP</th><th style="text-align:right">Hits</th></tr></thead><tbody>{}</tbody></table>
     </div>
   </div>
 
   <div class="grid2" style="margin-top:16px">
     <div>
-      <h2>Top 受攻击页面</h2>
-      <table><thead><tr><th>#</th><th>页面路径</th><th style="text-align:right">次数</th></tr></thead><tbody>{}</tbody></table>
+      <h2>Top Targeted Paths</h2>
+      <table><thead><tr><th>#</th><th>Path</th><th style="text-align:right">Hits</th></tr></thead><tbody>{}</tbody></table>
     </div>
     <div>
-      <h2>Top 受攻击域名 / 应用</h2>
-      <table><thead><tr><th>#</th><th>域名/应用</th><th style="text-align:right">次数</th></tr></thead><tbody>{}</tbody></table>
+      <h2>Top Targeted Sites</h2>
+      <table><thead><tr><th>#</th><th>Domain / Site</th><th style="text-align:right">Hits</th></tr></thead><tbody>{}</tbody></table>
     </div>
   </div>
 </div>

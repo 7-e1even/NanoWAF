@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { AlertTriangle, Plus, Trash2 } from 'lucide-react'
 import type { CcAction, RouteConfig } from '@/types/api'
+import { useI18n } from '@/lib/i18n'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -31,22 +32,37 @@ interface GateQuickDialogProps {
   onSave: (updated: RouteConfig, gateLabel: string) => Promise<void>
 }
 
-const GATE_META: Record<GateKind, { title: string; desc: string }> = {
+const GATE_META: Record<
+  GateKind,
+  { titleEn: string; titleZh: string; descEn: string; descZh: string }
+> = {
   captcha: {
-    title: '人机验证设置',
-    desc: '访问站点前完成浏览器工作量证明质询，自动阻断无头脚本',
+    titleEn: 'CAPTCHA',
+    titleZh: '人机验证设置',
+    descEn:
+      'Require a browser proof-of-work challenge before access to stop headless bots',
+    descZh: '访问站点前完成浏览器工作量证明质询，自动阻断无头脚本',
   },
   auth: {
-    title: '身份认证门禁',
-    desc: '转发至上游前校验账号密码，适合保护管理后台或测试环境',
+    titleEn: 'Authentication',
+    titleZh: '身份认证门禁',
+    descEn:
+      'Require username and password verification before forwarding to upstream services',
+    descZh: '转发至上游前校验账号密码，适合保护管理后台或测试环境',
   },
   dynamic: {
-    title: '动态防护混淆',
-    desc: '对返回的 HTML / JS 响应动态随机封装，对抗自动化抓取与分析',
+    titleEn: 'Dynamic Protection',
+    titleZh: '动态防护混淆',
+    descEn:
+      'Dynamically obfuscate HTML and JS responses with per-request nonces to deter scraping',
+    descZh: '对返回的 HTML / JS 响应动态随机封装，对抗自动化抓取与分析',
   },
   cc: {
-    title: '站点 CC 频率限制',
-    desc: '统计单 IP 在时间窗口内的请求次数，超限时自动触发防御动作',
+    titleEn: 'Rate Limiting',
+    titleZh: '站点 CC 频率限制',
+    descEn:
+      'Track per-IP request rates over a sliding window and enforce actions when limits are exceeded',
+    descZh: '统计单 IP 在时间窗口内的请求次数，超限时自动触发防御动作',
   },
 }
 
@@ -62,6 +78,7 @@ export function GateQuickDialog({
   onClose,
   onSave,
 }: GateQuickDialogProps) {
+  const { t } = useI18n()
   const [draft, setDraft] = useState<RouteConfig | null>(null)
   const [pathsText, setPathsText] = useState('')
   const [newUser, setNewUser] = useState('')
@@ -88,13 +105,17 @@ export function GateQuickDialog({
   }, [site, gate])
 
   if (!draft || !gate) return null
-  const meta = GATE_META[gate]
+  const metaEntry = GATE_META[gate]
+  const meta = {
+    title: t(metaEntry.titleEn, metaEntry.titleZh),
+    desc: t(metaEntry.descEn, metaEntry.descZh),
+  }
 
   const handleAddAuthUser = () => {
     const u = newUser.trim()
     const p = newPass.trim()
     if (!u || !p) {
-      setError('请输入用户名和密码')
+      setError(t('Enter a username and password', '请输入用户名和密码'))
       return
     }
     setError(null)
@@ -123,7 +144,12 @@ export function GateQuickDialog({
     } else if (gate === 'auth') {
       next.auth.exclude_paths = parsePaths(pathsText)
       if (next.auth.enabled && next.auth.users.length === 0) {
-        setError('请先至少添加一个允许登录的账号，再开启身份认证')
+        setError(
+          t(
+            'Add at least one authorized account before enabling authentication',
+            '请先至少添加一个允许登录的账号，再开启身份认证'
+          )
+        )
         return
       }
     } else if (gate === 'dynamic') {
@@ -136,7 +162,11 @@ export function GateQuickDialog({
       await onSave(next, meta.title)
       onClose()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败')
+      setError(
+        err instanceof Error
+          ? err.message
+          : t('Failed to save settings', '保存失败')
+      )
     } finally {
       setSaving(false)
     }
@@ -158,9 +188,14 @@ export function GateQuickDialog({
             <>
               <div className='flex items-center justify-between rounded-lg border p-3.5'>
                 <div>
-                  <div className='text-sm font-medium'>开启人机验证</div>
+                  <div className='text-sm font-medium'>
+                    {t('Enable CAPTCHA', '开启人机验证')}
+                  </div>
                   <div className='text-xs text-muted-foreground'>
-                    首次访问弹出验证页，通过后在有效期内免验证
+                    {t(
+                      'Present a challenge on first visit; verified visitors bypass it until the token expires',
+                      '首次访问弹出验证页，通过后在有效期内免验证'
+                    )}
                   </div>
                 </div>
                 <Switch
@@ -175,12 +210,24 @@ export function GateQuickDialog({
               </div>
 
               <div className='grid gap-2'>
-                <Label>验证难度</Label>
+                <Label>{t('Challenge Difficulty', '验证难度')}</Label>
                 <div className='grid grid-cols-3 gap-2'>
                   {[
-                    { bits: 10, label: '轻量 10bit', hint: '~5ms' },
-                    { bits: 12, label: '标准 12bit', hint: '~20ms' },
-                    { bits: 15, label: '高强 15bit', hint: '~150ms' },
+                    {
+                      bits: 10,
+                      label: t('Light (10-bit)', '轻量 10bit'),
+                      hint: '~5ms',
+                    },
+                    {
+                      bits: 12,
+                      label: t('Standard (12-bit)', '标准 12bit'),
+                      hint: '~20ms',
+                    },
+                    {
+                      bits: 15,
+                      label: t('High (15-bit)', '高强 15bit'),
+                      hint: '~150ms',
+                    },
                   ].map((opt) => (
                     <button
                       key={opt.bits}
@@ -208,7 +255,9 @@ export function GateQuickDialog({
 
               <div className='grid gap-3 sm:grid-cols-2'>
                 <div className='grid gap-1.5'>
-                  <Label className='text-xs'>放行有效期 (秒)</Label>
+                  <Label className='text-xs'>
+                    {t('Pass TTL (s)', '放行有效期 (秒)')}
+                  </Label>
                   <Input
                     type='number'
                     min={60}
@@ -225,7 +274,12 @@ export function GateQuickDialog({
                   />
                 </div>
                 <div className='grid gap-1.5'>
-                  <Label className='text-xs'>生效路径（留空全站）</Label>
+                  <Label className='text-xs'>
+                    {t(
+                      'Target Paths (blank for entire site)',
+                      '生效路径（留空全站）'
+                    )}
+                  </Label>
                   <Input
                     value={pathsText}
                     onChange={(e) => setPathsText(e.target.value)}
@@ -242,9 +296,14 @@ export function GateQuickDialog({
             <>
               <div className='flex items-center justify-between rounded-lg border p-3.5'>
                 <div>
-                  <div className='text-sm font-medium'>开启身份认证门禁</div>
+                  <div className='text-sm font-medium'>
+                    {t('Enable Authentication', '开启身份认证门禁')}
+                  </div>
                   <div className='text-xs text-muted-foreground'>
-                    未登录访问者将先被引导至 NanoWAF 认证页
+                    {t(
+                      'Redirect unauthenticated visitors to the NanoWAF login page',
+                      '未登录访问者将先被引导至 NanoWAF 认证页'
+                    )}
                   </div>
                 </div>
                 <Switch
@@ -259,14 +318,19 @@ export function GateQuickDialog({
                 <Alert variant='destructive'>
                   <AlertTriangle className='size-4' />
                   <AlertDescription>
-                    当前尚未配置任何登录账号，请先在下方添加至少一个用户名和密码。
+                    {t(
+                      'No authorized accounts configured. Add at least one username and password below.',
+                      '当前尚未配置任何登录账号，请先在下方添加至少一个用户名和密码。'
+                    )}
                   </AlertDescription>
                 </Alert>
               )}
 
               <div className='grid gap-3 sm:grid-cols-2'>
                 <div className='grid gap-1.5'>
-                  <Label className='text-xs'>登录页标题</Label>
+                  <Label className='text-xs'>
+                    {t('Login Page Title', '登录页标题')}
+                  </Label>
                   <Input
                     value={draft.auth.title}
                     onChange={(e) =>
@@ -278,7 +342,9 @@ export function GateQuickDialog({
                   />
                 </div>
                 <div className='grid gap-1.5'>
-                  <Label className='text-xs'>免认证排除路径</Label>
+                  <Label className='text-xs'>
+                    {t('Excluded Paths', '免认证排除路径')}
+                  </Label>
                   <Input
                     value={pathsText}
                     onChange={(e) => setPathsText(e.target.value)}
@@ -290,20 +356,23 @@ export function GateQuickDialog({
 
               <div className='space-y-2 rounded-lg border bg-muted/20 p-3'>
                 <Label className='text-xs'>
-                  授权账号列表 ({draft.auth.users.length})
+                  {t(
+                    `Authorized Accounts (${draft.auth.users.length})`,
+                    `授权账号列表 (${draft.auth.users.length})`
+                  )}
                 </Label>
                 <div className='flex gap-2'>
                   <Input
                     value={newUser}
                     onChange={(e) => setNewUser(e.target.value)}
-                    placeholder='用户名'
+                    placeholder={t('Username', '用户名')}
                     className='h-8 text-xs'
                   />
                   <Input
                     type='password'
                     value={newPass}
                     onChange={(e) => setNewPass(e.target.value)}
-                    placeholder='密码'
+                    placeholder={t('Password', '密码')}
                     className='h-8 text-xs'
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
@@ -320,7 +389,7 @@ export function GateQuickDialog({
                     onClick={handleAddAuthUser}
                   >
                     <Plus className='size-3.5' />
-                    添加
+                    {t('Add', '添加')}
                   </Button>
                 </div>
 
@@ -334,7 +403,11 @@ export function GateQuickDialog({
                         <span className='font-mono'>
                           {u.username}{' '}
                           <span className='font-sans text-muted-foreground'>
-                            ({u.password_hash ? '已设新密码' : '保留原密码'})
+                            (
+                            {u.password_hash
+                              ? t('new password set', '已设新密码')
+                              : t('existing password', '保留原密码')}
+                            )
                           </span>
                         </span>
                         <Button
@@ -369,9 +442,14 @@ export function GateQuickDialog({
             <>
               <div className='flex items-center justify-between rounded-lg border p-3.5'>
                 <div>
-                  <div className='text-sm font-medium'>开启动态防护</div>
+                  <div className='text-sm font-medium'>
+                    {t('Enable Dynamic Protection', '开启动态防护')}
+                  </div>
                   <div className='text-xs text-muted-foreground'>
-                    每次响应自动使用随机 Nonce 封装页面结构
+                    {t(
+                      'Wrap page responses with a fresh random nonce on every request',
+                      '每次响应自动使用随机 Nonce 封装页面结构'
+                    )}
                   </div>
                 </div>
                 <Switch
@@ -390,7 +468,9 @@ export function GateQuickDialog({
 
               <div className='space-y-2.5'>
                 <div className='flex items-center justify-between rounded-lg border p-3'>
-                  <span className='text-sm'>HTML 动态混淆</span>
+                  <span className='text-sm'>
+                    {t('HTML Obfuscation', 'HTML 动态混淆')}
+                  </span>
                   <Switch
                     checked={draft.dynamic_protect.protect_html}
                     onCheckedChange={(v) =>
@@ -405,7 +485,9 @@ export function GateQuickDialog({
                   />
                 </div>
                 <div className='flex items-center justify-between rounded-lg border p-3'>
-                  <span className='text-sm'>JS 动态混淆</span>
+                  <span className='text-sm'>
+                    {t('JS Obfuscation', 'JS 动态混淆')}
+                  </span>
                   <Switch
                     checked={draft.dynamic_protect.protect_js}
                     onCheckedChange={(v) =>
@@ -422,7 +504,12 @@ export function GateQuickDialog({
               </div>
 
               <div className='grid gap-1.5'>
-                <Label className='text-xs'>生效路径（留空全站）</Label>
+                <Label className='text-xs'>
+                  {t(
+                    'Target Paths (blank for entire site)',
+                    '生效路径（留空全站）'
+                  )}
+                </Label>
                 <Input
                   value={pathsText}
                   onChange={(e) => setPathsText(e.target.value)}
@@ -438,9 +525,14 @@ export function GateQuickDialog({
             <>
               <div className='flex items-center justify-between rounded-lg border p-3.5'>
                 <div>
-                  <div className='text-sm font-medium'>开启站点 CC 限频</div>
+                  <div className='text-sm font-medium'>
+                    {t('Enable Rate Limiting', '开启站点 CC 限频')}
+                  </div>
                   <div className='text-xs text-muted-foreground'>
-                    单 IP 超过频次上限时自动执行下方防护动作
+                    {t(
+                      'Enforce the selected action when a single IP exceeds the request limit',
+                      '单 IP 超过频次上限时自动执行下方防护动作'
+                    )}
                   </div>
                 </div>
                 <Switch
@@ -453,7 +545,9 @@ export function GateQuickDialog({
 
               <div className='grid grid-cols-2 gap-3'>
                 <div className='grid gap-1.5'>
-                  <Label className='text-xs'>时间窗口 (秒)</Label>
+                  <Label className='text-xs'>
+                    {t('Window (s)', '时间窗口 (秒)')}
+                  </Label>
                   <Input
                     type='number'
                     min={1}
@@ -470,7 +564,9 @@ export function GateQuickDialog({
                   />
                 </div>
                 <div className='grid gap-1.5'>
-                  <Label className='text-xs'>最大请求数</Label>
+                  <Label className='text-xs'>
+                    {t('Max Requests', '最大请求数')}
+                  </Label>
                   <Input
                     type='number'
                     min={1}
@@ -490,7 +586,9 @@ export function GateQuickDialog({
 
               <div className='grid grid-cols-2 gap-3'>
                 <div className='grid gap-1.5'>
-                  <Label className='text-xs'>超限处置动作</Label>
+                  <Label className='text-xs'>
+                    {t('Exceed Action', '超限处置动作')}
+                  </Label>
                   <Select
                     value={draft.cc.action}
                     onValueChange={(v) =>
@@ -504,15 +602,25 @@ export function GateQuickDialog({
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value='challenge'>人机验证</SelectItem>
-                      <SelectItem value='block'>硬阻断 429</SelectItem>
-                      <SelectItem value='tarpit'>Tarpit 延迟</SelectItem>
-                      <SelectItem value='quarantine'>临时隔离</SelectItem>
+                      <SelectItem value='challenge'>
+                        {t('CAPTCHA', '人机验证')}
+                      </SelectItem>
+                      <SelectItem value='block'>
+                        {t('Block (429)', '硬阻断 429')}
+                      </SelectItem>
+                      <SelectItem value='tarpit'>
+                        {t('Tarpit Delay', 'Tarpit 延迟')}
+                      </SelectItem>
+                      <SelectItem value='quarantine'>
+                        {t('Quarantine', '临时隔离')}
+                      </SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
                 <div className='grid gap-1.5'>
-                  <Label className='text-xs'>封禁时长 (秒)</Label>
+                  <Label className='text-xs'>
+                    {t('Ban Duration (s)', '封禁时长 (秒)')}
+                  </Label>
                   <Input
                     type='number'
                     min={10}
@@ -537,10 +645,12 @@ export function GateQuickDialog({
           <span className='self-center text-xs text-destructive'>{error}</span>
           <div className='flex items-center gap-2'>
             <Button variant='outline' onClick={onClose}>
-              取消
+              {t('Cancel', '取消')}
             </Button>
             <Button onClick={handleSubmit} disabled={saving}>
-              {saving ? '保存中...' : '保存生效'}
+              {saving
+                ? t('Saving...', '保存中...')
+                : t('Save Changes', '保存生效')}
             </Button>
           </div>
         </DialogFooter>

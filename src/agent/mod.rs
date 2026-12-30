@@ -1,13 +1,20 @@
-use crate::config::L2AgentConfig;
+use crate::config::{is_loopback_ip, L2AgentConfig};
 use crate::normalize::{truncate, ExtractionResult};
 use crate::rules::CompiledAgentSigs;
 use crate::types::{FieldKind, Finding, Layer, RequestContext, Severity};
 use dashmap::DashMap;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xxhash_rust::xxh3::xxh3_64;
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone)]
 pub struct AgentEvaluation {
@@ -22,6 +29,9 @@ pub struct AgentEvaluation {
 #[derive(Debug, Clone, Serialize)]
 pub struct QuarantinedClientInfo {
     pub client_id: String,
+    pub client_ip: String,
+    /// "sinkhole" | "ai_quarantine"
+    pub ban_kind: String,
     pub remaining_secs: u64,
     pub agent_risk_score: u32,
     pub mutation_events: u32,
@@ -152,6 +162,12 @@ pub struct AgentDefenseEngine {
     entity_aliases: DashMap<u64, String>,
     /// Confirmed attacker IP -> canonical sinkholed/quarantined entity_id (prevents escaping via header/UA tweaks)
     ip_aliases: DashMap<String, String>,
+    /// Revoked canary entity_hash -> unix timestamp (seconds) of explicit unban so stale browser cookies never re-trigger Sinkhole
+    revoked_canary_entities: DashMap<u64, u64>,
+    /// Revoked client IP -> unix timestamp (seconds) of explicit unban
+    revoked_canary_ips: DashMap<String, u64>,
+    /// Global unix timestamp bumped when "Release All" is triggered
+    global_canary_revoked_at: AtomicU64,
     /// Target route template -> recent 4xx/5xx/attack timestamps across ALL IPs (anti-proxy-pool heat)
     route_heat: DashMap<String, VecDeque<Instant>>,
     profiles: DashMap<(String, String), ParamProfile>,
@@ -170,10 +186,32 @@ impl AgentDefenseEngine {
             clients: DashMap::new(),
             entity_aliases: DashMap::new(),
             ip_aliases: DashMap::new(),
+            revoked_canary_entities: DashMap::new(),
+            revoked_canary_ips: DashMap::new(),
+            global_canary_revoked_at: AtomicU64::new(0),
             route_heat: DashMap::new(),
             profiles: DashMap::new(),
             active_tarpits: AtomicUsize::new(0),
         }
+    }
+
+    /// Returns true if a canary token was issued at or before an explicit unban/clear event for this entity or IP.
+    pub fn is_canary_revoked(&self, entity_hash: u64, client_ip: &str, issued_ts: u64) -> bool {
+        let global_revoked = self.global_canary_revoked_at.load(Ordering::Relaxed);
+        if global_revoked > 0 && issued_ts <= global_revoked {
+            return true;
+        }
+        if let Some(rev_ts) = self.revoked_canary_entities.get(&entity_hash) {
+            if issued_ts <= *rev_ts {
+                return true;
+            }
+        }
+        if let Some(rev_ts) = self.revoked_canary_ips.get(client_ip) {
+            if issued_ts <= *rev_ts {
+                return true;
+            }
+        }
+        false
     }
 
     /// Build composite client identity:
@@ -402,38 +440,43 @@ impl AgentDefenseEngine {
         let state = entry.value_mut();
         state.prune(now, window);
 
-        // 1. Existing quarantine check
-        if let Some(until) = state.quarantined_until {
-            let rem = until.saturating_duration_since(now).as_secs();
-            quarantined = true;
-            break_feedback_loop = cfg.break_feedback_loop;
-            tarpit_ms = if cfg.break_feedback_loop {
-                cfg.tarpit_max_ms.min(1500)
-            } else {
-                0
-            };
-            findings.push(Finding {
-                layer: Layer::L2AntiAgent,
-                category: "agent_quarantine".into(),
-                rule_id: "L2-QUARANTINED".into(),
-                severity: Severity::Critical,
-                score: 100,
-                location: "session".into(),
-                matched_sample: format!("remaining={}s reason={}", rem, state.quarantine_reason),
-                explanation: format!(
-                    "Client session is quarantined ({rem}s left): {}",
-                    state.quarantine_reason
-                ),
-                token_trace: Some(format!("client={client_id}")),
-            });
-            return AgentEvaluation {
-                client_id,
-                findings,
-                agent_risk_score: state.risk_score.max(100),
-                break_feedback_loop,
-                tarpit_ms,
-                quarantined,
-            };
+        let allow_auto_ban =
+            cfg.auto_ban_enabled && !(cfg.exempt_loopback_auto_ban && is_loopback_ip(&req.client_ip));
+
+        // 1. Existing quarantine check (skipped if auto_ban_enabled is turned off or IP is loopback-exempt)
+        if allow_auto_ban {
+            if let Some(until) = state.quarantined_until {
+                let rem = until.saturating_duration_since(now).as_secs();
+                quarantined = true;
+                break_feedback_loop = cfg.break_feedback_loop;
+                tarpit_ms = if cfg.break_feedback_loop {
+                    cfg.tarpit_max_ms.min(1500)
+                } else {
+                    0
+                };
+                findings.push(Finding {
+                    layer: Layer::L2AntiAgent,
+                    category: "agent_quarantine".into(),
+                    rule_id: "L2-QUARANTINED".into(),
+                    severity: Severity::Critical,
+                    score: 100,
+                    location: "session".into(),
+                    matched_sample: format!("remaining={}s reason={}", rem, state.quarantine_reason),
+                    explanation: format!(
+                        "Client session is quarantined ({rem}s left): {}",
+                        state.quarantine_reason
+                    ),
+                    token_trace: Some(format!("client={client_id}")),
+                });
+                return AgentEvaluation {
+                    client_id,
+                    findings,
+                    agent_risk_score: state.risk_score.max(100),
+                    break_feedback_loop,
+                    tarpit_ms,
+                    quarantined,
+                };
+            }
         }
 
         // 2. Honeypot trap detection (zero-FP high-confidence automated scanner / agent signal)
@@ -444,9 +487,11 @@ impl AgentDefenseEngine {
             .any(|hp| canon_lower == hp.to_ascii_lowercase())
         {
             state.risk_score = state.risk_score.saturating_add(95);
-            state.quarantined_until = Some(now + Duration::from_secs(cfg.quarantine_secs));
-            state.quarantine_reason = format!("honeypot_hit({})", extraction.canonical_path);
-            quarantined = true;
+            if allow_auto_ban {
+                state.quarantined_until = Some(now + Duration::from_secs(cfg.quarantine_secs));
+                state.quarantine_reason = format!("honeypot_hit({})", extraction.canonical_path);
+                quarantined = true;
+            }
             break_feedback_loop = cfg.break_feedback_loop;
             tarpit_ms = cfg.tarpit_base_ms;
             findings.push(Finding {
@@ -582,19 +627,21 @@ impl AgentDefenseEngine {
                 break_feedback_loop = cfg.break_feedback_loop;
                 tarpit_ms = tarpit_ms.max(delay);
                 state.risk_score = state.risk_score.saturating_add(60);
-                state.quarantined_until = Some(now + Duration::from_secs(cfg.quarantine_secs));
-                state.quarantine_reason = if max_mutations_for_target as u32 >= cfg.mutation_loop_threshold {
-                    format!(
-                        "adaptive_mutation_loop({} variants on {})",
-                        max_mutations_for_target, target_desc
-                    )
-                } else {
-                    format!(
-                        "cross_param_agent_spray({} variants)",
-                        state.cross_param_mutations.len()
-                    )
-                };
-                quarantined = true;
+                if allow_auto_ban {
+                    state.quarantined_until = Some(now + Duration::from_secs(cfg.quarantine_secs));
+                    state.quarantine_reason = if max_mutations_for_target as u32 >= cfg.mutation_loop_threshold {
+                        format!(
+                            "adaptive_mutation_loop({} variants on {})",
+                            max_mutations_for_target, target_desc
+                        )
+                    } else {
+                        format!(
+                            "cross_param_agent_spray({} variants)",
+                            state.cross_param_mutations.len()
+                        )
+                    };
+                    quarantined = true;
+                }
 
                 findings.push(Finding {
                     layer: Layer::L2AntiAgent,
@@ -750,14 +797,17 @@ impl AgentDefenseEngine {
     }
 
     pub fn list_quarantined(&self) -> Vec<QuarantinedClientInfo> {
-        // Post-upstream error status also feeds route heat
         let now = Instant::now();
         let mut out = Vec::new();
         for entry in self.clients.iter() {
+            let cid = entry.key();
+            let client_ip = extract_ip_from_client_id(cid);
             if let Some(until) = entry.value().quarantined_until {
                 if until > now {
                     out.push(QuarantinedClientInfo {
-                        client_id: entry.key().clone(),
+                        client_id: cid.clone(),
+                        client_ip,
+                        ban_kind: "ai_quarantine".to_string(),
                         remaining_secs: until.duration_since(now).as_secs(),
                         agent_risk_score: entry.value().risk_score,
                         mutation_events: entry.value().total_mutations,
@@ -767,7 +817,9 @@ impl AgentDefenseEngine {
             } else if let Some(until) = entry.value().sinkhole_until {
                 if until > now {
                     out.push(QuarantinedClientInfo {
-                        client_id: entry.key().clone(),
+                        client_id: cid.clone(),
+                        client_ip,
+                        ban_kind: "sinkhole".to_string(),
                         remaining_secs: until.duration_since(now).as_secs(),
                         agent_risk_score: entry.value().risk_score,
                         mutation_events: entry.value().total_mutations,
@@ -780,7 +832,37 @@ impl AgentDefenseEngine {
     }
 
     pub fn unquarantine(&self, client_id: &str) -> bool {
-        self.ip_aliases.retain(|_, v| v != client_id);
+        let now_ts = unix_now_secs();
+        let entity_hash = xxh3_64(client_id.as_bytes());
+        self.revoked_canary_entities.insert(entity_hash, now_ts);
+
+        // Also revoke any aliased entity hashes & IPs pointing to this client_id so stale browser cookies never re-ban!
+        let mut related_hashes = Vec::new();
+        for entry in self.entity_aliases.iter() {
+            if entry.value() == client_id {
+                related_hashes.push(*entry.key());
+            }
+        }
+        for h in related_hashes {
+            self.revoked_canary_entities.insert(h, now_ts);
+            self.entity_aliases.remove(&h);
+        }
+
+        let mut related_ips = Vec::new();
+        for entry in self.ip_aliases.iter() {
+            if entry.value() == client_id {
+                related_ips.push(entry.key().clone());
+            }
+        }
+        for ip in related_ips {
+            self.revoked_canary_ips.insert(ip.clone(), now_ts);
+            self.ip_aliases.remove(&ip);
+        }
+        let base_ip = extract_ip_from_client_id(client_id);
+        if !base_ip.is_empty() && base_ip != "unknown" {
+            self.revoked_canary_ips.insert(base_ip, now_ts);
+        }
+
         if let Some(mut entry) = self.clients.get_mut(client_id) {
             entry.quarantined_until = None;
             entry.quarantine_reason.clear();
@@ -797,8 +879,35 @@ impl AgentDefenseEngine {
         }
     }
 
+    /// Unban every active quarantine/sinkhole session matching an IP address.
+    pub fn unquarantine_ip(&self, ip: &str) -> usize {
+        let now_ts = unix_now_secs();
+        self.revoked_canary_ips.insert(ip.to_string(), now_ts);
+        let mut matching_ids: Vec<String> = self
+            .clients
+            .iter()
+            .filter(|e| extract_ip_from_client_id(e.key()) == ip)
+            .map(|e| e.key().clone())
+            .collect();
+        if let Some(alias) = self.ip_aliases.get(ip) {
+            let cid = alias.value().clone();
+            if !matching_ids.contains(&cid) {
+                matching_ids.push(cid);
+            }
+        }
+        let mut released = 0usize;
+        for cid in matching_ids {
+            if self.unquarantine(&cid) {
+                released += 1;
+            }
+        }
+        released
+    }
+
     pub fn clear_all_quarantines(&self) -> usize {
         let now = Instant::now();
+        let now_ts = unix_now_secs();
+        self.global_canary_revoked_at.store(now_ts, Ordering::Relaxed);
         let mut cleared = 0usize;
         for mut entry in self.clients.iter_mut() {
             let was_active = entry
@@ -822,6 +931,7 @@ impl AgentDefenseEngine {
             }
         }
         self.ip_aliases.clear();
+        self.entity_aliases.clear();
         cleared
     }
 
@@ -922,4 +1032,16 @@ fn inspect_automation_headers(
     }
 
     None
+}
+
+fn extract_ip_from_client_id(cid: &str) -> String {
+    if let Some((prefix, _)) = cid.split_once('#') {
+        if prefix != "auth" && prefix != "entity" && !prefix.is_empty() {
+            return prefix.to_string();
+        }
+    }
+    if cid.parse::<std::net::IpAddr>().is_ok() {
+        return cid.to_string();
+    }
+    "unknown".to_string()
 }

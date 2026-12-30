@@ -224,11 +224,11 @@ pub fn build_captcha_page(
     let safe_redirect = html_escape(redirect_uri);
     format!(
         r#"<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>人机验证 · {safe_site}</title>
+<title>Human Verification · {safe_site}</title>
 <style>
   *{{box-sizing:border-box}}
   body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#fafafa;color:#09090b;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}}
@@ -249,10 +249,10 @@ pub fn build_captcha_page(
 <body>
 <div class="card">
   <div class="shield">{BRAND_LOGO_SVG}</div>
-  <h1>安全人机验证</h1>
-  <p>正在保护 <b>{safe_site}</b> 免受恶意爬虫与自动化攻击。请点击下方按钮完成浏览器环境核验。</p>
-  <div class="track"><div class="fill" id="fill"></div><div class="label" id="status">点击下方按钮验证真人身份</div></div>
-  <button class="btn" id="verifyBtn" onclick="startVerify()">点击验证我是真人</button>
+  <h1>Human Verification</h1>
+  <p>Protecting <b>{safe_site}</b> from automated scrapers and bots. Click the button below to verify your browser.</p>
+  <div class="track"><div class="fill" id="fill"></div><div class="label" id="status">Click below to verify you are human</div></div>
+  <button class="btn" id="verifyBtn" onclick="startVerify()">Verify I am human</button>
   <div class="meta">Protected by NanoWAF • Challenge v1</div>
 </div>
 <script>
@@ -309,7 +309,7 @@ async function startVerify() {{
   const status = document.getElementById('status');
   const fill = document.getElementById('fill');
   btn.disabled = true;
-  status.textContent = '正在执行安全计算校验...';
+  status.textContent = 'Running browser verification challenge...';
   fill.style.width = '45%';
 
   let sol = 0;
@@ -321,7 +321,7 @@ async function startVerify() {{
   }}
 
   fill.style.width = '85%';
-  status.textContent = '校验完成，正在签发通行凭证...';
+  status.textContent = 'Challenge solved, issuing access token...';
   const resp = await fetch('{CHALLENGE_VERIFY_PATH}', {{
     method: 'POST',
     headers: {{ 'Content-Type': 'application/json' }},
@@ -330,12 +330,12 @@ async function startVerify() {{
   if (resp.ok) {{
     fill.style.width = '100%';
     status.style.color = '#fff';
-    status.textContent = '验证通过，正在跳转...';
+    status.textContent = 'Verified, redirecting...';
     window.location.href = REDIRECT || '/';
   }} else {{
     btn.disabled = false;
     fill.style.width = '0%';
-    status.textContent = '验证失败，请重试';
+    status.textContent = 'Verification failed, please try again';
   }}
 }}
 </script>
@@ -345,7 +345,7 @@ async function startVerify() {{
 }
 
 // ---------------------------------------------------------------------------
-// 2. Site Identity Authentication Gateway (SafeLine "身份认证")
+// 2. Site Identity Authentication Gateway
 // ---------------------------------------------------------------------------
 
 pub fn site_auth_applies_to_path(cfg: &SiteAuthConfig, path: &str) -> bool {
@@ -414,14 +414,14 @@ pub fn verify_site_auth_credentials(
 pub fn build_site_auth_page(site_name: &str, title: &str, redirect_uri: &str) -> String {
     let safe_site = html_escape(site_name);
     let safe_title = html_escape(if title.trim().is_empty() {
-        "访问身份认证"
+        "Access Authentication"
     } else {
         title
     });
     let safe_redirect = html_escape(redirect_uri);
     format!(
         r#"<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -446,16 +446,16 @@ pub fn build_site_auth_page(site_name: &str, title: &str, redirect_uri: &str) ->
 <div class="card">
   <span class="badge">NanoWAF Access Auth</span>
   <h1>{safe_title}</h1>
-  <p>站点 <b>{safe_site}</b> 已开启前置身份认证，请输入凭据继续访问。</p>
+  <p><b>{safe_site}</b> requires authentication. Enter your credentials to continue.</p>
   <form onsubmit="submitAuth(event)">
-    <label>用户名</label>
+    <label>Username</label>
     <input id="u" autocomplete="username" required />
-    <label>密码</label>
+    <label>Password</label>
     <input id="p" type="password" autocomplete="current-password" required />
     <div class="err" id="err"></div>
-    <button type="submit">验证并进入</button>
+    <button type="submit">Sign In</button>
   </form>
-  <div class="meta">Protected by NanoWAF • Zero-Unauthorized Access</div>
+  <div class="meta">Protected by NanoWAF • Access Gateway</div>
 </div>
 <script>
 async function submitAuth(e) {{
@@ -475,7 +475,7 @@ async function submitAuth(e) {{
     window.location.href = '{safe_redirect}' || '/';
   }} else {{
     const j = await r.json().catch(() => ({{}}));
-    err.textContent = j.error || '用户名或密码错误';
+    err.textContent = j.error || 'Invalid username or password';
   }}
 }}
 </script>
@@ -485,7 +485,7 @@ async function submitAuth(e) {{
 }
 
 // ---------------------------------------------------------------------------
-// 3. HTML / JS Dynamic Protection (SafeLine "动态防护")
+// 3. HTML / JS Dynamic Protection
 // ---------------------------------------------------------------------------
 
 pub fn apply_dynamic_protection(
@@ -550,6 +550,15 @@ pub struct CcDecision {
     pub ban_secs: u64,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CcBanInfo {
+    pub key: String,
+    pub client_ip: String,
+    pub rule_name: String,
+    pub action: CcAction,
+    pub remaining_secs: u64,
+}
+
 #[derive(Default)]
 pub struct CcLimiter {
     windows: DashMap<String, VecDeque<Instant>>,
@@ -559,6 +568,64 @@ pub struct CcLimiter {
 impl CcLimiter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn list_active_bans(&self) -> Vec<CcBanInfo> {
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for entry in self.bans.iter() {
+            let (until, action, rule_name) = entry.value();
+            if *until > now {
+                let key = entry.key().clone();
+                let client_ip = extract_ip_from_cc_key(&key);
+                out.push(CcBanInfo {
+                    key,
+                    client_ip,
+                    rule_name: rule_name.clone(),
+                    action: *action,
+                    remaining_secs: until.duration_since(now).as_secs(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn active_ban_count(&self) -> usize {
+        let now = Instant::now();
+        self.bans.iter().filter(|e| e.value().0 > now).count()
+    }
+
+    pub fn unban_key(&self, key: &str) -> bool {
+        let removed_ban = self.bans.remove(key).is_some();
+        self.windows.remove(key);
+        removed_ban
+    }
+
+    pub fn unban_ip(&self, client_ip: &str) -> usize {
+        let suffix = format!(":{client_ip}");
+        let keys: Vec<String> = self
+            .bans
+            .iter()
+            .filter(|e| e.key().ends_with(&suffix))
+            .map(|e| e.key().clone())
+            .collect();
+        let mut removed = 0usize;
+        for k in keys {
+            if self.bans.remove(&k).is_some() {
+                removed += 1;
+            }
+            self.windows.remove(&k);
+        }
+        let win_keys: Vec<String> = self
+            .windows
+            .iter()
+            .filter(|e| e.key().ends_with(&suffix))
+            .map(|e| e.key().clone())
+            .collect();
+        for k in win_keys {
+            self.windows.remove(&k);
+        }
+        removed
     }
 
     pub fn clear_all_bans(&self) -> usize {
@@ -729,7 +796,7 @@ pub fn build_html_block_page(
     let _accent = if is_rate_limit { "#f59e0b" } else { "#ea580c" };
     format!(
         r#"<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -763,4 +830,13 @@ pub fn html_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+fn extract_ip_from_cc_key(key: &str) -> String {
+    // Key formats: "site:<site_id>:<ip>" or "rule:<rule_id>:<ip>"
+    // Note: IPv6 addresses contain ':', so split first two colons only!
+    let mut parts = key.splitn(3, ':');
+    let _kind = parts.next();
+    let _id = parts.next();
+    parts.next().unwrap_or(key).to_string()
 }

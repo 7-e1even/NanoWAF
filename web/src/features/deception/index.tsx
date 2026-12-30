@@ -20,6 +20,7 @@ import type {
   TrapDef,
 } from '@/types/api'
 import { api } from '@/lib/api'
+import { tr, useI18n } from '@/lib/i18n'
 import { useWafStore } from '@/stores/waf-store'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -45,25 +46,44 @@ import { AgentSigDialog, LureDialog, TrapDialog } from './bundle-dialogs'
 
 type HoneypotTab = 'traps' | 'lures' | 'scanners' | 'quarantine' | 'test'
 
-function formatLureTrigger(trigger: string): string {
-  if (trigger === '4xx') return '访问 404/报错页时'
-  if (trigger === 'scanner') return '识别到扫描器时'
-  if (trigger === 'suspect') return '可疑探测时'
-  if (trigger === 'always') return '所有响应'
+function formatLureTrigger(trigger: string, isZh: boolean): string {
+  if (trigger === '4xx') {
+    return isZh ? '访问 404/报错页时' : 'On 4xx / error responses'
+  }
+  if (trigger === 'scanner') {
+    return isZh ? '识别到扫描器时' : 'When scanner detected'
+  }
+  if (trigger === 'suspect') {
+    return isZh ? '可疑探测时' : 'On suspicious probes'
+  }
+  if (trigger === 'always') {
+    return isZh ? '所有响应' : 'All responses'
+  }
   if (trigger.startsWith('path_prefix:')) {
-    return `访问 ${trigger.slice('path_prefix:'.length)} 时`
+    const prefix = trigger.slice('path_prefix:'.length)
+    return isZh ? `访问 ${prefix} 时` : `On ${prefix}`
   }
   return trigger
 }
 
-function formatLurePlace(place: string, headerName?: string | null): string {
+function formatLurePlace(
+  place: string,
+  isZh: boolean,
+  headerName?: string | null
+): string {
   const base =
     place === 'header'
-      ? 'HTTP 响应头'
+      ? isZh
+        ? 'HTTP 响应头'
+        : 'HTTP Header'
       : place === 'html_comment'
-        ? '网页注释'
+        ? isZh
+          ? '网页注释'
+          : 'HTML Comment'
         : place === 'html_script'
-          ? '网页脚本'
+          ? isZh
+            ? '网页脚本'
+            : 'HTML Script'
           : place === 'robots'
             ? 'robots.txt'
             : place
@@ -76,6 +96,7 @@ type DeleteTarget =
   | { kind: 'sig'; pattern: string; label: string }
 
 export function DeceptionHubPage() {
+  const { t, isZh } = useI18n()
   const search = useSearch({ from: '/_authenticated/deception/' })
   const setRuleBundle = useWafStore((s) => s.setRuleBundle)
   const quarantinedCount = useWafStore((s) => s.quarantinedCount)
@@ -108,7 +129,14 @@ export function DeceptionHubPage() {
       setBundle(data)
       if (data.summary) setRuleBundle(data.summary)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载蜜罐与扫描器配置失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : tr(
+              'Failed to load honeypot and scanner configuration',
+              '加载蜜罐与扫描器配置失败'
+            )
+      )
     }
   }, [setRuleBundle])
 
@@ -122,9 +150,14 @@ export function DeceptionHubPage() {
       const res = await api.reloadRules()
       if (res.summary) setRuleBundle(res.summary)
       await loadBundle()
-      toast.success('蜜罐与扫描器配置已热重载')
+      toast.success(
+        t(
+          'Honeypot and scanner configuration hot reloaded',
+          '蜜罐与扫描器配置已热重载'
+        )
+      )
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '重载失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to reload', '重载失败'))
     } finally {
       setReloading(false)
     }
@@ -134,7 +167,9 @@ export function DeceptionHubPage() {
     const res = await api.saveBundleTrap(trap, isEdit)
     if (res.summary) setRuleBundle(res.summary)
     toast.success(
-      isEdit ? `蜜罐陷阱「${trap.id}」已更新` : `已新建蜜罐陷阱「${trap.id}」`
+      isEdit
+        ? t(`Trap "${trap.id}" updated`, `蜜罐陷阱「${trap.id}」已更新`)
+        : t(`Created trap "${trap.id}"`, `已新建蜜罐陷阱「${trap.id}」`)
     )
     await loadBundle()
   }
@@ -145,8 +180,8 @@ export function DeceptionHubPage() {
       prev
         ? {
             ...prev,
-            honeypot_traps: prev.honeypot_traps.map((t) =>
-              t.id === trap.id ? { ...t, enabled: next } : t
+            honeypot_traps: prev.honeypot_traps.map((item) =>
+              item.id === trap.id ? { ...item, enabled: next } : item
             ),
           }
         : prev
@@ -154,11 +189,20 @@ export function DeceptionHubPage() {
     try {
       const res = await api.toggleBundleTrap(trap.id, next)
       if (res.summary) setRuleBundle(res.summary)
-      toast.success(`蜜罐陷阱「${trap.id}」已${next ? '启用' : '停用'}`)
+      toast.success(
+        t(
+          `Trap "${trap.id}" ${next ? 'enabled' : 'disabled'}`,
+          `蜜罐陷阱「${trap.id}」已${next ? '启用' : '停用'}`
+        )
+      )
       await loadBundle()
     } catch (err) {
       await loadBundle()
-      toast.error(err instanceof Error ? err.message : '切换失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to toggle status', '切换失败')
+      )
     }
   }
 
@@ -166,7 +210,9 @@ export function DeceptionHubPage() {
     const res = await api.saveBundleLure(lure, isEdit)
     if (res.summary) setRuleBundle(res.summary)
     toast.success(
-      isEdit ? `诱饵「${lure.id}」已更新` : `已新建诱饵「${lure.id}」`
+      isEdit
+        ? t(`Lure "${lure.id}" updated`, `诱饵「${lure.id}」已更新`)
+        : t(`Created lure "${lure.id}"`, `已新建诱饵「${lure.id}」`)
     )
     await loadBundle()
   }
@@ -186,11 +232,20 @@ export function DeceptionHubPage() {
     try {
       const res = await api.toggleBundleLure(lure.id, next)
       if (res.summary) setRuleBundle(res.summary)
-      toast.success(`诱饵「${lure.id}」已${next ? '启用' : '停用'}`)
+      toast.success(
+        t(
+          `Lure "${lure.id}" ${next ? 'enabled' : 'disabled'}`,
+          `诱饵「${lure.id}」已${next ? '启用' : '停用'}`
+        )
+      )
       await loadBundle()
     } catch (err) {
       await loadBundle()
-      toast.error(err instanceof Error ? err.message : '切换失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to toggle status', '切换失败')
+      )
     }
   }
 
@@ -204,8 +259,14 @@ export function DeceptionHubPage() {
     if (res.summary) setRuleBundle(res.summary)
     toast.success(
       payload.original_pattern
-        ? `扫描器特征「${payload.pattern}」已更新`
-        : `已新增扫描器特征「${payload.pattern}」`
+        ? t(
+            `Scanner signature "${payload.pattern}" updated`,
+            `扫描器特征「${payload.pattern}」已更新`
+          )
+        : t(
+            `Added scanner signature "${payload.pattern}"`,
+            `已新增扫描器特征「${payload.pattern}」`
+          )
     )
     await loadBundle()
   }
@@ -224,11 +285,13 @@ export function DeceptionHubPage() {
         const res = await api.deleteBundleAgentSig(deleteTarget.pattern)
         if (res.summary) setRuleBundle(res.summary)
       }
-      toast.success(`已删除「${deleteTarget.label}」`)
+      toast.success(
+        t(`Deleted "${deleteTarget.label}"`, `已删除「${deleteTarget.label}」`)
+      )
       setDeleteTarget(null)
       await loadBundle()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to delete', '删除失败'))
     } finally {
       setDeleting(false)
     }
@@ -268,7 +331,7 @@ export function DeceptionHubPage() {
 
       <Main className='space-y-6'>
         <PageHeader
-          title='蜜罐反制'
+          title={t('Deception', '蜜罐反制')}
           badge={
             <Badge
               variant={
@@ -278,11 +341,16 @@ export function DeceptionHubPage() {
               }
               className='rounded-full px-2.5 py-0.5 text-xs font-normal'
             >
-              指纹伪装{' '}
-              {bundle?.summary.fingerprint_chaos_enabled ? '已开启' : '已关闭'}
+              {t('Fingerprint Poisoning', '指纹伪装')}{' '}
+              {bundle?.summary.fingerprint_chaos_enabled
+                ? t('On', '已开启')
+                : t('Off', '已关闭')}
             </Badge>
           }
-          description='识别漏洞扫描器与 AI 自动化工具，埋设虚假路径陷阱与诱饵并将其拖入黑洞消耗'
+          description={t(
+            'Detect vulnerability scanners and AI agents, deploy decoy traps and lures, and divert attackers into a sinkhole.',
+            '识别漏洞扫描器与 AI 自动化工具，埋设虚假路径陷阱与诱饵并将其拖入黑洞消耗'
+          )}
           actions={
             (tab === 'traps' || tab === 'lures' || tab === 'scanners') && (
               <>
@@ -296,7 +364,7 @@ export function DeceptionHubPage() {
                   <RefreshCw
                     className={`size-3.5 ${reloading ? 'animate-spin' : ''}`}
                   />
-                  热重载
+                  {t('Hot Reload', '热重载')}
                 </Button>
                 <Button
                   size='sm'
@@ -316,10 +384,10 @@ export function DeceptionHubPage() {
                 >
                   <Plus className='size-4' />
                   {tab === 'traps'
-                    ? '新建蜜罐陷阱'
+                    ? t('New Trap', '新建蜜罐陷阱')
                     : tab === 'lures'
-                      ? '新建诱饵'
-                      : '新建扫描器特征'}
+                      ? t('New Lure', '新建诱饵')
+                      : t('New Scanner Signature', '新建扫描器特征')}
                 </Button>
               </>
             )
@@ -338,25 +406,28 @@ export function DeceptionHubPage() {
             <TabsList className='h-9 border border-border/70 bg-card p-1'>
               <TabsTrigger value='traps' className='h-7 gap-1.5 px-3.5 text-xs'>
                 <Crosshair className='size-3.5' />
-                蜜罐陷阱 ({allTraps.length})
+                {t(`Traps (${allTraps.length})`, `蜜罐陷阱 (${allTraps.length})`)}
               </TabsTrigger>
               <TabsTrigger value='lures' className='h-7 gap-1.5 px-3.5 text-xs'>
                 <Sparkles className='size-3.5' />
-                诱饵投放 ({allLures.length})
+                {t(`Lures (${allLures.length})`, `诱饵投放 (${allLures.length})`)}
               </TabsTrigger>
               <TabsTrigger
                 value='scanners'
                 className='h-7 gap-1.5 px-3.5 text-xs'
               >
                 <Radar className='size-3.5' />
-                扫描器识别 ({allSigs.length})
+                {t(
+                  `Scanners (${allSigs.length})`,
+                  `扫描器识别 (${allSigs.length})`
+                )}
               </TabsTrigger>
               <TabsTrigger
                 value='quarantine'
                 className='h-7 gap-1.5 px-3.5 text-xs'
               >
                 <Bot className='size-3.5' />
-                黑洞隔离
+                {t('Quarantine', '黑洞隔离')}
                 {quarantinedCount > 0 && (
                   <Badge
                     variant='destructive'
@@ -368,7 +439,7 @@ export function DeceptionHubPage() {
               </TabsTrigger>
               <TabsTrigger value='test' className='h-7 gap-1.5 px-3.5 text-xs'>
                 <FlaskConical className='size-3.5' />
-                在线测试
+                {t('Live Test', '在线测试')}
               </TabsTrigger>
             </TabsList>
 
@@ -378,29 +449,55 @@ export function DeceptionHubPage() {
                 <Input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder='搜索关键字、路径或特征...'
+                  placeholder={t(
+                    'Search keyword, path, or signature...',
+                    '搜索关键字、路径或特征...'
+                  )}
                   className='h-9 bg-card ps-8 text-xs'
                 />
               </div>
             )}
           </div>
 
-          {/* Tab 1: 蜜罐陷阱 */}
+          {/* Tab 1: Traps */}
           <TabsContent value='traps' className='space-y-3'>
             <div className='overflow-hidden rounded-xl border border-border/70 bg-card shadow-2xs'>
               <div className='border-b border-border/60 bg-muted/20 px-5 py-3 text-xs text-muted-foreground'>
-                当扫描器或 AI 探测访问以下虚假路径（如 <code>/.env</code>、<code>/.git/config</code>）时，不触达真实业务，直接返回逼真假数据并将其拖入黑洞。
+                {isZh ? (
+                  <>
+                    当扫描器或 AI 探测访问以下虚假路径（如 <code>/.env</code>、
+                    <code>/.git/config</code>
+                    ）时，不触达真实业务，直接返回逼真假数据并将其拖入黑洞。
+                  </>
+                ) : (
+                  <>
+                    When scanners or AI probes request decoy paths (such as{' '}
+                    <code>/.env</code> or <code>/.git/config</code>), intercept
+                    them before reaching upstream, return realistic fake data,
+                    and divert them into a sinkhole.
+                  </>
+                )}
               </div>
               <Table>
                 <TableHeader>
                   <TableRow className='bg-muted/30 hover:bg-muted/30'>
-                    <TableHead className='w-16 ps-5'>启用</TableHead>
-                    <TableHead>陷阱名称</TableHead>
-                    <TableHead>诱捕路径 / 匹配特征</TableHead>
-                    <TableHead>处置动作</TableHead>
-                    <TableHead>假响应状态 / 延迟</TableHead>
-                    <TableHead>伪造内容预览</TableHead>
-                    <TableHead className='pe-5 text-right'>操作</TableHead>
+                    <TableHead className='w-16 ps-5'>
+                      {t('Enabled', '启用')}
+                    </TableHead>
+                    <TableHead>{t('Trap Name', '陷阱名称')}</TableHead>
+                    <TableHead>
+                      {t('Trap Path / Pattern', '诱捕路径 / 匹配特征')}
+                    </TableHead>
+                    <TableHead>{t('Action', '处置动作')}</TableHead>
+                    <TableHead>
+                      {t('Response Status / Delay', '假响应状态 / 延迟')}
+                    </TableHead>
+                    <TableHead>
+                      {t('Decoy Body Preview', '伪造内容预览')}
+                    </TableHead>
+                    <TableHead className='pe-5 text-right'>
+                      {t('Actions', '操作')}
+                    </TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -410,68 +507,73 @@ export function DeceptionHubPage() {
                         colSpan={7}
                         className='py-12 text-center text-sm text-muted-foreground'
                       >
-                        暂无匹配的蜜罐陷阱
+                        {t('No matching traps', '暂无匹配的蜜罐陷阱')}
                       </TableCell>
                     </TableRow>
                   ) : (
-                    filteredTraps.map((t) => (
+                    filteredTraps.map((trap) => (
                       <TableRow
-                        key={t.id}
-                        className={!t.enabled ? 'opacity-60' : undefined}
+                        key={trap.id}
+                        className={!trap.enabled ? 'opacity-60' : undefined}
                       >
                         <TableCell className='ps-5'>
                           <Switch
-                            checked={t.enabled}
-                            onCheckedChange={() => handleToggleTrap(t)}
+                            checked={trap.enabled}
+                            onCheckedChange={() => handleToggleTrap(trap)}
                           />
                         </TableCell>
                         <TableCell className='max-w-[220px] whitespace-normal'>
-                          <div className='text-sm font-medium'>{t.name || t.id}</div>
+                          <div className='text-sm font-medium'>
+                            {trap.name || trap.id}
+                          </div>
                           <div className='font-mono text-xs text-muted-foreground'>
-                            {t.id}
+                            {trap.id}
                           </div>
                         </TableCell>
                         <TableCell className='max-w-[220px]'>
                           <div
                             className='truncate font-mono text-xs'
                             title={
-                              (t.method ? `[${t.method}] ` : '') +
-                              (t.path ||
-                                t.path_prefix ||
-                                t.path_regex ||
-                                t.query_regex ||
-                                t.body_regex ||
-                                (t.header_name
-                                  ? `${t.header_name}: ${t.header_regex}`
+                              (trap.method ? `[${trap.method}] ` : '') +
+                              (trap.path ||
+                                trap.path_prefix ||
+                                trap.path_regex ||
+                                trap.query_regex ||
+                                trap.body_regex ||
+                                (trap.header_name
+                                  ? `${trap.header_name}: ${trap.header_regex}`
                                   : '*'))
                             }
                           >
-                            {t.method ? `[${t.method}] ` : ''}
-                            {t.path ||
-                              t.path_prefix ||
-                              t.path_regex ||
-                              t.query_regex ||
-                              t.body_regex ||
-                              (t.header_name
-                                ? `${t.header_name}: ${t.header_regex}`
+                            {trap.method ? `[${trap.method}] ` : ''}
+                            {trap.path ||
+                              trap.path_prefix ||
+                              trap.path_regex ||
+                              trap.query_regex ||
+                              trap.body_regex ||
+                              (trap.header_name
+                                ? `${trap.header_name}: ${trap.header_regex}`
                                 : '*')}
                           </div>
                         </TableCell>
                         <TableCell>
-                          <ActionBadge action={t.action} />
+                          <ActionBadge action={trap.action} />
                         </TableCell>
                         <TableCell className='text-xs text-muted-foreground whitespace-nowrap tabular-nums'>
-                          返回 {t.status} ·{' '}
-                          {t.tarpit_ms > 0
-                            ? `拖慢 ${t.tarpit_ms}ms`
-                            : '无延迟'}
+                          {t(`HTTP ${trap.status}`, `返回 ${trap.status}`)} ·{' '}
+                          {trap.tarpit_ms > 0
+                            ? t(
+                                `${trap.tarpit_ms}ms tarpit`,
+                                `拖慢 ${trap.tarpit_ms}ms`
+                              )
+                            : t('No delay', '无延迟')}
                         </TableCell>
                         <TableCell className='max-w-[240px]'>
                           <div
                             className='truncate font-mono text-xs text-muted-foreground'
-                            title={t.body}
+                            title={trap.body}
                           >
-                            {t.body}
+                            {trap.body}
                           </div>
                         </TableCell>
                         <TableCell className='pe-5 text-right whitespace-nowrap'>
@@ -480,9 +582,9 @@ export function DeceptionHubPage() {
                               variant='ghost'
                               size='icon'
                               className='size-8'
-                              title='编辑陷阱'
+                              title={t('Edit trap', '编辑陷阱')}
                               onClick={() => {
-                                setEditingTrap(t)
+                                setEditingTrap(trap)
                                 setTrapDialogOpen(true)
                               }}
                             >
@@ -492,12 +594,12 @@ export function DeceptionHubPage() {
                               variant='ghost'
                               size='icon'
                               className='size-8 text-muted-foreground hover:text-destructive'
-                              title='删除陷阱'
+                              title={t('Delete trap', '删除陷阱')}
                               onClick={() =>
                                 setDeleteTarget({
                                   kind: 'trap',
-                                  id: t.id,
-                                  label: `${t.id} (${t.name})`,
+                                  id: trap.id,
+                                  label: `${trap.id} (${trap.name})`,
                                 })
                               }
                             >
@@ -513,21 +615,28 @@ export function DeceptionHubPage() {
             </div>
           </TabsContent>
 
-          {/* Tab 2: 诱饵投放 */}
+          {/* Tab 2: Lures */}
           <TabsContent value='lures' className='space-y-3'>
             <div className='overflow-hidden rounded-xl border border-border/70 bg-card shadow-2xs'>
               <div className='border-b border-border/60 bg-muted/20 px-5 py-3 text-xs text-muted-foreground'>
-                在 404 响应头或 robots.txt 中暗藏虚假接口线索（带无状态金丝雀标记），引诱自动化扫描器和 AI 顺藤摸瓜踩进蜜罐，不影响正常用户页面。
+                {t(
+                  'Inject fake endpoint clues with stateless tracking tokens into 404 headers or robots.txt to lure scanners and AI agents into traps without affecting legitimate users.',
+                  '在 404 响应头或 robots.txt 中暗藏虚假接口线索（带无状态追踪令牌），引诱自动化扫描器和 AI 顺藤摸瓜踩进蜜罐，不影响正常用户页面。'
+                )}
               </div>
               <Table>
                 <TableHeader>
                   <TableRow className='bg-muted/30 hover:bg-muted/30'>
-                    <TableHead className='w-16 ps-5'>启用</TableHead>
-                    <TableHead>诱饵 ID</TableHead>
-                    <TableHead>投放时机</TableHead>
-                    <TableHead>投放位置</TableHead>
-                    <TableHead>线索内容</TableHead>
-                    <TableHead className='pe-5 text-right'>操作</TableHead>
+                    <TableHead className='w-16 ps-5'>
+                      {t('Enabled', '启用')}
+                    </TableHead>
+                    <TableHead>{t('Lure ID', '诱饵 ID')}</TableHead>
+                    <TableHead>{t('Trigger', '投放时机')}</TableHead>
+                    <TableHead>{t('Placement', '投放位置')}</TableHead>
+                    <TableHead>{t('Clue Content', '线索内容')}</TableHead>
+                    <TableHead className='pe-5 text-right'>
+                      {t('Actions', '操作')}
+                    </TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -537,7 +646,7 @@ export function DeceptionHubPage() {
                         colSpan={6}
                         className='py-12 text-center text-sm text-muted-foreground'
                       >
-                        暂无匹配的诱饵配置
+                        {t('No matching lures', '暂无匹配的诱饵配置')}
                       </TableCell>
                     </TableRow>
                   ) : (
@@ -556,11 +665,11 @@ export function DeceptionHubPage() {
                           {l.id}
                         </TableCell>
                         <TableCell className='text-xs whitespace-nowrap'>
-                          {formatLureTrigger(l.trigger)}
+                          {formatLureTrigger(l.trigger, isZh)}
                         </TableCell>
                         <TableCell className='whitespace-nowrap'>
                           <Badge variant='outline' className='font-normal'>
-                            {formatLurePlace(l.place, l.header_name)}
+                            {formatLurePlace(l.place, isZh, l.header_name)}
                           </Badge>
                         </TableCell>
                         <TableCell className='max-w-[320px]'>
@@ -577,7 +686,7 @@ export function DeceptionHubPage() {
                               variant='ghost'
                               size='icon'
                               className='size-8'
-                              title='编辑诱饵'
+                              title={t('Edit lure', '编辑诱饵')}
                               onClick={() => {
                                 setEditingLure(l)
                                 setLureDialogOpen(true)
@@ -589,7 +698,7 @@ export function DeceptionHubPage() {
                               variant='ghost'
                               size='icon'
                               className='size-8 text-muted-foreground hover:text-destructive'
-                              title='删除诱饵'
+                              title={t('Delete lure', '删除诱饵')}
                               onClick={() =>
                                 setDeleteTarget({
                                   kind: 'lure',
@@ -610,19 +719,26 @@ export function DeceptionHubPage() {
             </div>
           </TabsContent>
 
-          {/* Tab 3: 扫描器识别 */}
+          {/* Tab 3: Scanners */}
           <TabsContent value='scanners' className='space-y-3'>
             <div className='overflow-hidden rounded-xl border border-border/70 bg-card shadow-2xs'>
               <div className='border-b border-border/60 bg-muted/20 px-5 py-3 text-xs text-muted-foreground'>
-                按 User-Agent 关键字毫秒级识别 sqlmap、nuclei、nikto、Playwright、Browser-Use 等漏洞扫描器与 AI 自动化浏览器（不区分大小写）。
+                {t(
+                  'Identify vulnerability scanners and AI browser agents (sqlmap, nuclei, nikto, Playwright, Browser-Use, etc.) in milliseconds by User-Agent keywords (case-insensitive).',
+                  '按 User-Agent 关键字毫秒级识别 sqlmap、nuclei、nikto、Playwright、Browser-Use 等漏洞扫描器与 AI 自动化浏览器（不区分大小写）。'
+                )}
               </div>
               <Table>
                 <TableHeader>
                   <TableRow className='bg-muted/30 hover:bg-muted/30'>
-                    <TableHead className='ps-5'>User-Agent 关键字</TableHead>
-                    <TableHead>风险加分</TableHead>
-                    <TableHead>工具说明</TableHead>
-                    <TableHead className='pe-5 text-right'>操作</TableHead>
+                    <TableHead className='ps-5'>
+                      {t('User-Agent Keyword', 'User-Agent 关键字')}
+                    </TableHead>
+                    <TableHead>{t('Score Boost', '风险加分')}</TableHead>
+                    <TableHead>{t('Description', '工具说明')}</TableHead>
+                    <TableHead className='pe-5 text-right'>
+                      {t('Actions', '操作')}
+                    </TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -632,7 +748,7 @@ export function DeceptionHubPage() {
                         colSpan={4}
                         className='py-12 text-center text-sm text-muted-foreground'
                       >
-                        暂无匹配的扫描器特征
+                        {t('No matching scanner signatures', '暂无匹配的扫描器特征')}
                       </TableCell>
                     </TableRow>
                   ) : (
@@ -660,7 +776,7 @@ export function DeceptionHubPage() {
                               variant='ghost'
                               size='icon'
                               className='size-8'
-                              title='编辑特征'
+                              title={t('Edit signature', '编辑特征')}
                               onClick={() => {
                                 setEditingSig(s)
                                 setSigDialogOpen(true)
@@ -672,7 +788,7 @@ export function DeceptionHubPage() {
                               variant='ghost'
                               size='icon'
                               className='size-8 text-muted-foreground hover:text-destructive'
-                              title='删除特征'
+                              title={t('Delete signature', '删除特征')}
                               onClick={() =>
                                 setDeleteTarget({
                                   kind: 'sig',
@@ -693,12 +809,12 @@ export function DeceptionHubPage() {
             </div>
           </TabsContent>
 
-          {/* Tab 4: 黑洞隔离 */}
+          {/* Tab 4: Quarantine */}
           <TabsContent value='quarantine'>
             <AttackQuarantinePage embedded />
           </TabsContent>
 
-          {/* Tab 5: 在线测试 */}
+          {/* Tab 5: Live Test */}
           <TabsContent value='test'>
             <PlaygroundFeature embedded />
           </TabsContent>
@@ -726,9 +842,14 @@ export function DeceptionHubPage() {
         <ConfirmDialog
           open={Boolean(deleteTarget)}
           onOpenChange={(o) => !o && setDeleteTarget(null)}
-          title='确认删除'
-          desc={`确定永久删除「${deleteTarget?.label ?? ''}」吗？删除后立即热生效。`}
-          confirmText={deleting ? '删除中...' : '确认删除'}
+          title={t('Confirm Delete', '确认删除')}
+          desc={t(
+            `Permanently delete "${deleteTarget?.label ?? ''}"? This change hot reloads immediately.`,
+            `确定永久删除「${deleteTarget?.label ?? ''}」吗？删除后立即热生效。`
+          )}
+          confirmText={
+            deleting ? t('Deleting...', '删除中...') : t('Delete', '确认删除')
+          }
           destructive
           isLoading={deleting}
           handleConfirm={handleConfirmDelete}

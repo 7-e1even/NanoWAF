@@ -9,6 +9,7 @@ import type {
   TrapDef,
 } from '@/types/api'
 import { api } from '@/lib/api'
+import { tr, useI18n } from '@/lib/i18n'
 import { useWafStore } from '@/stores/waf-store'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -48,14 +49,15 @@ type DeleteTarget =
   | { kind: 'lure'; id: string; label: string }
   | { kind: 'trap'; id: string; label: string }
 
-const CREATE_BUTTON_LABEL: Record<BundleSection, string> = {
-  rules: '新建虚拟补丁',
-  agent_sigs: '新建扫描器特征',
-  lures: '新建蜜罐诱饵',
-  traps: '新建交互陷阱',
+const CREATE_BUTTON_LABEL: Record<BundleSection, [string, string]> = {
+  rules: ['New Virtual Patch', '新建虚拟补丁'],
+  agent_sigs: ['New Scanner Signature', '新建扫描器特征'],
+  lures: ['New Lure', '新建蜜罐诱饵'],
+  traps: ['New Trap', '新建交互陷阱'],
 }
 
 export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
+  const { t, isZh } = useI18n()
   const setRuleBundle = useWafStore((s) => s.setRuleBundle)
   const [bundle, setBundle] = useState<RuleBundleDetail | null>(null)
   const [section, setSection] = useState<BundleSection>('rules')
@@ -87,7 +89,11 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
       setBundle(data)
       if (data.summary) setRuleBundle(data.summary)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载规则包失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : tr('Failed to load rule bundle', '加载规则包失败')
+      )
     }
   }, [setRuleBundle])
 
@@ -101,9 +107,9 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
       const res = await api.reloadRules()
       if (res.summary) setRuleBundle(res.summary)
       await loadBundle()
-      toast.success('规则包已热重载')
+      toast.success(t('Rule bundle hot reloaded', '规则包已热重载'))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '重载失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to reload', '重载失败'))
     } finally {
       setReloading(false)
     }
@@ -131,7 +137,12 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
     const res = await api.saveBundleWebRule(rule, isEdit)
     if (res.summary) setRuleBundle(res.summary)
     toast.success(
-      isEdit ? `虚拟补丁「${rule.id}」已更新并热生效` : `已新建虚拟补丁「${rule.id}」`
+      isEdit
+        ? t(
+            `Virtual patch "${rule.id}" updated and hot reloaded`,
+            `虚拟补丁「${rule.id}」已更新并热生效`
+          )
+        : t(`Created virtual patch "${rule.id}"`, `已新建虚拟补丁「${rule.id}」`)
     )
     await loadBundle()
   }
@@ -151,11 +162,20 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
     try {
       const res = await api.toggleBundleWebRule(rule.id, next)
       if (res.summary) setRuleBundle(res.summary)
-      toast.success(`虚拟补丁「${rule.id}」已${next ? '启用' : '停用'}`)
+      toast.success(
+        t(
+          `Virtual patch "${rule.id}" ${next ? 'enabled' : 'disabled'}`,
+          `虚拟补丁「${rule.id}」已${next ? '启用' : '停用'}`
+        )
+      )
       await loadBundle()
     } catch (err) {
       await loadBundle()
-      toast.error(err instanceof Error ? err.message : '状态切换失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to update status', '状态切换失败')
+      )
     }
   }
 
@@ -169,8 +189,14 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
     if (res.summary) setRuleBundle(res.summary)
     toast.success(
       payload.original_pattern
-        ? `扫描器特征「${payload.pattern}」已更新`
-        : `已新增扫描器特征「${payload.pattern}」`
+        ? t(
+            `Scanner signature "${payload.pattern}" updated`,
+            `扫描器特征「${payload.pattern}」已更新`
+          )
+        : t(
+            `Added scanner signature "${payload.pattern}"`,
+            `已新增扫描器特征「${payload.pattern}」`
+          )
     )
     await loadBundle()
   }
@@ -179,7 +205,9 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
     const res = await api.saveBundleLure(lure, isEdit)
     if (res.summary) setRuleBundle(res.summary)
     toast.success(
-      isEdit ? `蜜罐诱饵「${lure.id}」已更新` : `已新建蜜罐诱饵「${lure.id}」`
+      isEdit
+        ? t(`Lure "${lure.id}" updated`, `蜜罐诱饵「${lure.id}」已更新`)
+        : t(`Created lure "${lure.id}"`, `已新建蜜罐诱饵「${lure.id}」`)
     )
     await loadBundle()
   }
@@ -199,11 +227,20 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
     try {
       const res = await api.toggleBundleLure(lure.id, next)
       if (res.summary) setRuleBundle(res.summary)
-      toast.success(`蜜罐诱饵「${lure.id}」已${next ? '启用' : '停用'}`)
+      toast.success(
+        t(
+          `Lure "${lure.id}" ${next ? 'enabled' : 'disabled'}`,
+          `蜜罐诱饵「${lure.id}」已${next ? '启用' : '停用'}`
+        )
+      )
       await loadBundle()
     } catch (err) {
       await loadBundle()
-      toast.error(err instanceof Error ? err.message : '状态切换失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to update status', '状态切换失败')
+      )
     }
   }
 
@@ -211,7 +248,9 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
     const res = await api.saveBundleTrap(trap, isEdit)
     if (res.summary) setRuleBundle(res.summary)
     toast.success(
-      isEdit ? `交互陷阱「${trap.id}」已更新` : `已新建交互陷阱「${trap.id}」`
+      isEdit
+        ? t(`Trap "${trap.id}" updated`, `交互陷阱「${trap.id}」已更新`)
+        : t(`Created trap "${trap.id}"`, `已新建交互陷阱「${trap.id}」`)
     )
     await loadBundle()
   }
@@ -222,8 +261,8 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
       prev
         ? {
             ...prev,
-            honeypot_traps: prev.honeypot_traps.map((t) =>
-              t.id === trap.id ? { ...t, enabled: next } : t
+            honeypot_traps: prev.honeypot_traps.map((item) =>
+              item.id === trap.id ? { ...item, enabled: next } : item
             ),
           }
         : prev
@@ -231,11 +270,20 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
     try {
       const res = await api.toggleBundleTrap(trap.id, next)
       if (res.summary) setRuleBundle(res.summary)
-      toast.success(`交互陷阱「${trap.id}」已${next ? '启用' : '停用'}`)
+      toast.success(
+        t(
+          `Trap "${trap.id}" ${next ? 'enabled' : 'disabled'}`,
+          `交互陷阱「${trap.id}」已${next ? '启用' : '停用'}`
+        )
+      )
       await loadBundle()
     } catch (err) {
       await loadBundle()
-      toast.error(err instanceof Error ? err.message : '状态切换失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to update status', '状态切换失败')
+      )
     }
   }
 
@@ -256,11 +304,13 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
         const res = await api.deleteBundleTrap(deleteTarget.id)
         if (res.summary) setRuleBundle(res.summary)
       }
-      toast.success(`已删除「${deleteTarget.label}」`)
+      toast.success(
+        t(`Deleted "${deleteTarget.label}"`, `已删除「${deleteTarget.label}」`)
+      )
       setDeleteTarget(null)
       await loadBundle()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
+      toast.error(err instanceof Error ? err.message : t('Failed to delete', '删除失败'))
     } finally {
       setDeleting(false)
     }
@@ -311,12 +361,18 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div>
           <h2 className='text-base font-semibold tracking-tight'>
-            规则包与蜜罐
+            {t('Rule Bundle & Honeypot', '规则包与蜜罐')}
           </h2>
           <p className='text-xs text-muted-foreground'>
             {bundle?.writable_dir
-              ? '支持在线增删改与启停，保存后实时热编译生效并同步写入外部规则目录'
-              : '支持在线增删改与启停，保存后实时热编译生效（启动时指定 --rules-dir 可持久化到磁盘）'}
+              ? t(
+                  'Manage, toggle, and hot-compile rules online. Changes apply immediately and sync to the external rules directory.',
+                  '支持在线增删改与启停，保存后实时热编译生效并同步写入外部规则目录'
+                )
+              : t(
+                  'Manage, toggle, and hot-compile rules online. Changes apply immediately (pass --rules-dir at startup to persist to disk).',
+                  '支持在线增删改与启停，保存后实时热编译生效（启动时指定 --rules-dir 可持久化到磁盘）'
+                )}
           </p>
         </div>
         <div className='flex items-center gap-2'>
@@ -329,11 +385,11 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
             <RefreshCw
               className={`size-3.5 ${reloading ? 'animate-spin' : ''}`}
             />
-            热重载
+            {t('Hot Reload', '热重载')}
           </Button>
           <Button size='sm' onClick={openCreateDialog}>
             <Plus className='size-4' />
-            {CREATE_BUTTON_LABEL[section]}
+            {t(...CREATE_BUTTON_LABEL[section])}
           </Button>
         </div>
       </div>
@@ -341,9 +397,9 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
       <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-5'>
         <Card>
           <CardHeader className='pb-2'>
-            <CardDescription>规则包状态</CardDescription>
+            <CardDescription>{t('Bundle Status', '规则包状态')}</CardDescription>
             <CardTitle className='text-2xl'>
-              {bundle ? '已加载' : '加载中'}
+              {bundle ? t('Loaded', '已加载') : t('Loading', '加载中')}
             </CardTitle>
           </CardHeader>
           <CardContent>
@@ -354,8 +410,10 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                   : 'secondary'
               }
             >
-              指纹混沌{' '}
-              {bundle?.summary.fingerprint_chaos_enabled ? '已激活' : '已关闭'}
+              {t('Fingerprint Poisoning', '指纹混沌')}{' '}
+              {bundle?.summary.fingerprint_chaos_enabled
+                ? t('Active', '已激活')
+                : t('Off', '已关闭')}
             </Badge>
           </CardContent>
         </Card>
@@ -367,7 +425,9 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
           }`}
         >
           <CardHeader className='pb-2'>
-            <CardDescription>外部虚拟补丁</CardDescription>
+            <CardDescription>
+              {t('External Virtual Patches', '外部虚拟补丁')}
+            </CardDescription>
             <CardTitle className='text-2xl tabular-nums'>
               {formatCount(
                 bundle?.summary.web_rules_count ?? 0,
@@ -384,7 +444,9 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
           }`}
         >
           <CardHeader className='pb-2'>
-            <CardDescription>扫描器特征</CardDescription>
+            <CardDescription>
+              {t('Scanner Signatures', '扫描器特征')}
+            </CardDescription>
             <CardTitle className='text-2xl tabular-nums'>
               {allAgentSigs.length}
             </CardTitle>
@@ -398,7 +460,9 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
           }`}
         >
           <CardHeader className='pb-2'>
-            <CardDescription>蜜罐诱饵 (Lures)</CardDescription>
+            <CardDescription>
+              {t('Honeypot Lures', '蜜罐诱饵 (Lures)')}
+            </CardDescription>
             <CardTitle className='text-2xl tabular-nums'>
               {formatCount(
                 bundle?.summary.honeypot_lures_count ?? 0,
@@ -415,7 +479,9 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
           }`}
         >
           <CardHeader className='pb-2'>
-            <CardDescription>交互陷阱 (Traps)</CardDescription>
+            <CardDescription>
+              {t('Honeypot Traps', '交互陷阱 (Traps)')}
+            </CardDescription>
             <CardTitle className='text-2xl tabular-nums'>
               {formatCount(
                 bundle?.summary.honeypot_traps_count ?? 0,
@@ -432,19 +498,31 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
             [
               {
                 id: 'rules' as const,
-                label: `虚拟补丁 (${allWebRules.length})`,
+                label: t(
+                  `Virtual Patches (${allWebRules.length})`,
+                  `虚拟补丁 (${allWebRules.length})`
+                ),
               },
               {
                 id: 'agent_sigs' as const,
-                label: `扫描器特征 (${allAgentSigs.length})`,
+                label: t(
+                  `Scanner Signatures (${allAgentSigs.length})`,
+                  `扫描器特征 (${allAgentSigs.length})`
+                ),
               },
               {
                 id: 'lures' as const,
-                label: `蜜罐诱饵 (${allLures.length})`,
+                label: t(
+                  `Lures (${allLures.length})`,
+                  `蜜罐诱饵 (${allLures.length})`
+                ),
               },
               {
                 id: 'traps' as const,
-                label: `交互陷阱 (${allTraps.length})`,
+                label: t(
+                  `Traps (${allTraps.length})`,
+                  `交互陷阱 (${allTraps.length})`
+                ),
               },
             ] as const
           ).map((s) => (
@@ -468,7 +546,10 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder='搜索 ID、关键字、路径或正则...'
+            placeholder={t(
+              'Search ID, keyword, path, or regex...',
+              '搜索 ID、关键字、路径或正则...'
+            )}
             className='h-9 ps-8 text-xs'
           />
         </div>
@@ -479,13 +560,17 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead className='w-16 ps-4'>启用</TableHead>
-                <TableHead>规则 ID</TableHead>
-                <TableHead>名称与分类</TableHead>
-                <TableHead>级别</TableHead>
-                <TableHead>动作 / 评分</TableHead>
-                <TableHead>条件</TableHead>
-                <TableHead className='pe-4 text-right'>操作</TableHead>
+                <TableHead className='w-16 ps-4'>
+                  {t('Enabled', '启用')}
+                </TableHead>
+                <TableHead>{t('Rule ID', '规则 ID')}</TableHead>
+                <TableHead>{t('Name & Category', '名称与分类')}</TableHead>
+                <TableHead>{t('Severity', '级别')}</TableHead>
+                <TableHead>{t('Action / Score', '动作 / 评分')}</TableHead>
+                <TableHead>{t('Conditions', '条件')}</TableHead>
+                <TableHead className='pe-4 text-right'>
+                  {t('Actions', '操作')}
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -495,7 +580,7 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                     colSpan={7}
                     className='h-24 text-center text-muted-foreground'
                   >
-                    无匹配规则
+                    {t('No matching rules', '无匹配规则')}
                   </TableCell>
                 </TableRow>
               ) : (
@@ -508,7 +593,7 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                       <Switch
                         checked={r.enabled}
                         onCheckedChange={() => handleToggleWebRule(r)}
-                        aria-label={`切换 ${r.id}`}
+                        aria-label={t(`Toggle ${r.id}`, `切换 ${r.id}`)}
                       />
                     </TableCell>
                     <TableCell className='font-mono text-xs font-medium whitespace-nowrap'>
@@ -554,7 +639,7 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                           variant='ghost'
                           size='icon'
                           className='size-8'
-                          title='编辑规则'
+                          title={t('Edit rule', '编辑规则')}
                           onClick={() => {
                             setEditingWebRule(r)
                             setWebDialogOpen(true)
@@ -566,7 +651,7 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                           variant='ghost'
                           size='icon'
                           className='size-8 text-muted-foreground hover:text-destructive'
-                          title='删除规则'
+                          title={t('Delete rule', '删除规则')}
                           onClick={() =>
                             setDeleteTarget({
                               kind: 'web',
@@ -590,10 +675,14 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead className='ps-4'>UA 匹配特征</TableHead>
-                <TableHead>威胁评分</TableHead>
-                <TableHead>说明标签</TableHead>
-                <TableHead className='pe-4 text-right'>操作</TableHead>
+                <TableHead className='ps-4'>
+                  {t('User-Agent Pattern', 'UA 匹配特征')}
+                </TableHead>
+                <TableHead>{t('Threat Score', '威胁评分')}</TableHead>
+                <TableHead>{t('Description', '说明标签')}</TableHead>
+                <TableHead className='pe-4 text-right'>
+                  {t('Actions', '操作')}
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -603,7 +692,7 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                     colSpan={4}
                     className='h-24 text-center text-muted-foreground'
                   >
-                    无匹配扫描器特征
+                    {t('No matching scanner signatures', '无匹配扫描器特征')}
                   </TableCell>
                 </TableRow>
               ) : (
@@ -629,7 +718,7 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                           variant='ghost'
                           size='icon'
                           className='size-8'
-                          title='编辑特征'
+                          title={t('Edit signature', '编辑特征')}
                           onClick={() => {
                             setEditingSig(s)
                             setSigDialogOpen(true)
@@ -641,7 +730,7 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                           variant='ghost'
                           size='icon'
                           className='size-8 text-muted-foreground hover:text-destructive'
-                          title='删除特征'
+                          title={t('Delete signature', '删除特征')}
                           onClick={() =>
                             setDeleteTarget({
                               kind: 'sig',
@@ -665,12 +754,16 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead className='w-16 ps-4'>启用</TableHead>
-                <TableHead>诱饵 ID</TableHead>
-                <TableHead>触发时机</TableHead>
-                <TableHead>植入位置</TableHead>
-                <TableHead>内容预览</TableHead>
-                <TableHead className='pe-4 text-right'>操作</TableHead>
+                <TableHead className='w-16 ps-4'>
+                  {t('Enabled', '启用')}
+                </TableHead>
+                <TableHead>{t('Lure ID', '诱饵 ID')}</TableHead>
+                <TableHead>{t('Trigger', '触发时机')}</TableHead>
+                <TableHead>{t('Placement', '植入位置')}</TableHead>
+                <TableHead>{t('Content Preview', '内容预览')}</TableHead>
+                <TableHead className='pe-4 text-right'>
+                  {t('Actions', '操作')}
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -680,7 +773,7 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                     colSpan={6}
                     className='h-24 text-center text-muted-foreground'
                   >
-                    无匹配诱饵
+                    {t('No matching lures', '无匹配诱饵')}
                   </TableCell>
                 </TableRow>
               ) : (
@@ -693,7 +786,7 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                       <Switch
                         checked={l.enabled}
                         onCheckedChange={() => handleToggleLure(l)}
-                        aria-label={`切换 ${l.id}`}
+                        aria-label={t(`Toggle ${l.id}`, `切换 ${l.id}`)}
                       />
                     </TableCell>
                     <TableCell className='font-mono text-xs font-medium whitespace-nowrap'>
@@ -717,7 +810,7 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                           variant='ghost'
                           size='icon'
                           className='size-8'
-                          title='编辑诱饵'
+                          title={t('Edit lure', '编辑诱饵')}
                           onClick={() => {
                             setEditingLure(l)
                             setLureDialogOpen(true)
@@ -729,7 +822,7 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                           variant='ghost'
                           size='icon'
                           className='size-8 text-muted-foreground hover:text-destructive'
-                          title='删除诱饵'
+                          title={t('Delete lure', '删除诱饵')}
                           onClick={() =>
                             setDeleteTarget({
                               kind: 'lure',
@@ -753,13 +846,17 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead className='w-16 ps-4'>启用</TableHead>
-                <TableHead>陷阱 ID / 名称</TableHead>
-                <TableHead>匹配表达式</TableHead>
-                <TableHead>动作</TableHead>
-                <TableHead>响应状态 / 延迟</TableHead>
-                <TableHead>模板内容</TableHead>
-                <TableHead className='pe-4 text-right'>操作</TableHead>
+                <TableHead className='w-16 ps-4'>
+                  {t('Enabled', '启用')}
+                </TableHead>
+                <TableHead>{t('Trap ID / Name', '陷阱 ID / 名称')}</TableHead>
+                <TableHead>{t('Match Pattern', '匹配表达式')}</TableHead>
+                <TableHead>{t('Action', '动作')}</TableHead>
+                <TableHead>{t('Status / Delay', '响应状态 / 延迟')}</TableHead>
+                <TableHead>{t('Body Template', '模板内容')}</TableHead>
+                <TableHead className='pe-4 text-right'>
+                  {t('Actions', '操作')}
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -769,49 +866,49 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                     colSpan={7}
                     className='h-24 text-center text-muted-foreground'
                   >
-                    无匹配陷阱
+                    {t('No matching traps', '无匹配陷阱')}
                   </TableCell>
                 </TableRow>
               ) : (
-                filteredTraps.map((t) => (
+                filteredTraps.map((trap) => (
                   <TableRow
-                    key={t.id}
-                    className={!t.enabled ? 'opacity-60' : undefined}
+                    key={trap.id}
+                    className={!trap.enabled ? 'opacity-60' : undefined}
                   >
                     <TableCell className='ps-4'>
                       <Switch
-                        checked={t.enabled}
-                        onCheckedChange={() => handleToggleTrap(t)}
-                        aria-label={`切换 ${t.id}`}
+                        checked={trap.enabled}
+                        onCheckedChange={() => handleToggleTrap(trap)}
+                        aria-label={t(`Toggle ${trap.id}`, `切换 ${trap.id}`)}
                       />
                     </TableCell>
                     <TableCell>
                       <div className='font-mono text-xs font-medium'>
-                        {t.id}
+                        {trap.id}
                       </div>
                       <div className='text-xs text-muted-foreground'>
-                        {t.name}
+                        {trap.name}
                       </div>
                     </TableCell>
                     <TableCell className='max-w-xs truncate font-mono text-xs'>
-                      {t.method ? `[${t.method}] ` : ''}
-                      {t.path ||
-                        t.path_prefix ||
-                        t.path_regex ||
-                        t.query_regex ||
-                        t.body_regex ||
-                        (t.header_name
-                          ? `${t.header_name}: ${t.header_regex}`
+                      {trap.method ? `[${trap.method}] ` : ''}
+                      {trap.path ||
+                        trap.path_prefix ||
+                        trap.path_regex ||
+                        trap.query_regex ||
+                        trap.body_regex ||
+                        (trap.header_name
+                          ? `${trap.header_name}: ${trap.header_regex}`
                           : '*')}
                     </TableCell>
                     <TableCell>
-                      <ActionBadge action={t.action} />
+                      <ActionBadge action={trap.action} />
                     </TableCell>
                     <TableCell className='font-mono text-xs text-muted-foreground whitespace-nowrap tabular-nums'>
-                      HTTP {t.status} · {t.tarpit_ms}ms
+                      HTTP {trap.status} · {trap.tarpit_ms}ms
                     </TableCell>
                     <TableCell className='max-w-sm truncate font-mono text-xs text-muted-foreground'>
-                      {t.body}
+                      {trap.body}
                     </TableCell>
                     <TableCell className='pe-4 text-right whitespace-nowrap'>
                       <div className='inline-flex items-center gap-1'>
@@ -819,9 +916,9 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                           variant='ghost'
                           size='icon'
                           className='size-8'
-                          title='编辑陷阱'
+                          title={t('Edit trap', '编辑陷阱')}
                           onClick={() => {
-                            setEditingTrap(t)
+                            setEditingTrap(trap)
                             setTrapDialogOpen(true)
                           }}
                         >
@@ -831,12 +928,12 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
                           variant='ghost'
                           size='icon'
                           className='size-8 text-muted-foreground hover:text-destructive'
-                          title='删除陷阱'
+                          title={t('Delete trap', '删除陷阱')}
                           onClick={() =>
                             setDeleteTarget({
                               kind: 'trap',
-                              id: t.id,
-                              label: `${t.id} (${t.name})`,
+                              id: trap.id,
+                              label: `${trap.id} (${trap.name})`,
                             })
                           }
                         >
@@ -882,18 +979,31 @@ export function RuleBundlePage({ embedded = false }: { embedded?: boolean }) {
         onOpenChange={(open) => {
           if (!open) setDeleteTarget(null)
         }}
-        title='确认删除规则'
+        title={t('Delete Rule', '确认删除规则')}
         desc={
-          <span>
-            确定要永久删除{' '}
-            <code className='rounded bg-muted px-1.5 py-0.5 font-mono text-xs'>
-              {deleteTarget?.label}
-            </code>{' '}
-            吗？删除后会立即热生效
-            {bundle?.writable_dir ? '并同步更新磁盘规则文件' : ''}。
-          </span>
+          isZh ? (
+            <span>
+              确定要永久删除{' '}
+              <code className='rounded bg-muted px-1.5 py-0.5 font-mono text-xs'>
+                {deleteTarget?.label}
+              </code>{' '}
+              吗？删除后会立即热生效
+              {bundle?.writable_dir ? '并同步更新磁盘规则文件' : ''}。
+            </span>
+          ) : (
+            <span>
+              Permanently delete{' '}
+              <code className='rounded bg-muted px-1.5 py-0.5 font-mono text-xs'>
+                {deleteTarget?.label}
+              </code>
+              ? This change hot reloads immediately
+              {bundle?.writable_dir ? ' and updates the rule file on disk' : ''}.
+            </span>
+          )
         }
-        confirmText={deleting ? '删除中...' : '确认删除'}
+        confirmText={
+          deleting ? t('Deleting...', '删除中...') : t('Delete', '确认删除')
+        }
         destructive
         isLoading={deleting}
         handleConfirm={handleConfirmDelete}

@@ -90,17 +90,17 @@ impl AlertDispatcher {
         });
     }
 
-    /// Synchronous test alert delivery used by the Admin Console "发送测试告警" button.
+    /// Synchronous test alert delivery used by the Admin Console "Send Test Alert" button.
     pub async fn send_test(&self, channel: &AlertChannel) -> Result<String> {
         let msg = AlertMessage {
             category: "test".into(),
             severity: "info".into(),
-            title: "NanoWAF 告警通道连通性测试".into(),
-            site: "NanoWAF 控制台".into(),
+            title: "NanoWAF Alert Channel Connectivity Test".into(),
+            site: "NanoWAF Console".into(),
             client_ip: "127.0.0.1".into(),
             path: "/_nanowaf/alert-test".into(),
             reason: "ALERT-TEST".into(),
-            details: "这是一条来自 NanoWAF 安全告警引擎的测试消息，收到即说明通道配置正常。".into(),
+            details: "This is a test notification from the NanoWAF alert engine. Receiving it confirms your channel is configured properly.".into(),
         };
         deliver_to_channel(channel, &msg).await
     }
@@ -109,7 +109,7 @@ impl AlertDispatcher {
 pub async fn deliver_to_channel(ch: &AlertChannel, msg: &AlertMessage) -> Result<String> {
     let endpoint = ch.endpoint.trim();
     if endpoint.is_empty() {
-        return Err(anyhow!("告警地址不能为空"));
+        return Err(anyhow!("Alert endpoint cannot be empty"));
     }
     match ch.kind.to_ascii_lowercase().as_str() {
         "syslog" => send_syslog_udp(endpoint, msg).await,
@@ -138,7 +138,7 @@ pub fn build_webhook_payload(
 ) -> Result<(String, String)> {
     let ts = chrono::Utc::now().to_rfc3339();
     let summary_md = format!(
-        "### [NanoWAF] {}\n- **级别**：{}\n- **应用**：{}\n- **来源 IP**：`{}`\n- **请求路径**：`{}`\n- **触发原因**：`{}`\n- **详情**：{}\n- **时间**：{}",
+        "### [NanoWAF] {}\n- **Severity**: {}\n- **Site**: {}\n- **Source IP**: `{}`\n- **Path**: `{}`\n- **Reason**: `{}`\n- **Details**: {}\n- **Time**: {}",
         msg.title, msg.severity, msg.site, msg.client_ip, msg.path, msg.reason, msg.details, ts
     );
     match kind {
@@ -165,14 +165,14 @@ pub fn build_webhook_payload(
         }
         "feishu" => {
             let plain = format!(
-                "级别: {}\n应用: {}\n来源 IP: {}\n路径: {}\n原因: {}\n详情: {}\n时间: {}",
+                "Severity: {}\nSite: {}\nSource IP: {}\nPath: {}\nReason: {}\nDetails: {}\nTime: {}",
                 msg.severity, msg.site, msg.client_ip, msg.path, msg.reason, msg.details, ts
             );
             let body = json!({
                 "msg_type": "post",
                 "content": {
                     "post": {
-                        "zh_cn": {
+                        "en_us": {
                             "title": format!("[NanoWAF] {}", msg.title),
                             "content": [[{"tag": "text", "text": plain}]]
                         }
@@ -296,7 +296,7 @@ async fn post_json_url(
 
     let tcp = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect((host.as_str(), port)))
         .await
-        .map_err(|_| anyhow!("连接告警服务器超时"))??;
+        .map_err(|_| anyhow!("Timed out connecting to alert server"))??;
 
     let resp = if scheme == "https" {
         let mut roots = RootCertStore::empty();
@@ -313,14 +313,14 @@ async fn post_json_url(
             .map_err(|_| anyhow!("Invalid TLS host '{host}'"))?;
         let tls = tokio::time::timeout(Duration::from_secs(8), connector.connect(sni, tcp))
             .await
-            .map_err(|_| anyhow!("TLS 握手超时"))??;
+            .map_err(|_| anyhow!("Alert server TLS handshake timed out"))??;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
         tokio::time::timeout(Duration::from_secs(8), sender.send_request(req))
             .await
-            .map_err(|_| anyhow!("告警接口响应超时"))??
+            .map_err(|_| anyhow!("Timed out waiting for alert endpoint response"))??
     } else {
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
         tokio::spawn(async move {
@@ -328,7 +328,7 @@ async fn post_json_url(
         });
         tokio::time::timeout(Duration::from_secs(8), sender.send_request(req))
             .await
-            .map_err(|_| anyhow!("告警接口响应超时"))??
+            .map_err(|_| anyhow!("Timed out waiting for alert endpoint response"))??
     };
 
     let status = resp.status().as_u16();

@@ -1,1 +1,0 @@
-import{t as e}from"./quarantine-page-CeFrDBB2.js";var t=e;export{t as component};

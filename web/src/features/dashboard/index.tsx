@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Link } from '@tanstack/react-router'
+import { Link, useSearch } from '@tanstack/react-router'
 import {
   Activity,
   ArrowRight,
@@ -26,9 +26,17 @@ import {
   YAxis,
 } from 'recharts'
 import { toast } from 'sonner'
-import type { DashboardResponse, RankedItem, SecurityEvent } from '@/types/api'
+import type {
+  DashboardResponse,
+  RankedItem,
+  RouteConfig,
+  SecurityEvent,
+  SiteTrafficCounter,
+  SslCertConfig,
+} from '@/types/api'
 import { api } from '@/lib/api'
 import { formatLatencyUs, formatNumber, formatTimeShort } from '@/lib/format'
+import { tr, useI18n } from '@/lib/i18n'
 import { useWafStore } from '@/stores/waf-store'
 import { Button } from '@/components/ui/button'
 import {
@@ -49,6 +57,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Main } from '@/components/layout/main'
 import { PageHeader } from '@/components/layout/page-header'
 import { WafHeader } from '@/components/layout/waf-header'
+import { TrafficTopology } from '@/components/traffic-topology'
 import { ActionBadge } from '@/components/waf-badges'
 import { SecurityPostureView } from './posture-view'
 import { ReportsView } from './reports-view'
@@ -66,7 +75,7 @@ const DONUT_COLORS = [
 function SimpleBarList({
   items,
   barClass = 'bg-primary',
-  emptyText = '暂无数据',
+  emptyText,
   linkKind,
 }: {
   items: RankedItem[]
@@ -74,10 +83,12 @@ function SimpleBarList({
   emptyText?: string
   linkKind?: 'ip' | 'site'
 }) {
+  const { t } = useI18n()
+  const resolvedEmptyText = emptyText ?? t('No data', '暂无数据')
   if (items.length === 0) {
     return (
       <div className='py-10 text-center text-sm text-muted-foreground'>
-        {emptyText}
+        {resolvedEmptyText}
       </div>
     )
   }
@@ -140,6 +151,7 @@ function DonutCard({
   description: string
   items: RankedItem[]
 }) {
+  const { t } = useI18n()
   const total = items.reduce((sum, i) => sum + i.count, 0)
   return (
     <Card className='rounded-xl border-border/70 shadow-2xs'>
@@ -150,7 +162,7 @@ function DonutCard({
       <CardContent>
         {items.length === 0 || total === 0 ? (
           <div className='flex h-44 items-center justify-center text-sm text-muted-foreground'>
-            暂无分布数据
+            {t('No distribution data', '暂无分布数据')}
           </div>
         ) : (
           <div className='flex flex-col items-center gap-4 xl:flex-row'>
@@ -191,7 +203,9 @@ function DonutCard({
                 <span className='text-base font-bold tabular-nums'>
                   {formatNumber(total)}
                 </span>
-                <span className='text-[11px] text-muted-foreground'>总计</span>
+                <span className='text-[11px] text-muted-foreground'>
+                  {t('Total', '总计')}
+                </span>
               </div>
             </div>
             <div className='w-full min-w-0 flex-1 space-y-2'>
@@ -234,15 +248,42 @@ function DonutCard({
 }
 
 export function Dashboard() {
+  const { t } = useI18n()
+  const search = useSearch({ from: '/_authenticated/' })
   const syncFromDashboard = useWafStore((s) => s.syncFromDashboard)
+  const [activeTab, setActiveTab] = useState<string>(search.tab ?? 'overview')
   const [windowMins, setWindowMins] = useState('60')
   const [selectedSite, setSelectedSite] = useState('__all__')
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [data, setData] = useState<DashboardResponse | null>(null)
   const [recentEvents, setRecentEvents] = useState<SecurityEvent[]>([])
+  const [sites, setSites] = useState<RouteConfig[]>([])
+  const [siteStatsMap, setSiteStatsMap] = useState<
+    Record<string, SiteTrafficCounter>
+  >({})
+  const [certs, setCerts] = useState<SslCertConfig[]>([])
+  const [tlsActive, setTlsActive] = useState(false)
+  const [proxyListen, setProxyListen] = useState<string | undefined>(undefined)
   const [siteNames, setSiteNames] = useState<string[]>([])
   const [refreshing, setRefreshing] = useState(false)
   const [wallboardOpen, setWallboardOpen] = useState(false)
+
+  useEffect(() => {
+    if (search.tab) setActiveTab(search.tab)
+  }, [search.tab])
+
+  useEffect(() => {
+    Promise.all([
+      api.getCerts().catch(() => ({ certs: [], tls_active: false })),
+      api.getSystemSettings().catch(() => null),
+    ]).then(([cRes, sys]) => {
+      setCerts(cRes.certs || [])
+      setTlsActive(Boolean(cRes.tls_active))
+      if (sys?.server?.proxy_listen) {
+        setProxyListen(sys.server.proxy_listen)
+      }
+    })
+  }, [])
 
   const loadData = useCallback(
     async (silent = false) => {
@@ -259,6 +300,11 @@ export function Dashboard() {
         ])
         setData(dash)
         setRecentEvents(evs.items || [])
+        setSites(sitesRes.sites || [])
+        setSiteStatsMap({
+          ...(sitesRes.site_stats || {}),
+          ...(dash.analytics?.site_stats || {}),
+        })
         const names = Array.from(
           new Set([
             ...(sitesRes.sites || []).map((s) => s.name),
@@ -269,7 +315,11 @@ export function Dashboard() {
         syncFromDashboard(dash)
       } catch (err) {
         if (!silent) {
-          toast.error(err instanceof Error ? err.message : '加载统计数据失败')
+          toast.error(
+            err instanceof Error
+              ? err.message
+              : tr('Failed to load analytics', '加载统计数据失败')
+          )
         }
       } finally {
         setRefreshing(false)
@@ -324,10 +374,22 @@ export function Dashboard() {
     : (analytics?.error_5xx_rate ?? 0)
 
   const layerItems: RankedItem[] = [
-    { name: 'L0 协议与反走私', count: telemetry?.l0_hits ?? 0 },
-    { name: 'L1 AST 语义与 OpenAPI', count: telemetry?.l1_web_hits ?? 0 },
-    { name: 'L2 反AI行为与蜜罐', count: telemetry?.l2_agent_hits ?? 0 },
-    { name: 'L3 响应防泄漏 DLP', count: telemetry?.l3_response_hits ?? 0 },
+    {
+      name: t('L0 Protocol & Anti-Smuggling', 'L0 协议与反走私'),
+      count: telemetry?.l0_hits ?? 0,
+    },
+    {
+      name: t('L1 Semantic AST & OpenAPI', 'L1 AST 语义与 OpenAPI'),
+      count: telemetry?.l1_web_hits ?? 0,
+    },
+    {
+      name: t('L2 Anti-AI & Deception', 'L2 反AI行为与蜜罐'),
+      count: telemetry?.l2_agent_hits ?? 0,
+    },
+    {
+      name: t('L3 Response Guard (DLP)', 'L3 响应防泄漏 DLP'),
+      count: telemetry?.l3_response_hits ?? 0,
+    },
   ]
 
   return (
@@ -336,20 +398,25 @@ export function Dashboard() {
 
       <Main className='space-y-6'>
         <PageHeader
-          title='统计报表'
-          description='实时监控网关流量、攻击拦截趋势、安全态势与威胁分布'
+          title={t('Dashboard', '统计报表')}
+          description={t(
+            'Real-time gateway traffic, threat trends, security posture, and attack breakdown',
+            '实时监控网关流量、攻击拦截趋势、安全态势与威胁分布'
+          )}
           actions={
             <>
               <Select value={selectedSite} onValueChange={setSelectedSite}>
                 <SelectTrigger
                   size='sm'
                   className='h-9 w-[148px] bg-card text-xs'
-                  aria-label='筛选防护应用'
+                  aria-label={t('Filter site', '筛选防护应用')}
                 >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent align='end'>
-                  <SelectItem value='__all__'>全部防护应用</SelectItem>
+                  <SelectItem value='__all__'>
+                    {t('All Sites', '全部防护应用')}
+                  </SelectItem>
                   {siteNames.map((name) => (
                     <SelectItem key={name} value={name}>
                       {name}
@@ -361,15 +428,23 @@ export function Dashboard() {
               <Select value={windowMins} onValueChange={setWindowMins}>
                 <SelectTrigger
                   size='sm'
-                  className='h-9 w-[112px] bg-card text-xs'
+                  className='h-9 w-[128px] bg-card text-xs'
                 >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent align='end'>
-                  <SelectItem value='15'>近 15 分钟</SelectItem>
-                  <SelectItem value='60'>近 1 小时</SelectItem>
-                  <SelectItem value='360'>近 6 小时</SelectItem>
-                  <SelectItem value='1440'>近 24 小时</SelectItem>
+                  <SelectItem value='15'>
+                    {t('Last 15 min', '近 15 分钟')}
+                  </SelectItem>
+                  <SelectItem value='60'>
+                    {t('Last 1 hour', '近 1 小时')}
+                  </SelectItem>
+                  <SelectItem value='360'>
+                    {t('Last 6 hours', '近 6 小时')}
+                  </SelectItem>
+                  <SelectItem value='1440'>
+                    {t('Last 24 hours', '近 24 小时')}
+                  </SelectItem>
                 </SelectContent>
               </Select>
 
@@ -384,7 +459,7 @@ export function Dashboard() {
                     autoRefresh ? 'bg-emerald-500' : 'bg-muted-foreground/40'
                   }`}
                 />
-                自动刷新
+                {t('Auto-Refresh', '自动刷新')}
               </Button>
 
               <Button
@@ -397,7 +472,7 @@ export function Dashboard() {
                 <RefreshCw
                   className={`size-3.5 ${refreshing ? 'animate-spin' : ''}`}
                 />
-                刷新
+                {t('Refresh', '刷新')}
               </Button>
 
               <Button
@@ -406,25 +481,32 @@ export function Dashboard() {
                 className='h-9 gap-1.5 px-3.5 text-xs'
               >
                 <MonitorPlay className='size-3.5' />
-                防护大屏
+                {t('Wallboard', '防护大屏')}
               </Button>
             </>
           }
         />
 
-        <Tabs defaultValue='overview' className='space-y-5'>
+        <Tabs
+          value={activeTab}
+          onValueChange={setActiveTab}
+          className='space-y-5'
+        >
           <TabsList className='h-9 border border-border/70 bg-card p-1'>
             <TabsTrigger value='overview' className='h-7 px-3.5 text-xs'>
-              流量分析
+              {t('Traffic', '流量分析')}
+            </TabsTrigger>
+            <TabsTrigger value='topology' className='h-7 px-3.5 text-xs'>
+              {t('Topology', '实时拓扑')}
             </TabsTrigger>
             <TabsTrigger value='posture' className='h-7 px-3.5 text-xs'>
-              安全态势
+              {t('Posture', '安全态势')}
             </TabsTrigger>
             <TabsTrigger value='reports' className='h-7 px-3.5 text-xs'>
-              防护报告
+              {t('Reports', '防护报告')}
             </TabsTrigger>
             <TabsTrigger value='distribution' className='h-7 px-3.5 text-xs'>
-              终端与分布
+              {t('Clients & Breakdown', '终端与分布')}
             </TabsTrigger>
           </TabsList>
 
@@ -435,8 +517,8 @@ export function Dashboard() {
                 <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-2'>
                   <CardTitle className='text-sm font-medium text-muted-foreground'>
                     {selectedSite === '__all__'
-                      ? '总请求数'
-                      : `${selectedSite} 请求数`}
+                      ? t('Total Requests', '总请求数')
+                      : t(`${selectedSite} Requests`, `${selectedSite} 请求数`)}
                   </CardTitle>
                   <Activity className='size-4 text-muted-foreground' />
                 </CardHeader>
@@ -445,7 +527,8 @@ export function Dashboard() {
                     {formatNumber(displayedRequests)}
                   </div>
                   <p className='mt-1 text-xs text-muted-foreground tabular-nums'>
-                    实时 QPS {analytics?.current_qps ?? 0} · 正常放行{' '}
+                    {t('Live QPS', '实时 QPS')} {analytics?.current_qps ?? 0} ·{' '}
+                    {t('Allowed', '正常放行')}{' '}
                     {formatNumber(telemetry?.allowed_requests)}
                   </p>
                 </CardContent>
@@ -454,7 +537,7 @@ export function Dashboard() {
               <Card className='rounded-xl border-border/70 shadow-2xs'>
                 <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-2'>
                   <CardTitle className='text-sm font-medium text-muted-foreground'>
-                    独立访客 IP
+                    {t('Unique Visitor IPs', '独立访客 IP')}
                   </CardTitle>
                   <Users className='size-4 text-muted-foreground' />
                 </CardHeader>
@@ -463,8 +546,8 @@ export function Dashboard() {
                     {formatNumber(analytics?.visitor_ips)}
                   </div>
                   <p className='mt-1 text-xs text-muted-foreground tabular-nums'>
-                    在线防护应用 {data?.enabled_sites_count ?? 0} /{' '}
-                    {data?.sites_count ?? 0}
+                    {t('Active sites', '在线防护应用')}{' '}
+                    {data?.enabled_sites_count ?? 0} / {data?.sites_count ?? 0}
                   </p>
                 </CardContent>
               </Card>
@@ -472,7 +555,7 @@ export function Dashboard() {
               <Card className='rounded-xl border-border/70 shadow-2xs'>
                 <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-2'>
                   <CardTitle className='text-sm font-medium text-muted-foreground'>
-                    硬拦截数
+                    {t('Blocked Requests', '硬拦截数')}
                   </CardTitle>
                   <ShieldBan className='size-4 text-muted-foreground' />
                 </CardHeader>
@@ -481,8 +564,10 @@ export function Dashboard() {
                     {formatNumber(displayedBlocked)}
                   </div>
                   <p className='mt-1 text-xs text-muted-foreground tabular-nums'>
-                    自定义规则 {data?.custom_rules_count ?? 0} 条 · SSL 证书{' '}
-                    {data?.certs_count ?? 0} 张
+                    {t(
+                      `${data?.custom_rules_count ?? 0} custom rules · ${data?.certs_count ?? 0} SSL certs`,
+                      `自定义规则 ${data?.custom_rules_count ?? 0} 条 · SSL 证书 ${data?.certs_count ?? 0} 张`
+                    )}
                   </p>
                 </CardContent>
               </Card>
@@ -490,7 +575,7 @@ export function Dashboard() {
               <Card className='rounded-xl border-border/70 shadow-2xs'>
                 <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-2'>
                   <CardTitle className='text-sm font-medium text-muted-foreground'>
-                    反 AI 欺骗
+                    {t('Anti-AI Deceived', '反 AI 欺骗')}
                   </CardTitle>
                   <Radar className='size-4 text-muted-foreground' />
                 </CardHeader>
@@ -499,8 +584,10 @@ export function Dashboard() {
                     {formatNumber(displayedDeceived)}
                   </div>
                   <p className='mt-1 text-xs text-muted-foreground tabular-nums'>
-                    隔离会话 {data?.quarantined_clients ?? 0} · 蜜罐陷阱{' '}
-                    {data?.rule_bundle?.honeypot_traps_count ?? 0} 个
+                    {t(
+                      `${data?.quarantined_clients ?? 0} quarantined · ${data?.rule_bundle?.honeypot_traps_count ?? 0} traps`,
+                      `隔离会话 ${data?.quarantined_clients ?? 0} · 蜜罐陷阱 ${data?.rule_bundle?.honeypot_traps_count ?? 0} 个`
+                    )}
                   </p>
                 </CardContent>
               </Card>
@@ -508,7 +595,7 @@ export function Dashboard() {
               <Card className='rounded-xl border-border/70 shadow-2xs'>
                 <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-2'>
                   <CardTitle className='text-sm font-medium text-muted-foreground'>
-                    攻击 IP 数
+                    {t('Attack Source IPs', '攻击 IP 数')}
                   </CardTitle>
                   <ShieldAlert className='size-4 text-muted-foreground' />
                 </CardHeader>
@@ -517,7 +604,10 @@ export function Dashboard() {
                     {formatNumber(analytics?.attack_ips)}
                   </div>
                   <p className='mt-1 text-xs text-muted-foreground tabular-nums'>
-                    自学习参数基线 {data?.learned_param_profiles ?? 0} 项
+                    {t(
+                      `${data?.learned_param_profiles ?? 0} learned baselines`,
+                      `自学习参数基线 ${data?.learned_param_profiles ?? 0} 项`
+                    )}
                   </p>
                 </CardContent>
               </Card>
@@ -525,7 +615,7 @@ export function Dashboard() {
               <Card className='rounded-xl border-border/70 shadow-2xs'>
                 <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-2'>
                   <CardTitle className='text-sm font-medium text-muted-foreground'>
-                    4xx / 5xx 与 P99 延迟
+                    {t('4xx / 5xx & P99 Latency', '4xx / 5xx 与 P99 延迟')}
                   </CardTitle>
                   <Gauge className='size-4 text-muted-foreground' />
                 </CardHeader>
@@ -541,14 +631,32 @@ export function Dashboard() {
               </Card>
             </div>
 
+            {/* Live Dynamic Site -> NanoWAF -> Real Origin Topology */}
+            <TrafficTopology
+              sites={sites}
+              siteStats={siteStatsMap}
+              certs={certs}
+              tlsActive={tlsActive}
+              dashboard={data}
+              recentEvents={recentEvents}
+              proxyListen={proxyListen}
+              selectedSiteName={selectedSite}
+              onSelectSite={(site) =>
+                setSelectedSite(site ? site.name : '__all__')
+              }
+              compact
+            />
+
             {/* Side-by-side Live QPS + Access/Block Trend */}
             <div className='grid grid-cols-1 gap-5 lg:grid-cols-12'>
               <Card className='rounded-xl border-border/70 shadow-2xs lg:col-span-5'>
                 <CardHeader>
-                  <CardTitle className='text-base'>实时 QPS（近 60 秒）</CardTitle>
+                  <CardTitle className='text-base'>
+                    {t('Live QPS (Last 60s)', '实时 QPS（近 60 秒）')}
+                  </CardTitle>
                   <CardDescription className='tabular-nums'>
-                    当前 {analytics?.current_qps ?? 0} req/s · P95{' '}
-                    {formatLatencyUs(telemetry?.p95_latency_us)}
+                    {t('Current', '当前')} {analytics?.current_qps ?? 0} req/s ·
+                    P95 {formatLatencyUs(telemetry?.p95_latency_us)}
                   </CardDescription>
                 </CardHeader>
                 <CardContent className='ps-2'>
@@ -603,9 +711,14 @@ export function Dashboard() {
 
               <Card className='rounded-xl border-border/70 shadow-2xs lg:col-span-7'>
                 <CardHeader>
-                  <CardTitle className='text-base'>访问与拦截趋势</CardTitle>
+                  <CardTitle className='text-base'>
+                    {t('Traffic & Mitigations', '访问与拦截趋势')}
+                  </CardTitle>
                   <CardDescription>
-                    统计窗口内每分钟请求量、硬拦截与反 AI 欺骗趋势
+                    {t(
+                      'Per-minute requests, hard blocks, and anti-AI deceptions',
+                      '统计窗口内每分钟请求量、硬拦截与反 AI 欺骗趋势'
+                    )}
                   </CardDescription>
                 </CardHeader>
                 <CardContent className='ps-2'>
@@ -647,7 +760,7 @@ export function Dashboard() {
                         <Area
                           type='monotone'
                           dataKey='requests'
-                          name='总请求'
+                          name={t('Requests', '总请求')}
                           stroke='var(--chart-2)'
                           fill='var(--chart-2)'
                           fillOpacity={0.14}
@@ -657,7 +770,7 @@ export function Dashboard() {
                         <Area
                           type='monotone'
                           dataKey='blocked'
-                          name='硬拦截'
+                          name={t('Blocked', '硬拦截')}
                           stroke='var(--destructive)'
                           fill='var(--destructive)'
                           fillOpacity={0.12}
@@ -667,7 +780,7 @@ export function Dashboard() {
                         <Area
                           type='monotone'
                           dataKey='deceived'
-                          name='反AI欺骗'
+                          name={t('Deceived', '反AI欺骗')}
                           stroke='var(--chart-1)'
                           fill='var(--chart-1)'
                           fillOpacity={0.12}
@@ -686,9 +799,14 @@ export function Dashboard() {
               <Card className='rounded-xl border-border/70 shadow-2xs lg:col-span-5'>
                 <CardHeader className='flex flex-row items-center justify-between space-y-0'>
                   <div>
-                    <CardTitle className='text-base'>近期安全事件</CardTitle>
+                    <CardTitle className='text-base'>
+                      {t('Recent Security Events', '近期安全事件')}
+                    </CardTitle>
                     <CardDescription>
-                      点击任意记录直接进入攻击日志剖析
+                      {t(
+                        'Click any entry to inspect attack logs',
+                        '点击任意记录直接进入攻击日志剖析'
+                      )}
                     </CardDescription>
                   </div>
                   <Button
@@ -698,14 +816,14 @@ export function Dashboard() {
                     className='h-7 text-xs'
                   >
                     <Link to='/attack'>
-                      全部 <ArrowRight className='ms-1 size-3' />
+                      {t('View All', '全部')} <ArrowRight className='ms-1 size-3' />
                     </Link>
                   </Button>
                 </CardHeader>
                 <CardContent>
                   {recentEvents.length === 0 ? (
                     <div className='py-10 text-center text-sm text-muted-foreground'>
-                      暂无安全事件记录
+                      {t('No security events recorded', '暂无安全事件记录')}
                     </div>
                   ) : (
                     <div className='space-y-3'>
@@ -729,7 +847,7 @@ export function Dashboard() {
                           </div>
                           <div className='shrink-0 text-right tabular-nums'>
                             <div className='font-mono text-xs font-semibold'>
-                              {ev.total_score} 分
+                              {t(`${ev.total_score} pts`, `${ev.total_score} 分`)}
                             </div>
                             <div className='text-[11px] text-muted-foreground'>
                               {formatTimeShort(ev.timestamp)}
@@ -744,8 +862,15 @@ export function Dashboard() {
 
               <Card className='rounded-xl border-border/70 shadow-2xs lg:col-span-3'>
                 <CardHeader>
-                  <CardTitle className='text-base'>L0–L3 引擎命中</CardTitle>
-                  <CardDescription>四层语义与反 AI 累计</CardDescription>
+                  <CardTitle className='text-base'>
+                    {t('L0–L3 Engine Hits', 'L0–L3 引擎命中')}
+                  </CardTitle>
+                  <CardDescription>
+                    {t(
+                      'Cumulative hits across all four layers',
+                      '四层语义与反 AI 累计'
+                    )}
+                  </CardDescription>
                 </CardHeader>
                 <CardContent>
                   <SimpleBarList items={layerItems} barClass='bg-primary' />
@@ -754,14 +879,21 @@ export function Dashboard() {
 
               <Card className='rounded-xl border-border/70 shadow-2xs lg:col-span-4'>
                 <CardHeader>
-                  <CardTitle className='text-base'>高频攻击源 IP</CardTitle>
-                  <CardDescription>点击 IP 过滤相关攻击日志</CardDescription>
+                  <CardTitle className='text-base'>
+                    {t('Top Attack IPs', '高频攻击源 IP')}
+                  </CardTitle>
+                  <CardDescription>
+                    {t(
+                      'Click an IP to filter related attack logs',
+                      '点击 IP 过滤相关攻击日志'
+                    )}
+                  </CardDescription>
                 </CardHeader>
                 <CardContent>
                   <SimpleBarList
                     items={analytics?.top_attack_ips ?? []}
                     barClass='bg-destructive/80'
-                    emptyText='暂无攻击源 IP'
+                    emptyText={t('No attack source IPs', '暂无攻击源 IP')}
                     linkKind='ip'
                   />
                 </CardContent>
@@ -772,17 +904,20 @@ export function Dashboard() {
           <TabsContent value='distribution' className='space-y-5'>
             <div className='grid grid-cols-1 gap-5 lg:grid-cols-3'>
               <DonutCard
-                title='客户端系统'
-                description='终端操作系统占比'
+                title={t('Client OS', '客户端系统')}
+                description={t('Operating system distribution', '终端操作系统占比')}
                 items={analytics?.client_os ?? []}
               />
               <DonutCard
-                title='浏览器与扫描器'
-                description='正常浏览器与自动化工具识别'
+                title={t('Browsers & Scanners', '浏览器与扫描器')}
+                description={t(
+                  'Browsers and automated clients',
+                  '正常浏览器与自动化工具识别'
+                )}
                 items={analytics?.client_browsers ?? []}
               />
               <DonutCard
-                title='HTTP 状态码分布'
+                title={t('HTTP Status Codes', 'HTTP 状态码分布')}
                 description={`4xx ${analytics?.error_4xx_rate ?? 0}% · 5xx ${analytics?.error_5xx_rate ?? 0}%`}
                 items={analytics?.status_breakdown ?? []}
               />
@@ -791,8 +926,15 @@ export function Dashboard() {
             <div className='grid grid-cols-1 gap-5 lg:grid-cols-2'>
               <Card className='rounded-xl border-border/70 shadow-2xs'>
                 <CardHeader>
-                  <CardTitle className='text-base'>热门防护应用</CardTitle>
-                  <CardDescription>点击应用名称查看对应攻击记录</CardDescription>
+                  <CardTitle className='text-base'>
+                    {t('Top Sites', '热门防护应用')}
+                  </CardTitle>
+                  <CardDescription>
+                    {t(
+                      'Click a site to view its attack logs',
+                      '点击应用名称查看对应攻击记录'
+                    )}
+                  </CardDescription>
                 </CardHeader>
                 <CardContent>
                   <SimpleBarList
@@ -805,8 +947,15 @@ export function Dashboard() {
 
               <Card className='rounded-xl border-border/70 shadow-2xs'>
                 <CardHeader>
-                  <CardTitle className='text-base'>热门路径</CardTitle>
-                  <CardDescription>高频访问接口与页面路径</CardDescription>
+                  <CardTitle className='text-base'>
+                    {t('Top Paths', '热门路径')}
+                  </CardTitle>
+                  <CardDescription>
+                    {t(
+                      'Most frequently accessed endpoints and pages',
+                      '高频访问接口与页面路径'
+                    )}
+                  </CardDescription>
                 </CardHeader>
                 <CardContent>
                   <SimpleBarList
@@ -818,32 +967,62 @@ export function Dashboard() {
 
               <Card className='rounded-xl border-border/70 shadow-2xs'>
                 <CardHeader>
-                  <CardTitle className='text-base'>攻击类型排行</CardTitle>
-                  <CardDescription>AST 语义引擎与反 AI 分类统计</CardDescription>
+                  <CardTitle className='text-base'>
+                    {t('Top Attack Categories', '攻击类型排行')}
+                  </CardTitle>
+                  <CardDescription>
+                    {t(
+                      'L1 semantic engine and anti-AI detections',
+                      'AST 语义引擎与反 AI 分类统计'
+                    )}
+                  </CardDescription>
                 </CardHeader>
                 <CardContent>
                   <SimpleBarList
                     items={analytics?.top_attack_categories ?? []}
                     barClass='bg-muted-foreground'
-                    emptyText='暂无攻击分类'
+                    emptyText={t('No attack categories', '暂无攻击分类')}
                   />
                 </CardContent>
               </Card>
 
               <Card className='rounded-xl border-border/70 shadow-2xs'>
                 <CardHeader>
-                  <CardTitle className='text-base'>来源 Referer</CardTitle>
-                  <CardDescription>外部与站内引流来源统计</CardDescription>
+                  <CardTitle className='text-base'>
+                    {t('Top Referers', '来源 Referer')}
+                  </CardTitle>
+                  <CardDescription>
+                    {t(
+                      'External and internal traffic referers',
+                      '外部与站内引流来源统计'
+                    )}
+                  </CardDescription>
                 </CardHeader>
                 <CardContent>
                   <SimpleBarList
                     items={analytics?.top_referers ?? []}
                     barClass='bg-muted-foreground'
-                    emptyText='暂无 Referer 记录'
+                    emptyText={t('No referer data', '暂无 Referer 记录')}
                   />
                 </CardContent>
               </Card>
             </div>
+          </TabsContent>
+
+          <TabsContent value='topology' className='space-y-5'>
+            <TrafficTopology
+              sites={sites}
+              siteStats={siteStatsMap}
+              certs={certs}
+              tlsActive={tlsActive}
+              dashboard={data}
+              recentEvents={recentEvents}
+              proxyListen={proxyListen}
+              selectedSiteName={selectedSite}
+              onSelectSite={(site) =>
+                setSelectedSite(site ? site.name : '__all__')
+              }
+            />
           </TabsContent>
 
           <TabsContent value='posture' className='space-y-5'>

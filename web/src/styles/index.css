@@ -85,3 +85,100 @@
     height: 0;
   }
 }
+
+/* Dynamic WAF Traffic Topology Animations */
+.topology-dot-grid {
+  background-image: radial-gradient(
+    color-mix(in oklab, var(--foreground) 11%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 20px 20px;
+}
+
+@keyframes wafDashFlow {
+  from {
+    stroke-dashoffset: 32;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes wafRadarPulse {
+  0% {
+    transform: scale(0.96);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(1.16);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.16);
+    opacity: 0;
+  }
+}
+
+@keyframes wafNodeFlashAllow {
+  0% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55);
+  }
+  100% {
+    box-shadow: 0 0 0 14px rgba(16, 185, 129, 0);
+  }
+}
+
+@keyframes wafNodeFlashBlock {
+  0% {
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.55);
+  }
+  100% {
+    box-shadow: 0 0 0 14px rgba(239, 68, 68, 0);
+  }
+}
+
+@keyframes wafNodeFlashDeceive {
+  0% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.55);
+  }
+  100% {
+    box-shadow: 0 0 0 14px rgba(245, 158, 11, 0);
+  }
+}
+
+.waf-dash-flow {
+  animation: wafDashFlow 1.5s linear infinite;
+}
+
+.waf-dash-flow-fast {
+  animation: wafDashFlow 0.8s linear infinite;
+}
+
+.waf-dash-flow-slow {
+  animation: wafDashFlow 2.6s linear infinite;
+}
+
+.waf-radar-pulse {
+  animation: wafRadarPulse 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.waf-flash-allow {
+  animation: wafNodeFlashAllow 750ms ease-out;
+}
+
+.waf-flash-block {
+  animation: wafNodeFlashBlock 750ms ease-out;
+}
+
+.waf-flash-deceive {
+  animation: wafNodeFlashDeceive 750ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .waf-dash-flow,
+  .waf-dash-flow-fast,
+  .waf-dash-flow-slow,
+  .waf-radar-pulse {
+    animation: none;
+  }
+}

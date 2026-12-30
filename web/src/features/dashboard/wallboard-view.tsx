@@ -19,27 +19,37 @@ import {
 import type { DashboardPostureResponse } from '@/types/api'
 import { api } from '@/lib/api'
 import { formatDateTimeFull, formatNumber } from '@/lib/format'
+import { useI18n } from '@/lib/i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { LanguageSwitch } from '@/components/language-switch'
 import { NanoWafLogo } from '@/components/nanowaf-logo'
 import { ActionBadge } from '@/components/waf-badges'
 
 export function SecurityWallboardOverlay({
   open,
   onClose,
-  defaultTitle = 'NanoWAF 实时安全防护大屏',
+  defaultTitle,
 }: {
   open: boolean
   onClose: () => void
   defaultTitle?: string
 }) {
-  const [title, setTitle] = useState(defaultTitle)
+  const { locale, t } = useI18n()
+  const [customTitle, setCustomTitle] = useState<string | null>(
+    defaultTitle ?? null
+  )
+  const title =
+    customTitle ??
+    t('NanoWAF Live Security Wallboard', 'NanoWAF 实时安全防护大屏')
   const [editingTitle, setEditingTitle] = useState(false)
   const [dark, setDark] = useState(true)
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [data, setData] = useState<DashboardPostureResponse | null>(null)
-  const [nowText, setNowText] = useState(() => new Date().toLocaleString('zh-CN'))
+  const [nowText, setNowText] = useState(() =>
+    new Date().toLocaleString(locale === 'zh' ? 'zh-CN' : 'en-US')
+  )
 
   const load = useCallback(async () => {
     try {
@@ -53,20 +63,26 @@ export function SecurityWallboardOverlay({
     if (!open) return
     load()
     const poll = window.setInterval(load, 2000)
-    const clock = window.setInterval(
-      () => setNowText(new Date().toLocaleString('zh-CN')),
-      1000
-    )
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !document.fullscreenElement) onClose()
     }
     window.addEventListener('keydown', onKey)
     return () => {
       window.clearInterval(poll)
-      window.clearInterval(clock)
       window.removeEventListener('keydown', onKey)
     }
   }, [open, load, onClose])
+
+  useEffect(() => {
+    if (!open) return
+    const intlLocale = locale === 'zh' ? 'zh-CN' : 'en-US'
+    setNowText(new Date().toLocaleString(intlLocale))
+    const clock = window.setInterval(
+      () => setNowText(new Date().toLocaleString(intlLocale)),
+      1000
+    )
+    return () => window.clearInterval(clock)
+  }, [open, locale])
 
   if (!open) return null
 
@@ -94,13 +110,13 @@ export function SecurityWallboardOverlay({
   const mutedClass = dark ? 'text-zinc-400' : 'text-zinc-500'
 
   const dims = [
-    { label: '攻击防护', val: p?.attack_count ?? 0 },
-    { label: '黑白名单/JA4', val: p?.acl_count ?? 0 },
-    { label: 'CC 限频', val: p?.cc_count ?? 0 },
-    { label: '等候室', val: p?.waiting_room_count ?? 0 },
-    { label: '人机验证', val: p?.captcha_count ?? 0 },
-    { label: '身份认证', val: p?.auth_count ?? 0 },
-    { label: '防篡改', val: p?.tamper_count ?? 0 },
+    { label: t('Attack Protection', '攻击防护'), val: p?.attack_count ?? 0 },
+    { label: t('ACL / JA4', '黑白名单/JA4'), val: p?.acl_count ?? 0 },
+    { label: t('Rate Limiting', 'CC 限频'), val: p?.cc_count ?? 0 },
+    { label: t('Waiting Room', '等候室'), val: p?.waiting_room_count ?? 0 },
+    { label: t('CAPTCHA', '人机验证'), val: p?.captcha_count ?? 0 },
+    { label: t('Authentication', '身份认证'), val: p?.auth_count ?? 0 },
+    { label: t('Anti-Tamper', '防篡改'), val: p?.tamper_count ?? 0 },
   ]
 
   return (
@@ -115,7 +131,7 @@ export function SecurityWallboardOverlay({
             <Input
               value={title}
               autoFocus
-              onChange={(e) => setTitle(e.target.value)}
+              onChange={(e) => setCustomTitle(e.target.value)}
               onBlur={() => setEditingTitle(false)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') setEditingTitle(false)
@@ -126,7 +142,7 @@ export function SecurityWallboardOverlay({
             <button
               type='button'
               onClick={() => setEditingTitle(true)}
-              title='点击自定义大屏标题'
+              title={t('Click to customize wallboard title', '点击自定义大屏标题')}
               className='text-left text-xl font-bold tracking-tight hover:opacity-80'
             >
               {title}
@@ -141,12 +157,16 @@ export function SecurityWallboardOverlay({
           <span className={`font-mono text-xs tabular-nums ${mutedClass}`}>
             {nowText}
           </span>
+          <LanguageSwitch className='border border-current/15 bg-transparent text-current opacity-85 hover:bg-current/10 hover:text-current hover:opacity-100' />
           <Button
             variant='outline'
             size='icon'
             className='size-8 bg-transparent'
             onClick={() => setDark((d) => !d)}
-            title='切换深色 / 浅色大屏主题'
+            title={t(
+              'Toggle dark / light wallboard theme',
+              '切换深色 / 浅色大屏主题'
+            )}
           >
             {dark ? <Sun className='size-4' /> : <Moon className='size-4' />}
           </Button>
@@ -155,7 +175,7 @@ export function SecurityWallboardOverlay({
             size='icon'
             className='size-8 bg-transparent'
             onClick={toggleFullscreen}
-            title='全屏展示'
+            title={t('Toggle fullscreen', '全屏展示')}
           >
             {isFullscreen ? (
               <Minimize2 className='size-4' />
@@ -175,7 +195,7 @@ export function SecurityWallboardOverlay({
             }}
           >
             <X className='size-3.5' />
-            退出大屏
+            {t('Exit Wallboard', '退出大屏')}
           </Button>
         </div>
       </div>
@@ -183,32 +203,40 @@ export function SecurityWallboardOverlay({
       {/* Top KPI Row */}
       <div className='mb-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5'>
         <div className={cardClass}>
-          <div className={`text-xs ${mutedClass}`}>实时 QPS</div>
+          <div className={`text-xs ${mutedClass}`}>{t('Live QPS', '实时 QPS')}</div>
           <div className='mt-1 flex items-baseline gap-2 text-3xl font-bold text-orange-500 tabular-nums'>
             {formatNumber(data?.current_qps ?? 0)}
             <span className={`text-xs font-normal ${mutedClass}`}>req/s</span>
           </div>
         </div>
         <div className={cardClass}>
-          <div className={`text-xs ${mutedClass}`}>总访问请求</div>
+          <div className={`text-xs ${mutedClass}`}>
+            {t('Total Requests', '总访问请求')}
+          </div>
           <div className='mt-1 text-3xl font-bold tabular-nums'>
             {formatNumber(data?.access_total ?? 0)}
           </div>
         </div>
         <div className={cardClass}>
-          <div className={`text-xs ${mutedClass}`}>总拦截次数</div>
+          <div className={`text-xs ${mutedClass}`}>
+            {t('Total Blocked', '总拦截次数')}
+          </div>
           <div className='mt-1 text-3xl font-bold text-red-500 tabular-nums'>
             {formatNumber(data?.blocked_total ?? 0)}
           </div>
         </div>
         <div className={cardClass}>
-          <div className={`text-xs ${mutedClass}`}>反 AI 欺骗与蜜罐</div>
+          <div className={`text-xs ${mutedClass}`}>
+            {t('Deceived & Traps', '反 AI 欺骗与蜜罐')}
+          </div>
           <div className='mt-1 text-3xl font-bold text-amber-500 tabular-nums'>
             {formatNumber(data?.deceived_total ?? 0)}
           </div>
         </div>
         <div className={cardClass}>
-          <div className={`text-xs ${mutedClass}`}>独立访客 / 攻击 IP</div>
+          <div className={`text-xs ${mutedClass}`}>
+            {t('Visitors / Attack IPs', '独立访客 / 攻击 IP')}
+          </div>
           <div className='mt-1 text-3xl font-bold tabular-nums'>
             {formatNumber(data?.visitor_ips ?? 0)}{' '}
             <span className='text-lg text-red-500'>
@@ -235,7 +263,7 @@ export function SecurityWallboardOverlay({
         <div className={`${cardClass} flex flex-col lg:col-span-5`}>
           <div className='mb-2 flex items-center gap-2 text-sm font-semibold'>
             <Activity className='size-4 text-orange-500' />
-            实时 QPS 脉搏（60s）
+            {t('Live QPS Pulse (60s)', '实时 QPS 脉搏（60s）')}
           </div>
           <div className='min-h-[220px] flex-1'>
             <ResponsiveContainer width='100%' height='100%'>
@@ -266,12 +294,15 @@ export function SecurityWallboardOverlay({
         <div className={`${cardClass} flex flex-col lg:col-span-4`}>
           <div className='mb-3 flex items-center gap-2 text-sm font-semibold'>
             <ShieldAlert className='size-4 text-red-500' />
-            实时拦截事件流
+            {t('Live Mitigation Feed', '实时拦截事件流')}
           </div>
           <div className='flex-1 space-y-2 overflow-y-auto pr-1'>
             {(p?.realtime_events ?? []).length === 0 ? (
               <div className={`py-10 text-center text-xs ${mutedClass}`}>
-                当前安全运行中，暂无攻击事件
+                {t(
+                  'All clear — no active attack events',
+                  '当前安全运行中，暂无攻击事件'
+                )}
               </div>
             ) : (
               (p?.realtime_events ?? []).slice(0, 12).map((ev) => (
@@ -304,7 +335,9 @@ export function SecurityWallboardOverlay({
 
         <div className={`${cardClass} flex flex-col gap-4 lg:col-span-3`}>
           <div>
-            <div className='mb-2 text-sm font-semibold'>Top 攻击源 IP</div>
+            <div className='mb-2 text-sm font-semibold'>
+              {t('Top Attack IPs', 'Top 攻击源 IP')}
+            </div>
             <div className='space-y-1.5 text-xs'>
               {(p?.top_attack_ips ?? []).slice(0, 6).map((ip, idx) => (
                 <div key={ip.name} className='flex items-center justify-between'>
@@ -318,13 +351,17 @@ export function SecurityWallboardOverlay({
                 </div>
               ))}
               {(p?.top_attack_ips ?? []).length === 0 && (
-                <div className={`text-xs ${mutedClass}`}>暂无攻击源</div>
+                <div className={`text-xs ${mutedClass}`}>
+                  {t('No attack sources', '暂无攻击源')}
+                </div>
               )}
             </div>
           </div>
 
           <div className='border-t border-current/10 pt-3'>
-            <div className='mb-2 text-sm font-semibold'>Top 攻击类型</div>
+            <div className='mb-2 text-sm font-semibold'>
+              {t('Top Attack Types', 'Top 攻击类型')}
+            </div>
             <div className='space-y-1.5 text-xs'>
               {(p?.web_attack_distribution ?? []).slice(0, 6).map((c) => (
                 <div key={c.name} className='flex items-center justify-between'>
@@ -335,7 +372,9 @@ export function SecurityWallboardOverlay({
                 </div>
               ))}
               {(p?.web_attack_distribution ?? []).length === 0 && (
-                <div className={`text-xs ${mutedClass}`}>暂无记录</div>
+                <div className={`text-xs ${mutedClass}`}>
+                  {t('No records', '暂无记录')}
+                </div>
               )}
             </div>
           </div>

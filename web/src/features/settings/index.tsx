@@ -16,12 +16,14 @@ import { toast } from 'sonner'
 import type {
   GuardMode,
   L1WebConfig,
+  ListenerStatus,
   ResponseGuardConfig,
   ServerSettings,
   SslCertConfig,
 } from '@/types/api'
 import { api } from '@/lib/api'
 import { formatDateTimeFull } from '@/lib/format'
+import { tr, useI18n } from '@/lib/i18n'
 import { useWafStore } from '@/stores/waf-store'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -67,6 +69,7 @@ import { VipConsolePanels } from './vip-console-panels'
 import { VipProtectionPanels } from './vip-protection-panels'
 
 export function Settings() {
+  const { t } = useI18n()
   const search = useSearch({ from: '/_authenticated/settings/' })
   const [tab, setTab] = useState<'network' | 'alerts' | 'console' | 'engine'>(
     search.tab ?? 'network'
@@ -83,6 +86,8 @@ export function Settings() {
 
   // --- Shared Settings State ---
   const [server, setServer] = useState<ServerSettings | null>(null)
+  const [listeners, setListeners] = useState<ListenerStatus[]>([])
+  const [savingListen, setSavingListen] = useState(false)
   const [l1, setL1] = useState<L1WebConfig | null>(null)
   const [respGuard, setRespGuard] = useState<ResponseGuardConfig | null>(null)
   const [trustedProxiesText, setTrustedProxiesText] = useState('')
@@ -115,13 +120,18 @@ export function Settings() {
         api.getCerts(),
       ])
       setServer(sys.server)
+      setListeners(sys.listeners || [])
       setL1(sys.l1_web)
       setRespGuard(sys.response_guard)
       setTrustedProxiesText((sys.server.trusted_proxies || []).join('\n'))
       setCerts(certRes.certs || [])
       setTlsActive(Boolean(certRes.tls_active))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载通用设置失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : tr('Failed to load settings', '加载通用设置失败')
+      )
     } finally {
       setLoading(false)
     }
@@ -143,13 +153,75 @@ export function Settings() {
     setDeletingCert(true)
     try {
       await api.deleteCert(deleteCertTarget.id)
-      toast.success(`证书「${deleteCertTarget.name}」已删除`)
+      toast.success(
+        t(
+          `Certificate "${deleteCertTarget.name}" deleted`,
+          `证书「${deleteCertTarget.name}」已删除`
+        )
+      )
       setDeleteCertTarget(null)
       await reloadCerts()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除证书失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to delete certificate', '删除证书失败')
+      )
     } finally {
       setDeletingCert(false)
+    }
+  }
+
+  // --- Handlers: Default Proxy Listen Address (Hot-Reload) ---
+  const handleSaveListen = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!server) return
+    const nextAddr = server.proxy_listen.trim()
+    if (!nextAddr || !nextAddr.includes(':')) {
+      toast.error(
+        t(
+          'Enter a valid host:port address, e.g. 0.0.0.0:8080 or 0.0.0.0:80',
+          '请输入有效的 IP:端口 地址，例如 0.0.0.0:8080 或 0.0.0.0:80'
+        )
+      )
+      return
+    }
+    setSavingListen(true)
+    try {
+      const res = await api.updateSystemSettings({
+        server: { proxy_listen: nextAddr },
+      })
+      if (res.listeners) {
+        setListeners(res.listeners)
+        const def = res.listeners.find((l) => l.is_default)
+        if (def && !def.active && def.error) {
+          toast.warning(
+            t(
+              `Saved ${nextAddr}, but bind failed: ${def.error}`,
+              `已保存 ${nextAddr}，但端口绑定失败：${def.error}`
+            )
+          )
+        } else {
+          toast.success(
+            t(
+              `Proxy listener hot-reloaded to ${nextAddr}`,
+              `默认代理监听地址已热切换为 ${nextAddr}`
+            )
+          )
+        }
+      } else {
+        toast.success(
+          t(`Proxy listen address saved (${nextAddr})`, `代理监听地址已保存（${nextAddr}）`)
+        )
+      }
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to update listen address', '修改监听端口失败')
+      )
+    } finally {
+      setSavingListen(false)
     }
   }
 
@@ -171,9 +243,15 @@ export function Settings() {
           strict_path_forwarding: server.strict_path_forwarding,
         },
       })
-      toast.success('代理与源 IP 配置已保存')
+      toast.success(
+        t('Proxy and client IP settings saved', '代理与源 IP 配置已保存')
+      )
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to save settings', '保存失败')
+      )
     } finally {
       setSavingProxy(false)
     }
@@ -196,9 +274,15 @@ export function Settings() {
           max_json_depth: server.max_json_depth,
         },
       })
-      toast.success('拦截页与协议限额已保存')
+      toast.success(
+        t('Block page and protocol limits saved', '拦截页与协议限额已保存')
+      )
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to save settings', '保存失败')
+      )
     } finally {
       setSavingLimits(false)
     }
@@ -210,18 +294,29 @@ export function Settings() {
     if (!server) return
     setSavingConsole(true)
     try {
-      await api.updateSystemSettings({
+      const res = await api.updateSystemSettings({
         server: {
           mode: server.mode,
+          proxy_listen: server.proxy_listen.trim(),
           audit_log_path: server.audit_log_path?.trim() || null,
         },
         ...(l1 ? { l1_web: l1 } : {}),
         ...(respGuard ? { response_guard: respGuard } : {}),
       })
+      if (res.listeners) setListeners(res.listeners)
       setGlobalMode(server.mode)
-      toast.success('控制台运行配置与审计路径已保存')
+      toast.success(
+        t(
+          'Console settings and audit log path saved',
+          '控制台运行配置与审计路径已保存'
+        )
+      )
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to save settings', '保存失败')
+      )
     } finally {
       setSavingConsole(false)
     }
@@ -231,22 +326,28 @@ export function Settings() {
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault()
     if (newPw.length < 6) {
-      toast.error('新密码长度至少 6 位')
+      toast.error(
+        t('New password must be at least 6 characters', '新密码长度至少 6 位')
+      )
       return
     }
     if (newPw !== confirmPw) {
-      toast.error('两次输入的新密码不一致')
+      toast.error(t('New passwords do not match', '两次输入的新密码不一致'))
       return
     }
     setSavingPw(true)
     try {
       await api.changePassword(curPw, newPw)
-      toast.success('管理员密码已更新')
+      toast.success(t('Admin password updated', '管理员密码已更新'))
       setCurPw('')
       setNewPw('')
       setConfirmPw('')
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '修改密码失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to update password', '修改密码失败')
+      )
     } finally {
       setSavingPw(false)
     }
@@ -258,8 +359,11 @@ export function Settings() {
 
       <Main className='space-y-6'>
         <PageHeader
-          title='通用设置'
-          description='管理 SSL 证书、代理源 IP、拦截页限额、告警指纹、控制台安全与高级引擎'
+          title={t('Settings', '通用设置')}
+          description={t(
+            'Manage SSL certificates, proxy client IP settings, block pages, alerts, console security, and detection engines',
+            '管理 SSL 证书、代理源 IP、拦截页限额、告警指纹、控制台安全与高级引擎'
+          )}
           actions={
             <Button
               variant='outline'
@@ -271,7 +375,7 @@ export function Settings() {
               <RefreshCw
                 className={`size-3.5 ${loading ? 'animate-spin' : ''}`}
               />
-              刷新
+              {t('Refresh', '刷新')}
             </Button>
           }
         />
@@ -286,29 +390,134 @@ export function Settings() {
           <TabsList className='h-9 border border-border/70 bg-card p-1'>
             <TabsTrigger value='network' className='h-7 gap-1.5 px-3.5 text-xs'>
               <Network className='size-3.5' />
-              网络与证书
+              {t('Network & TLS', '网络与证书')}
             </TabsTrigger>
             <TabsTrigger value='alerts' className='h-7 gap-1.5 px-3.5 text-xs'>
               <BellRing className='size-3.5' />
-              告警与指纹
+              {t('Alerts & Fingerprints', '告警与指纹')}
             </TabsTrigger>
             <TabsTrigger value='console' className='h-7 gap-1.5 px-3.5 text-xs'>
               <ShieldCheck className='size-3.5' />
-              控制台安全
+              {t('Console Security', '控制台安全')}
             </TabsTrigger>
             <TabsTrigger value='engine' className='h-7 gap-1.5 px-3.5 text-xs'>
               <Cpu className='size-3.5' />
-              高级引擎
+              {t('Engines', '高级引擎')}
             </TabsTrigger>
           </TabsList>
 
-          {/* TAB 1: 网络与证书（SSL 证书 / 代理源 IP / 拦截页与限额） */}
+          {/* TAB 1: Network & TLS (Proxy Listeners / SSL Certificates / Proxy Client IP / Block Page & Limits) */}
           <TabsContent value='network' className='space-y-5'>
-            {/* Card 1: SSL 证书管理 */}
+            {/* Card 0: Proxy Listen Ports (Hot-Reload Multi-Port) */}
+            {server && (
+              <form onSubmit={handleSaveListen}>
+                <Card className='rounded-xl border-border/70 shadow-2xs'>
+                  <CardHeader>
+                    <CardTitle className='text-base'>
+                      {t('Proxy Listen Ports (Hot Reload)', '代理监听端口（支持多端口热生效）')}
+                    </CardTitle>
+                    <CardDescription>
+                      {t(
+                        'Change the default reverse-proxy port anytime without restarting. You can also assign custom ports per site in the Sites page.',
+                        '可随时修改默认反代端口并立即热切换，无需重启；也可在「防护应用 → 编辑应用」中为每个站点单独配置自定义监听端口（如 80、443、8081）。'
+                      )}
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className='space-y-4'>
+                    <div className='grid gap-4 sm:grid-cols-2'>
+                      <div className='grid gap-1.5'>
+                        <Label className='text-xs'>
+                          {t('Default Proxy Listen Address', '默认代理监听地址')}
+                        </Label>
+                        <div className='flex gap-2'>
+                          <Input
+                            value={server.proxy_listen}
+                            onChange={(e) =>
+                              setServer({
+                                ...server,
+                                proxy_listen: e.target.value,
+                              })
+                            }
+                            placeholder='0.0.0.0:8080'
+                            className='font-mono text-xs'
+                          />
+                          <Button
+                            type='submit'
+                            size='sm'
+                            className='shrink-0'
+                            disabled={savingListen}
+                          >
+                            {savingListen
+                              ? t('Applying...', '生效中...')
+                              : t('Apply Port', '立即生效')}
+                          </Button>
+                        </div>
+                      </div>
+                      <div className='grid gap-1.5'>
+                        <Label className='text-xs'>
+                          {t('Admin Console Listen Address (CLI/TOML)', '管理台监听地址（启动参数配置）')}
+                        </Label>
+                        <Input
+                          value={server.admin_listen}
+                          disabled
+                          className='font-mono text-xs'
+                        />
+                      </div>
+                    </div>
+
+                    {listeners.length > 0 && (
+                      <div className='space-y-2 border-t pt-3.5'>
+                        <div className='text-xs font-medium text-muted-foreground'>
+                          {t('Active Proxy Listeners', '当前监听端口状态')}
+                        </div>
+                        <div className='flex flex-wrap gap-2'>
+                          {listeners.map((l) => (
+                            <div
+                              key={l.listen_addr}
+                              className={`flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs ${
+                                l.active
+                                  ? 'border-emerald-500/35 bg-emerald-500/5'
+                                  : 'border-destructive/40 bg-destructive/10 text-destructive'
+                              }`}
+                            >
+                              <span
+                                className={`size-2 rounded-full ${
+                                  l.active ? 'bg-emerald-500' : 'bg-destructive'
+                                }`}
+                              />
+                              <span className='font-mono font-medium'>
+                                {l.listen_addr}
+                              </span>
+                              {l.is_default && (
+                                <Badge variant='secondary' className='text-[10px]'>
+                                  {t('Default', '默认')}
+                                </Badge>
+                              )}
+                              {l.site_names.length > 0 && (
+                                <span className='text-[11px] text-muted-foreground'>
+                                  · {l.site_names.join(', ')}
+                                </span>
+                              )}
+                              {!l.active && l.error && (
+                                <span className='text-[11px]'>({l.error})</span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              </form>
+            )}
+
+            {/* Card 1: SSL Certificates */}
             <Card className='rounded-xl border-border/70 shadow-2xs'>
               <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0'>
                 <div>
-                  <CardTitle className='text-base'>SSL 证书管理</CardTitle>
+                  <CardTitle className='text-base'>
+                    {t('SSL Certificates', 'SSL 证书管理')}
+                  </CardTitle>
                   <CardDescription className='flex items-center gap-2 pt-0.5'>
                     <span
                       className={`size-2 rounded-full ${
@@ -317,8 +526,14 @@ export function Settings() {
                     />
                     <span>
                       {tlsActive
-                        ? `TLS SNI 监听已激活 · 共 ${certs.length} 张证书`
-                        : '托管多域名 SNI 证书，上传或自签后无需重启热生效'}
+                        ? t(
+                            `TLS SNI listener active · ${certs.length} ${certs.length === 1 ? 'certificate' : 'certificates'}`,
+                            `TLS SNI 监听已激活 · 共 ${certs.length} 张证书`
+                          )
+                        : t(
+                            'Manage multi-domain SNI certificates with hot reload—no restart required',
+                            '托管多域名 SNI 证书，上传或自签后无需重启热生效'
+                          )}
                     </span>
                   </CardDescription>
                 </div>
@@ -330,7 +545,7 @@ export function Settings() {
                     onClick={() => setSelfSignedOpen(true)}
                   >
                     <Wand2 className='size-3.5' />
-                    一键自签
+                    {t('Self-Signed', '一键自签')}
                   </Button>
                   <Button
                     size='sm'
@@ -338,7 +553,7 @@ export function Settings() {
                     onClick={() => setUploadCertOpen(true)}
                   >
                     <Upload className='size-3.5' />
-                    上传证书
+                    {t('Upload Certificate', '上传证书')}
                   </Button>
                 </div>
               </CardHeader>
@@ -347,11 +562,15 @@ export function Settings() {
                   <Table>
                     <TableHeader>
                       <TableRow className='bg-muted/30 hover:bg-muted/30'>
-                        <TableHead className='ps-4'>证书名称</TableHead>
-                        <TableHead>绑定域名</TableHead>
-                        <TableHead>来源</TableHead>
-                        <TableHead>有效期</TableHead>
-                        <TableHead className='pe-4 text-right'>操作</TableHead>
+                        <TableHead className='ps-4'>
+                          {t('Name', '证书名称')}
+                        </TableHead>
+                        <TableHead>{t('Domains', '绑定域名')}</TableHead>
+                        <TableHead>{t('Source', '来源')}</TableHead>
+                        <TableHead>{t('Expires', '有效期')}</TableHead>
+                        <TableHead className='pe-4 text-right'>
+                          {t('Actions', '操作')}
+                        </TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -361,7 +580,10 @@ export function Settings() {
                             <div className='flex flex-col items-center gap-1.5 text-muted-foreground'>
                               <Lock className='size-5 opacity-50' />
                               <span className='text-xs'>
-                                暂无 SSL 证书，点击右上角上传或签发自签名证书
+                                {t(
+                                  'No SSL certificates yet. Upload a certificate or generate a self-signed one.',
+                                  '暂无 SSL 证书，点击右上角上传或签发自签名证书'
+                                )}
                               </span>
                             </div>
                           </TableCell>
@@ -389,7 +611,9 @@ export function Settings() {
                               <Badge
                                 variant={c.self_signed ? 'outline' : 'default'}
                               >
-                                {c.self_signed ? '自签名' : 'CA 上传'}
+                                {c.self_signed
+                                  ? t('Self-Signed', '自签名')
+                                  : t('Uploaded CA', 'CA 上传')}
                               </Badge>
                             </TableCell>
                             <TableCell className='text-xs text-muted-foreground tabular-nums'>
@@ -403,7 +627,7 @@ export function Settings() {
                                 onClick={() => setDeleteCertTarget(c)}
                               >
                                 <Trash2 className='size-3.5' />
-                                删除
+                                {t('Delete', '删除')}
                               </Button>
                             </TableCell>
                           </TableRow>
@@ -415,14 +639,19 @@ export function Settings() {
               </CardContent>
             </Card>
 
-            {/* Card 3: 代理与源 IP 配置 */}
+            {/* Card 3: Proxy & Client IP */}
             {server && (
               <form onSubmit={handleSaveProxy}>
                 <Card className='rounded-xl border-border/70 shadow-2xs'>
                   <CardHeader>
-                    <CardTitle className='text-base'>代理与源 IP 配置</CardTitle>
+                    <CardTitle className='text-base'>
+                      {t('Proxy & Client IP', '代理与源 IP 配置')}
+                    </CardTitle>
                     <CardDescription>
-                      防止外部伪造 X-Forwarded-For 绕过限频与黑名单；部署在 CDN / Nginx 后方时建议使用可信代理安全解析
+                      {t(
+                        'Prevent X-Forwarded-For spoofing against rate limits and denylists. Use Trusted Proxy mode when deployed behind a CDN or Nginx.',
+                        '防止外部伪造 X-Forwarded-For 绕过限频与黑名单；部署在 CDN / Nginx 后方时建议使用可信代理安全解析'
+                      )}
                     </CardDescription>
                   </CardHeader>
                   <CardContent className='space-y-4'>
@@ -430,18 +659,27 @@ export function Settings() {
                       {[
                         {
                           id: 'trusted_proxy',
-                          title: '可信代理安全解析',
-                          desc: '仅当直连对端位于可信网段时解析代理头',
+                          title: t('Trusted Proxy', '可信代理安全解析'),
+                          desc: t(
+                            'Parse forwarded headers only when the peer IP is in a trusted CIDR',
+                            '仅当直连对端位于可信网段时解析代理头'
+                          ),
                         },
                         {
                           id: 'socket_ip',
-                          title: '直连 TCP 地址',
-                          desc: '忽略所有代理头，直接取对端连接 IP',
+                          title: t('Direct Socket IP', '直连 TCP 地址'),
+                          desc: t(
+                            'Ignore all proxy headers and use the direct TCP peer IP',
+                            '忽略所有代理头，直接取对端连接 IP'
+                          ),
                         },
                         {
                           id: 'header',
-                          title: '指定请求头',
-                          desc: '直接读取自定义头（如 CF-Connecting-IP）',
+                          title: t('Custom Header', '指定请求头'),
+                          desc: t(
+                            'Read client IP directly from a header such as CF-Connecting-IP',
+                            '直接读取自定义头（如 CF-Connecting-IP）'
+                          ),
                         },
                       ].map((opt) => (
                         <button
@@ -466,7 +704,9 @@ export function Settings() {
 
                     <div className='grid gap-4 sm:grid-cols-2'>
                       <div className='grid gap-1.5'>
-                        <Label className='text-xs'>源 IP 请求头</Label>
+                        <Label className='text-xs'>
+                          {t('Client IP Header', '源 IP 请求头')}
+                        </Label>
                         <Input
                           value={server.src_ip_header}
                           onChange={(e) =>
@@ -481,9 +721,14 @@ export function Settings() {
                       </div>
                       <div className='flex items-center justify-between self-end rounded-lg border px-3.5 py-2.5'>
                         <div className='pe-3'>
-                          <div className='text-sm font-medium'>严格路径转发</div>
+                          <div className='text-sm font-medium'>
+                            {t('Strict Path Forwarding', '严格路径转发')}
+                          </div>
                           <div className='text-xs text-muted-foreground'>
-                            消除代理与源站路径解析差异
+                            {t(
+                              'Prevent path normalization mismatches between proxy and origin',
+                              '消除代理与源站路径解析差异'
+                            )}
                           </div>
                         </div>
                         <Switch
@@ -499,7 +744,12 @@ export function Settings() {
                     </div>
 
                     <div className='grid gap-1.5'>
-                      <Label className='text-xs'>可信代理 CIDR（每行一个）</Label>
+                      <Label className='text-xs'>
+                        {t(
+                          'Trusted Proxy CIDRs (one per line)',
+                          '可信代理 CIDR（每行一个）'
+                        )}
+                      </Label>
                       <Textarea
                         rows={3}
                         value={trustedProxiesText}
@@ -511,28 +761,37 @@ export function Settings() {
                   </CardContent>
                   <CardFooter className='justify-end border-t pt-4'>
                     <Button type='submit' size='sm' disabled={savingProxy}>
-                      {savingProxy ? '保存中...' : '保存代理配置'}
+                      {savingProxy
+                        ? t('Saving...', '保存中...')
+                        : t('Save Proxy Settings', '保存代理配置')}
                     </Button>
                   </CardFooter>
                 </Card>
               </form>
             )}
 
-            {/* Card 4: 拦截页与协议限额 */}
+            {/* Card 4: Block Page & Protocol Limits */}
             {server && (
               <form onSubmit={handleSaveLimits}>
                 <Card className='rounded-xl border-border/70 shadow-2xs'>
                   <CardHeader>
-                    <CardTitle className='text-base'>拦截页与协议限额</CardTitle>
+                    <CardTitle className='text-base'>
+                      {t('Block Page & Protocol Limits', '拦截页与协议限额')}
+                    </CardTitle>
                     <CardDescription>
-                      自定义浏览器 403 拦截页面、静默零预言机模式与 L0 协议解析上限
+                      {t(
+                        'Customize browser 403 block pages, opaque zero-oracle responses, and L0 protocol parsing limits',
+                        '自定义浏览器 403 拦截页面、静默零预言机模式与 L0 协议解析上限'
+                      )}
                     </CardDescription>
                   </CardHeader>
                   <CardContent className='space-y-5'>
                     <div className='grid gap-5 lg:grid-cols-2'>
                       <div className='space-y-3.5'>
                         <div className='grid gap-1.5'>
-                          <Label className='text-xs'>自定义拦截页标题</Label>
+                          <Label className='text-xs'>
+                            {t('Block Page Title', '自定义拦截页标题')}
+                          </Label>
                           <Input
                             value={server.custom_block_title}
                             onChange={(e) =>
@@ -544,7 +803,9 @@ export function Settings() {
                           />
                         </div>
                         <div className='grid gap-1.5'>
-                          <Label className='text-xs'>自定义拦截页说明</Label>
+                          <Label className='text-xs'>
+                            {t('Block Page Message', '自定义拦截页说明')}
+                          </Label>
                           <Textarea
                             rows={2}
                             value={server.custom_block_message}
@@ -559,10 +820,13 @@ export function Settings() {
                         <div className='flex items-center justify-between rounded-lg border p-3.5'>
                           <div className='pe-3'>
                             <div className='text-sm font-medium'>
-                              静默零预言机响应
+                              {t('Opaque Block Responses', '静默零预言机响应')}
                             </div>
                             <div className='text-xs text-muted-foreground'>
-                              403 响应剥离规则 ID、评分与 WAF 标识
+                              {t(
+                                'Strip rule IDs, risk scores, and WAF signatures from 403 responses',
+                                '403 响应剥离规则 ID、评分与 WAF 标识'
+                              )}
                             </div>
                           </div>
                           <Switch
@@ -590,7 +854,10 @@ export function Settings() {
                         </div>
                         <p className='max-w-xs text-xs text-muted-foreground'>
                           {server.opaque_block_responses
-                            ? '静默模式已启用，仅返回精简拒绝响应。'
+                            ? t(
+                                'Opaque mode is enabled. Only a minimal denial response is returned.',
+                                '静默模式已启用，仅返回精简拒绝响应。'
+                              )
                             : server.custom_block_message ||
                               'This request was intercepted by NanoWAF security protection.'}
                         </p>
@@ -604,7 +871,9 @@ export function Settings() {
 
                     <div className='grid grid-cols-2 gap-3 border-t pt-4 sm:grid-cols-4'>
                       <div className='grid gap-1.5'>
-                        <Label className='text-xs'>最大 Body (Bytes)</Label>
+                        <Label className='text-xs'>
+                          {t('Max Body (Bytes)', '最大 Body (Bytes)')}
+                        </Label>
                         <Input
                           type='number'
                           value={server.max_body_bytes}
@@ -618,7 +887,9 @@ export function Settings() {
                         />
                       </div>
                       <div className='grid gap-1.5'>
-                        <Label className='text-xs'>最大 Header 数</Label>
+                        <Label className='text-xs'>
+                          {t('Max Headers', '最大 Header 数')}
+                        </Label>
                         <Input
                           type='number'
                           value={server.max_headers}
@@ -632,7 +903,9 @@ export function Settings() {
                         />
                       </div>
                       <div className='grid gap-1.5'>
-                        <Label className='text-xs'>Header 字节上限</Label>
+                        <Label className='text-xs'>
+                          {t('Max Header Bytes', 'Header 字节上限')}
+                        </Label>
                         <Input
                           type='number'
                           value={server.max_header_bytes}
@@ -646,7 +919,9 @@ export function Settings() {
                         />
                       </div>
                       <div className='grid gap-1.5'>
-                        <Label className='text-xs'>JSON 嵌套深度</Label>
+                        <Label className='text-xs'>
+                          {t('Max JSON Depth', 'JSON 嵌套深度')}
+                        </Label>
                         <Input
                           type='number'
                           value={server.max_json_depth}
@@ -663,7 +938,9 @@ export function Settings() {
                   </CardContent>
                   <CardFooter className='justify-end border-t pt-4'>
                     <Button type='submit' size='sm' disabled={savingLimits}>
-                      {savingLimits ? '保存中...' : '保存拦截页与限额'}
+                      {savingLimits
+                        ? t('Saving...', '保存中...')
+                        : t('Save Block Page & Limits', '保存拦截页与限额')}
                     </Button>
                   </CardFooter>
                 </Card>
@@ -671,28 +948,36 @@ export function Settings() {
             )}
           </TabsContent>
 
-          {/* TAB 2: 告警与指纹（告警通道 / 威胁情报 / JA4 黑名单 / 自定义状态页） */}
+          {/* TAB 2: Alerts & Fingerprints (Alert Channels / IP Feeds / JA4 Denylist / Custom Error Pages) */}
           <TabsContent value='alerts' className='space-y-5'>
             <VipProtectionPanels />
           </TabsContent>
 
-          {/* TAB 3: 控制台安全 */}
+          {/* TAB 3: Console Security */}
           <TabsContent value='console' className='space-y-5'>
             {server && (
               <form onSubmit={handleSaveConsole}>
                 <Card className='rounded-xl border-border/70 shadow-2xs'>
                   <CardHeader>
                     <CardTitle className='text-base'>
-                      全局防护模式与 SIEM 审计
+                      {t(
+                        'Global Guard Mode & SIEM Audit',
+                        '全局防护模式与 SIEM 审计'
+                      )}
                     </CardTitle>
                     <CardDescription>
-                      配置默认防护模式、L1/L3 引擎开关以及结构化 JSONL 审计日志落盘路径
+                      {t(
+                        'Configure the default guard mode, L1/L3 detection toggles, and structured JSONL audit log path',
+                        '配置默认防护模式、L1/L3 引擎开关以及结构化 JSONL 审计日志落盘路径'
+                      )}
                     </CardDescription>
                   </CardHeader>
                   <CardContent className='space-y-5'>
                     <div className='grid gap-4 sm:grid-cols-3'>
                       <div className='grid gap-1.5'>
-                        <Label className='text-xs'>全局默认防护模式</Label>
+                        <Label className='text-xs'>
+                          {t('Global Guard Mode', '全局默认防护模式')}
+                        </Label>
                         <Select
                           value={server.mode}
                           onValueChange={(v) =>
@@ -704,23 +989,36 @@ export function Settings() {
                           </SelectTrigger>
                           <SelectContent>
                             <SelectItem value='deceive'>
-                              反AI欺骗（推荐）
+                              {t('Deceive (Recommended)', '反AI欺骗（推荐）')}
                             </SelectItem>
-                            <SelectItem value='block'>硬阻断</SelectItem>
-                            <SelectItem value='monitor'>观察模式</SelectItem>
+                            <SelectItem value='block'>
+                              {t('Block', '硬阻断')}
+                            </SelectItem>
+                            <SelectItem value='monitor'>
+                              {t('Monitor', '观察模式')}
+                            </SelectItem>
                           </SelectContent>
                         </Select>
                       </div>
                       <div className='grid gap-1.5'>
-                        <Label className='text-xs'>代理监听地址</Label>
+                        <Label className='text-xs'>
+                          {t('Proxy Listen Address', '代理监听地址（热生效）')}
+                        </Label>
                         <Input
                           value={server.proxy_listen}
-                          disabled
+                          onChange={(e) =>
+                            setServer({
+                              ...server,
+                              proxy_listen: e.target.value,
+                            })
+                          }
                           className='font-mono text-xs'
                         />
                       </div>
                       <div className='grid gap-1.5'>
-                        <Label className='text-xs'>管理台监听地址</Label>
+                        <Label className='text-xs'>
+                          {t('Admin Listen Address', '管理台监听地址')}
+                        </Label>
                         <Input
                           value={server.admin_listen}
                           disabled
@@ -735,10 +1033,13 @@ export function Settings() {
                           <div className='flex items-center justify-between'>
                             <div>
                               <div className='text-sm font-medium'>
-                                L1 语义检测引擎
+                                {t('L1 Semantic Engine', 'L1 语义检测引擎')}
                               </div>
                               <div className='text-xs text-muted-foreground'>
-                                SQL/JS AST 语法分析与综合风险评分
+                                {t(
+                                  'SQL/JS AST parsing and composite risk scoring',
+                                  'SQL/JS AST 语法分析与综合风险评分'
+                                )}
                               </div>
                             </div>
                             <Switch
@@ -749,7 +1050,9 @@ export function Settings() {
                             />
                           </div>
                           <div className='grid gap-1.5 border-t pt-3'>
-                            <Label className='text-xs'>默认拦截阈值</Label>
+                            <Label className='text-xs'>
+                              {t('Default Block Threshold', '默认拦截阈值')}
+                            </Label>
                             <Input
                               type='number'
                               min={10}
@@ -773,10 +1076,13 @@ export function Settings() {
                           <div className='flex items-center justify-between'>
                             <div>
                               <div className='text-sm font-medium'>
-                                L3 响应防泄漏 DLP
+                                {t('L3 Response DLP', 'L3 响应防泄漏 DLP')}
                               </div>
                               <div className='text-xs text-muted-foreground'>
-                                阻断敏感密钥外泄并消除报错预言机
+                                {t(
+                                  'Prevent secret leakage and suppress error oracles',
+                                  '阻断敏感密钥外泄并消除报错预言机'
+                                )}
                               </div>
                             </div>
                             <Switch
@@ -789,7 +1095,12 @@ export function Settings() {
                           {respGuard.enabled && (
                             <div className='space-y-2 border-t pt-3'>
                               <div className='flex items-center justify-between text-xs'>
-                                <span>拦截敏感文件与密钥泄漏</span>
+                                <span>
+                                  {t(
+                                    'Block sensitive file and secret leaks',
+                                    '拦截敏感文件与密钥泄漏'
+                                  )}
+                                </span>
                                 <Switch
                                   checked={respGuard.block_sensitive_leaks}
                                   onCheckedChange={(v) =>
@@ -801,7 +1112,12 @@ export function Settings() {
                                 />
                               </div>
                               <div className='flex items-center justify-between text-xs'>
-                                <span>检测 SQL / 模板报错预言机</span>
+                                <span>
+                                  {t(
+                                    'Detect SQL and template error oracles',
+                                    '检测 SQL / 模板报错预言机'
+                                  )}
+                                </span>
                                 <Switch
                                   checked={respGuard.detect_error_oracles}
                                   onCheckedChange={(v) =>
@@ -813,7 +1129,12 @@ export function Settings() {
                                 />
                               </div>
                               <div className='flex items-center justify-between text-xs'>
-                                <span>对扫描器折叠上游 5xx 堆栈</span>
+                                <span>
+                                  {t(
+                                    'Sanitize upstream 5xx stack traces for scanners',
+                                    '对扫描器折叠上游 5xx 堆栈'
+                                  )}
+                                </span>
                                 <Switch
                                   checked={respGuard.sanitize_5xx_errors}
                                   onCheckedChange={(v) =>
@@ -832,7 +1153,10 @@ export function Settings() {
 
                     <div className='grid gap-1.5'>
                       <Label className='text-xs'>
-                        SIEM JSONL 审计日志路径（留空不落盘）
+                        {t(
+                          'SIEM JSONL Audit Log Path (leave blank to disable)',
+                          'SIEM JSONL 审计日志路径（留空不落盘）'
+                        )}
                       </Label>
                       <Input
                         value={server.audit_log_path ?? ''}
@@ -849,7 +1173,9 @@ export function Settings() {
                   </CardContent>
                   <CardFooter className='justify-end border-t pt-4'>
                     <Button type='submit' size='sm' disabled={savingConsole}>
-                      {savingConsole ? '保存中...' : '保存控制台配置'}
+                      {savingConsole
+                        ? t('Saving...', '保存中...')
+                        : t('Save Console Settings', '保存控制台配置')}
                     </Button>
                   </CardFooter>
                 </Card>
@@ -860,47 +1186,70 @@ export function Settings() {
             <form onSubmit={handleChangePassword}>
               <Card className='rounded-xl border-border/70 shadow-2xs'>
                 <CardHeader>
-                  <CardTitle className='text-base'>修改管理员密码</CardTitle>
+                  <CardTitle className='text-base'>
+                    {t('Change Admin Password', '修改管理员密码')}
+                  </CardTitle>
                   <CardDescription>
-                    修改控制台管理员登录密码并立即持久化至配置文件
+                    {t(
+                      'Update the console administrator password and persist it to configuration',
+                      '修改控制台管理员登录密码并立即持久化至配置文件'
+                    )}
                   </CardDescription>
                 </CardHeader>
                 <CardContent className='max-w-2xl space-y-4'>
                   <div className='grid gap-1.5'>
                     <Label className='text-xs'>
-                      当前密码{authDisabled ? '（免鉴权模式可留空）' : ''}
+                      {t('Current Password', '当前密码')}
+                      {authDisabled
+                        ? t(
+                            ' (optional when auth is disabled)',
+                            '（免鉴权模式可留空）'
+                          )
+                        : ''}
                     </Label>
                     <Input
                       type='password'
                       value={curPw}
                       onChange={(e) => setCurPw(e.target.value)}
-                      placeholder='请输入当前密码'
+                      placeholder={t('Enter current password', '请输入当前密码')}
                     />
                   </div>
                   <div className='grid gap-4 sm:grid-cols-2'>
                     <div className='grid gap-1.5'>
-                      <Label className='text-xs'>新密码（至少 6 位）</Label>
+                      <Label className='text-xs'>
+                        {t(
+                          'New Password (min 6 characters)',
+                          '新密码（至少 6 位）'
+                        )}
+                      </Label>
                       <Input
                         type='password'
                         value={newPw}
                         onChange={(e) => setNewPw(e.target.value)}
-                        placeholder='请输入新密码'
+                        placeholder={t('Enter new password', '请输入新密码')}
                       />
                     </div>
                     <div className='grid gap-1.5'>
-                      <Label className='text-xs'>确认新密码</Label>
+                      <Label className='text-xs'>
+                        {t('Confirm New Password', '确认新密码')}
+                      </Label>
                       <Input
                         type='password'
                         value={confirmPw}
                         onChange={(e) => setConfirmPw(e.target.value)}
-                        placeholder='请再次输入新密码'
+                        placeholder={t(
+                          'Re-enter new password',
+                          '请再次输入新密码'
+                        )}
                       />
                     </div>
                   </div>
                 </CardContent>
                 <CardFooter className='justify-end border-t pt-4'>
                   <Button type='submit' size='sm' disabled={savingPw}>
-                    {savingPw ? '更新中...' : '更新密码'}
+                    {savingPw
+                      ? t('Updating...', '更新中...')
+                      : t('Update Password', '更新密码')}
                   </Button>
                 </CardFooter>
               </Card>
@@ -909,7 +1258,7 @@ export function Settings() {
             <VipConsolePanels />
           </TabsContent>
 
-          {/* TAB 3: 高级引擎 (OpenAPI / NanoScore) */}
+          {/* TAB 4: Engines (OpenAPI / NanoScore) */}
           <TabsContent value='engine' className='space-y-6'>
             <OpenApiSchemaPage embedded />
             <NanoScoreModelPage embedded />
@@ -929,9 +1278,12 @@ export function Settings() {
         <ConfirmDialog
           open={Boolean(deleteCertTarget)}
           onOpenChange={(o) => !o && setDeleteCertTarget(null)}
-          title='删除 SSL 证书'
-          desc={`确定删除证书「${deleteCertTarget?.name ?? ''}」吗？绑定该证书的应用将回退默认 TLS 配置。`}
-          confirmText='删除证书'
+          title={t('Delete SSL Certificate', '删除 SSL 证书')}
+          desc={t(
+            `Delete certificate "${deleteCertTarget?.name ?? ''}"? Sites using it will fall back to the default TLS configuration.`,
+            `确定删除证书「${deleteCertTarget?.name ?? ''}」吗？绑定该证书的应用将回退默认 TLS 配置。`
+          )}
+          confirmText={t('Delete Certificate', '删除证书')}
           destructive
           isLoading={deletingCert}
           handleConfirm={handleConfirmDeleteCert}

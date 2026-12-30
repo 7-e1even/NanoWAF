@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import type { InspectionDecision } from '@/types/api'
 import { api } from '@/lib/api'
 import { formatLatencyUs } from '@/lib/format'
+import { useI18n } from '@/lib/i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -30,6 +31,7 @@ import { ActionBadge, LayerBadge, SeverityBadge } from '@/components/waf-badges'
 interface PresetDef {
   id: string
   label: string
+  labelZh: string
   method: string
   path: string
   query: string
@@ -39,7 +41,8 @@ interface PresetDef {
 const PRESETS: PresetDef[] = [
   {
     id: 'sqli',
-    label: 'SQL AST 折叠',
+    label: 'SQL AST Folding',
+    labelZh: 'SQL AST 折叠',
     method: 'GET',
     path: '/api/users',
     query: "id=' OR (3-2)=(5-4)--",
@@ -47,7 +50,8 @@ const PRESETS: PresetDef[] = [
   },
   {
     id: 'xss',
-    label: 'JS AST 去混淆',
+    label: 'JS AST Deobfuscation',
+    labelZh: 'JS AST 去混淆',
     method: 'POST',
     path: '/api/comments',
     query: '',
@@ -56,6 +60,7 @@ const PRESETS: PresetDef[] = [
   {
     id: 'rce',
     label: 'RCE (Shell IFS)',
+    labelZh: 'RCE (Shell IFS)',
     method: 'GET',
     path: '/api/ping',
     query: 'host=127.0.0.1;cat${IFS}/etc/passwd',
@@ -64,6 +69,7 @@ const PRESETS: PresetDef[] = [
   {
     id: 'ssrf',
     label: 'SSRF (Hex IP)',
+    labelZh: 'SSRF (Hex IP)',
     method: 'POST',
     path: '/api/webhook',
     query: '',
@@ -71,7 +77,8 @@ const PRESETS: PresetDef[] = [
   },
   {
     id: 'log4j',
-    label: 'Log4Shell 嵌套',
+    label: 'Log4Shell Nested',
+    labelZh: 'Log4Shell 嵌套',
     method: 'POST',
     path: '/api/login',
     query: '',
@@ -80,6 +87,7 @@ const PRESETS: PresetDef[] = [
   {
     id: 'deser',
     label: 'Fastjson @type',
+    labelZh: 'Fastjson @type',
     method: 'POST',
     path: '/api/json',
     query: '',
@@ -87,7 +95,8 @@ const PRESETS: PresetDef[] = [
   },
   {
     id: 'xxe',
-    label: 'XXE 实体注入',
+    label: 'XXE Injection',
+    labelZh: 'XXE 实体注入',
     method: 'POST',
     path: '/api/xml',
     query: '',
@@ -95,7 +104,8 @@ const PRESETS: PresetDef[] = [
   },
   {
     id: 'honeypot',
-    label: '蜜罐诱捕 (/.env)',
+    label: 'Honeypot (/.env)',
+    labelZh: '蜜罐诱捕 (/.env)',
     method: 'GET',
     path: '/.env',
     query: '',
@@ -103,7 +113,8 @@ const PRESETS: PresetDef[] = [
   },
   {
     id: 'benign',
-    label: '正常请求',
+    label: 'Benign Request',
+    labelZh: '正常请求',
     method: 'POST',
     path: '/api/search',
     query: 'page=1',
@@ -122,6 +133,7 @@ export function PlaygroundFeature({
 }: {
   embedded?: boolean
 }) {
+  const { t, isZh } = useI18n()
   const [method, setMethod] = useState('POST')
   const [path, setPath] = useState('/api/search')
   const [query, setQuery] = useState('')
@@ -151,7 +163,9 @@ export function PlaygroundFeature({
       })
       setDecision(res)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '演练执行失败')
+      toast.error(
+        err instanceof Error ? err.message : t('Simulation failed', '演练执行失败')
+      )
     } finally {
       setRunning(false)
     }
@@ -189,9 +203,16 @@ export function PlaygroundFeature({
       }
       setMutationSteps(results)
       setDecision(results[results.length - 1].decision)
-      toast.success('3x AI 变异闭环演练完成', { description: `来源 IP ${ip}` })
+      toast.success(
+        t('3x AI mutation loop simulation complete', '3x AI 变异闭环演练完成'),
+        {
+          description: t(`Source IP ${ip}`, `来源 IP ${ip}`),
+        }
+      )
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '演练失败')
+      toast.error(
+        err instanceof Error ? err.message : t('Simulation failed', '演练失败')
+      )
     } finally {
       setRunning(false)
     }
@@ -201,9 +222,14 @@ export function PlaygroundFeature({
     <div className='space-y-4'>
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div>
-          <h2 className='text-base font-semibold tracking-tight'>红蓝演练台</h2>
+          <h2 className='text-base font-semibold tracking-tight'>
+            {t('Playground', '红蓝演练台')}
+          </h2>
           <p className='text-xs text-muted-foreground'>
-            直连内核检测管线，验证 AST 语义分析、NanoScore 归因与反 AI 变异闭环
+            {t(
+              'Test the live inspection pipeline: AST semantic analysis, NanoScore attribution, and anti-AI mutation loops',
+              '直连内核检测管线，验证 AST 语义分析、NanoScore 归因与反 AI 变异闭环'
+            )}
           </p>
         </div>
         <Button
@@ -213,7 +239,7 @@ export function PlaygroundFeature({
           onClick={handleRunMutationLoop}
         >
           <Repeat className='size-3.5' />
-          一键演练 3x AI 变异闭环
+          {t('Run 3x AI Mutation Loop', '一键演练 3x AI 变异闭环')}
         </Button>
       </div>
 
@@ -221,8 +247,13 @@ export function PlaygroundFeature({
           {/* Left: Request Builder */}
           <Card className='xl:col-span-6'>
             <CardHeader>
-              <CardTitle>模拟请求构建</CardTitle>
-              <CardDescription>点击预设载荷立即执行检测</CardDescription>
+              <CardTitle>{t('Request Builder', '模拟请求构建')}</CardTitle>
+              <CardDescription>
+                {t(
+                  'Click a preset payload to run an immediate inspection',
+                  '点击预设载荷立即执行检测'
+                )}
+              </CardDescription>
             </CardHeader>
             <CardContent className='space-y-4'>
               <div className='flex flex-wrap gap-1.5'>
@@ -235,7 +266,7 @@ export function PlaygroundFeature({
                     disabled={running}
                     onClick={() => handleLoadPreset(p)}
                   >
-                    {p.label}
+                    {isZh ? p.labelZh : p.label}
                   </Button>
                 ))}
               </div>
@@ -270,7 +301,10 @@ export function PlaygroundFeature({
                     <Input
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
-                      placeholder="Query String（如 id=' OR 1=1--）"
+                      placeholder={t(
+                        "Query string (e.g. id=' OR 1=1--)",
+                        "Query String（如 id=' OR 1=1--）"
+                      )}
                       className='font-mono text-xs'
                     />
                   </div>
@@ -278,7 +312,7 @@ export function PlaygroundFeature({
                     <Input
                       value={clientIp}
                       onChange={(e) => setClientIp(e.target.value)}
-                      placeholder='来源 IP'
+                      placeholder={t('Source IP', '来源 IP')}
                       className='font-mono text-xs'
                     />
                   </div>
@@ -288,7 +322,10 @@ export function PlaygroundFeature({
                   rows={7}
                   value={body}
                   onChange={(e) => setBody(e.target.value)}
-                  placeholder='请求体（JSON / Form / XML / Raw）'
+                  placeholder={t(
+                    'Request body (JSON / Form / XML / Raw)',
+                    '请求体（JSON / Form / XML / Raw）'
+                  )}
                   className='font-mono text-xs'
                 />
 
@@ -298,7 +335,9 @@ export function PlaygroundFeature({
                   className='w-full'
                 >
                   <Play className='size-4' />
-                  {running ? '检测中...' : '发送检测'}
+                  {running
+                    ? t('Inspecting...', '检测中...')
+                    : t('Send Request', '发送检测')}
                 </Button>
               </div>
             </CardContent>
@@ -307,19 +346,31 @@ export function PlaygroundFeature({
           {/* Right: Structured Decision & Raw JSON */}
           <Card className='xl:col-span-6'>
             <CardHeader>
-              <CardTitle>检测结果</CardTitle>
-              <CardDescription>AST 追踪、NanoScore 归因与原始响应</CardDescription>
+              <CardTitle>{t('Inspection Result', '检测结果')}</CardTitle>
+              <CardDescription>
+                {t(
+                  'AST traces, NanoScore attribution, and raw JSON output',
+                  'AST 追踪、NanoScore 归因与原始响应'
+                )}
+              </CardDescription>
             </CardHeader>
             <CardContent>
               {!decision && !mutationSteps ? (
                 <div className='flex h-80 flex-col items-center justify-center gap-2 text-center text-sm text-muted-foreground'>
                   <Code2 className='size-6 opacity-60' />
-                  <p>点击左侧预设载荷或发送自定义请求查看检测输出</p>
+                  <p>
+                    {t(
+                      'Select a preset payload or send a custom request to view inspection results',
+                      '点击左侧预设载荷或发送自定义请求查看检测输出'
+                    )}
+                  </p>
                 </div>
               ) : (
                 <Tabs defaultValue='structured' className='space-y-4'>
                   <TabsList>
-                    <TabsTrigger value='structured'>结构化剖析</TabsTrigger>
+                    <TabsTrigger value='structured'>
+                      {t('Structured', '结构化剖析')}
+                    </TabsTrigger>
                     <TabsTrigger value='raw'>Raw JSON</TabsTrigger>
                   </TabsList>
 
@@ -330,7 +381,7 @@ export function PlaygroundFeature({
                     {mutationSteps && (
                       <div className='space-y-2 rounded-lg border bg-muted/30 p-3.5'>
                         <div className='text-xs font-semibold'>
-                          3x 连续变异闭环追踪
+                          {t('3x Consecutive Mutation Trace', '3x 连续变异闭环追踪')}
                         </div>
                         {mutationSteps.map((s) => (
                           <div
@@ -361,13 +412,13 @@ export function PlaygroundFeature({
                         <div className='grid grid-cols-2 divide-y rounded-lg border sm:grid-cols-4 sm:divide-x sm:divide-y-0'>
                           <div className='p-3'>
                             <div className='mb-1 text-xs text-muted-foreground'>
-                              处置动作
+                              {t('Action', '处置动作')}
                             </div>
                             <ActionBadge action={decision.action} />
                           </div>
                           <div className='p-3'>
                             <div className='text-xs text-muted-foreground'>
-                              综合分
+                              {t('Total Score', '综合分')}
                             </div>
                             <div className='text-lg font-bold tabular-nums'>
                               {decision.total_score}
@@ -375,7 +426,7 @@ export function PlaygroundFeature({
                           </div>
                           <div className='p-3'>
                             <div className='text-xs text-muted-foreground'>
-                              AI 风险
+                              {t('AI Risk', 'AI 风险')}
                             </div>
                             <div className='text-lg font-bold tabular-nums'>
                               {decision.agent_risk_score}
@@ -383,7 +434,7 @@ export function PlaygroundFeature({
                           </div>
                           <div className='p-3'>
                             <div className='text-xs text-muted-foreground'>
-                              检测耗时
+                              {t('Latency', '检测耗时')}
                             </div>
                             <div className='text-lg font-bold tabular-nums'>
                               {formatLatencyUs(decision.latency_us)}
@@ -395,7 +446,7 @@ export function PlaygroundFeature({
                           <div className='space-y-2 rounded-lg border p-3.5 text-xs'>
                             <div className='flex items-center justify-between'>
                               <span className='font-semibold'>
-                                NanoScore 评分
+                                {t('NanoScore', 'NanoScore 评分')}
                               </span>
                               <span className='font-mono font-semibold tabular-nums'>
                                 {decision.nanoscore.global_score} / 100
@@ -430,7 +481,8 @@ export function PlaygroundFeature({
                         {decision.deception_response && (
                           <div className='space-y-1 rounded-lg border bg-muted/40 p-3.5 text-xs'>
                             <div className='font-semibold'>
-                              命中陷阱：{decision.deception_response.trap_id} (
+                              {t('Trap Triggered:', '命中陷阱：')}{' '}
+                              {decision.deception_response.trap_id} (
                               {decision.deception_response.trap_action})
                             </div>
                             <div className='font-mono text-muted-foreground'>
@@ -443,11 +495,15 @@ export function PlaygroundFeature({
 
                         <div className='space-y-2'>
                           <div className='text-xs font-semibold'>
-                            规则命中明细 ({decision.findings.length})
+                            {t('Matched Findings', '规则命中明细')} (
+                            {decision.findings.length})
                           </div>
                           {decision.findings.length === 0 ? (
                             <div className='rounded-lg border p-3.5 text-xs text-muted-foreground'>
-                              请求未触发攻击特征，已正常放行。
+                              {t(
+                                'No attack signatures matched — request allowed.',
+                                '请求未触发攻击特征，已正常放行。'
+                              )}
                             </div>
                           ) : (
                             decision.findings.map((f, idx) => (

@@ -14,6 +14,7 @@ type Team = {
 
 type BaseNavItem = {
   title: string
+  titleZh?: string
   badge?: string
   icon?: React.ElementType
 }
@@ -32,6 +33,7 @@ type NavItem = NavCollapsible | NavLink
 
 type NavGroup = {
   title: string
+  titleZh?: string
   items: NavItem[]
 }
 

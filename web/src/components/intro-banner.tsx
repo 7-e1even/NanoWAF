@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { X } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 import { Button } from '@/components/ui/button'
 
 interface IntroBannerProps {
@@ -17,6 +18,7 @@ export function IntroBanner({
   description,
   action,
 }: IntroBannerProps) {
+  const { t } = useI18n()
   const fullKey = `nanowaf_intro_dismissed:${storageKey}`
   const [dismissed, setDismissed] = useState<boolean>(() => {
     try {
@@ -62,7 +64,7 @@ export function IntroBanner({
             className='h-8 gap-1 text-xs text-muted-foreground hover:text-foreground'
           >
             <X className='size-3.5' />
-            不再提示
+            {t('Dismiss', '不再提示')}
           </Button>
         </div>
       </div>

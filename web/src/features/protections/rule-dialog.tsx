@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Plus, Trash2 } from 'lucide-react'
 import type { CustomRule, RuleCondition } from '@/types/api'
 import { makeId } from '@/lib/format'
+import { useI18n } from '@/lib/i18n'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -30,24 +31,24 @@ interface RuleDialogProps {
 }
 
 const KEY_OPTIONS = [
-  { value: 'path', label: '请求路径' },
-  { value: 'src_ip', label: '来源 IP' },
-  { value: 'host', label: '域名 Host' },
-  { value: 'query', label: '查询参数' },
-  { value: 'method', label: 'HTTP 方法' },
-  { value: 'header', label: '指定请求头' },
-  { value: 'user_agent', label: 'User-Agent' },
-  { value: 'body', label: '请求体' },
-  { value: 'any', label: '任意位置' },
+  { value: 'path', label: 'Request Path', labelZh: '请求路径' },
+  { value: 'src_ip', label: 'Source IP', labelZh: '来源 IP' },
+  { value: 'host', label: 'Host', labelZh: '域名 Host' },
+  { value: 'query', label: 'Query String', labelZh: '查询参数' },
+  { value: 'method', label: 'HTTP Method', labelZh: 'HTTP 方法' },
+  { value: 'header', label: 'Header', labelZh: '指定请求头' },
+  { value: 'user_agent', label: 'User-Agent', labelZh: 'User-Agent' },
+  { value: 'body', label: 'Request Body', labelZh: '请求体' },
+  { value: 'any', label: 'Any Field', labelZh: '任意位置' },
 ]
 
 const OP_OPTIONS = [
-  { value: 'contains', label: '包含' },
-  { value: 'eq', label: '等于' },
-  { value: 'neq', label: '不等于' },
-  { value: 'prefix', label: '前缀' },
-  { value: 'cidr', label: 'CIDR 网段' },
-  { value: 'regex', label: '正则' },
+  { value: 'contains', label: 'Contains', labelZh: '包含' },
+  { value: 'eq', label: 'Equals', labelZh: '等于' },
+  { value: 'neq', label: 'Not Equals', labelZh: '不等于' },
+  { value: 'prefix', label: 'Prefix', labelZh: '前缀' },
+  { value: 'cidr', label: 'CIDR Range', labelZh: 'CIDR 网段' },
+  { value: 'regex', label: 'Regex', labelZh: '正则' },
 ]
 
 function emptyRule(defaultAction: 'allow' | 'block' = 'block'): CustomRule {
@@ -74,6 +75,7 @@ export function RuleDialog({
   defaultAction = 'block',
   onSave,
 }: RuleDialogProps) {
+  const { t, isZh } = useI18n()
   const isEdit = Boolean(initialRule)
   const [rule, setRule] = useState<CustomRule>(() => emptyRule(defaultAction))
   const [saving, setSaving] = useState(false)
@@ -114,12 +116,14 @@ export function RuleDialog({
 
   const handleSubmit = async () => {
     if (!rule.name.trim()) {
-      setError('请填写规则名称')
+      setError(t('Rule name is required', '请填写规则名称'))
       return
     }
     const validConds = rule.conditions.filter((c) => c.value.trim().length > 0)
     if (validConds.length === 0) {
-      setError('请至少添加一个有效匹配条件')
+      setError(
+        t('Add at least one valid match condition', '请至少添加一个有效匹配条件')
+      )
       return
     }
     const first = validConds[0]
@@ -138,7 +142,9 @@ export function RuleDialog({
       await onSave(payload, isEdit)
       onOpenChange(false)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败')
+      setError(
+        err instanceof Error ? err.message : t('Failed to save rule', '保存失败')
+      )
     } finally {
       setSaving(false)
     }
@@ -149,25 +155,36 @@ export function RuleDialog({
       <DialogContent className='sm:max-w-3xl'>
         <DialogHeader>
           <DialogTitle>
-            {isEdit ? `编辑规则 · ${initialRule?.name}` : '新建自定义规则'}
+            {isEdit
+              ? t(
+                  `Edit Rule · ${initialRule?.name}`,
+                  `编辑规则 · ${initialRule?.name}`
+                )
+              : t('New Custom Rule', '新建自定义规则')}
           </DialogTitle>
           <DialogDescription>
-            支持多条件 AND / OR 组合，实时触发拦截、放行、人机验证或欺骗
+            {t(
+              'Combine multiple AND / OR conditions to block, allow, challenge, or deceive matching traffic in real time',
+              '支持多条件 AND / OR 组合，实时触发拦截、放行、人机验证或欺骗'
+            )}
           </DialogDescription>
         </DialogHeader>
 
         <div className='space-y-4'>
           <div className='grid gap-4 sm:grid-cols-3'>
             <div className='grid gap-2 sm:col-span-2'>
-              <Label>规则名称 *</Label>
+              <Label>{t('Rule Name *', '规则名称 *')}</Label>
               <Input
                 value={rule.name}
                 onChange={(e) => setRule({ ...rule, name: e.target.value })}
-                placeholder='例如：限制外部访问管理后台'
+                placeholder={t(
+                  'e.g. Restrict external access to admin panel',
+                  '例如：限制外部访问管理后台'
+                )}
               />
             </div>
             <div className='grid gap-2'>
-              <Label>条件逻辑</Label>
+              <Label>{t('Logic', '条件逻辑')}</Label>
               <Select
                 value={rule.match_mode}
                 onValueChange={(v) => setRule({ ...rule, match_mode: v })}
@@ -176,8 +193,12 @@ export function RuleDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value='all'>全部满足 (AND)</SelectItem>
-                  <SelectItem value='any'>任一满足 (OR)</SelectItem>
+                  <SelectItem value='all'>
+                    {t('Match All (AND)', '全部满足 (AND)')}
+                  </SelectItem>
+                  <SelectItem value='any'>
+                    {t('Match Any (OR)', '任一满足 (OR)')}
+                  </SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -186,7 +207,7 @@ export function RuleDialog({
           <div className='space-y-2.5 rounded-lg border bg-muted/30 p-3.5'>
             <div className='flex items-center justify-between'>
               <span className='text-xs font-medium'>
-                匹配条件 ({rule.conditions.length})
+                {t('Conditions', '匹配条件')} ({rule.conditions.length})
               </span>
               <Button
                 type='button'
@@ -204,7 +225,7 @@ export function RuleDialog({
                 }
               >
                 <Plus className='size-3.5' />
-                添加条件
+                {t('Add Condition', '添加条件')}
               </Button>
             </div>
             {rule.conditions.map((cond, idx) => (
@@ -223,7 +244,7 @@ export function RuleDialog({
                     <SelectContent>
                       {KEY_OPTIONS.map((k) => (
                         <SelectItem key={k.value} value={k.value}>
-                          {k.label}
+                          {isZh ? k.labelZh : k.label}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -236,7 +257,7 @@ export function RuleDialog({
                       onChange={(e) =>
                         updateCond(idx, { header_name: e.target.value })
                       }
-                      placeholder='Header 名'
+                      placeholder={t('Header name', 'Header 名')}
                       className='h-8 font-mono text-xs'
                     />
                   </div>
@@ -256,7 +277,7 @@ export function RuleDialog({
                     <SelectContent>
                       {OP_OPTIONS.map((op) => (
                         <SelectItem key={op.value} value={op.value}>
-                          {op.label}
+                          {isZh ? op.labelZh : op.label}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -270,7 +291,7 @@ export function RuleDialog({
                   <Input
                     value={cond.value}
                     onChange={(e) => updateCond(idx, { value: e.target.value })}
-                    placeholder='匹配值 / CIDR / 正则'
+                    placeholder={t('Value / CIDR / Regex', '匹配值 / CIDR / 正则')}
                     className='h-8 font-mono text-xs'
                   />
                 </div>
@@ -297,7 +318,7 @@ export function RuleDialog({
 
           <div className='grid gap-4 sm:grid-cols-3'>
             <div className='grid gap-2'>
-              <Label>处置动作</Label>
+              <Label>{t('Action', '处置动作')}</Label>
               <Select
                 value={rule.action}
                 onValueChange={(v) => setRule({ ...rule, action: v })}
@@ -306,16 +327,24 @@ export function RuleDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value='block'>硬拦截</SelectItem>
-                  <SelectItem value='allow'>加白放行</SelectItem>
-                  <SelectItem value='challenge'>人机验证</SelectItem>
-                  <SelectItem value='deceive'>反AI欺骗</SelectItem>
-                  <SelectItem value='monitor'>仅记录告警</SelectItem>
+                  <SelectItem value='block'>{t('Block', '硬拦截')}</SelectItem>
+                  <SelectItem value='allow'>
+                    {t('Allow', '加白放行')}
+                  </SelectItem>
+                  <SelectItem value='challenge'>
+                    {t('CAPTCHA', '人机验证')}
+                  </SelectItem>
+                  <SelectItem value='deceive'>
+                    {t('Deceive', '反AI欺骗')}
+                  </SelectItem>
+                  <SelectItem value='monitor'>
+                    {t('Monitor', '仅记录告警')}
+                  </SelectItem>
                 </SelectContent>
               </Select>
             </div>
             <div className='grid gap-2'>
-              <Label>风险评分 (0–100)</Label>
+              <Label>{t('Risk Score (0–100)', '风险评分 (0–100)')}</Label>
               <Input
                 type='number'
                 min={0}
@@ -327,11 +356,11 @@ export function RuleDialog({
               />
             </div>
             <div className='grid gap-2'>
-              <Label>备注</Label>
+              <Label>{t('Note', '备注')}</Label>
               <Input
                 value={rule.comment}
                 onChange={(e) => setRule({ ...rule, comment: e.target.value })}
-                placeholder='可选备注'
+                placeholder={t('Optional note', '可选备注')}
               />
             </div>
           </div>
@@ -341,10 +370,10 @@ export function RuleDialog({
           <span className='self-center text-xs text-destructive'>{error}</span>
           <div className='flex items-center gap-2'>
             <Button variant='outline' onClick={() => onOpenChange(false)}>
-              取消
+              {t('Cancel', '取消')}
             </Button>
             <Button onClick={handleSubmit} disabled={saving}>
-              {saving ? '保存中...' : '保存规则'}
+              {saving ? t('Saving...', '保存中...') : t('Save Rule', '保存规则')}
             </Button>
           </div>
         </DialogFooter>

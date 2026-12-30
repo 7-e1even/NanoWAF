@@ -1,14 +1,15 @@
 import { useEffect, useState } from 'react'
-import { useSearch } from '@tanstack/react-router'
-import { ShieldAlert, SlidersHorizontal } from 'lucide-react'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Link, useSearch } from '@tanstack/react-router'
+import { FileCode2, SlidersHorizontal } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
+import { Button } from '@/components/ui/button'
 import { Main } from '@/components/layout/main'
-import { PageHeader } from '@/components/layout/page-header'
 import { WafHeader } from '@/components/layout/waf-header'
 import { ScopedEventsPanel } from '@/components/scoped-event-views'
 import { AttackModulesPage } from './modules-page'
 
 export function AttackPage() {
+  const { t } = useI18n()
   const search = useSearch({ from: '/_authenticated/attack/' })
   const [tab, setTab] = useState<'events' | 'modules'>(
     search.tab === 'modules' ? 'modules' : 'events'
@@ -24,47 +25,56 @@ export function AttackPage() {
 
   return (
     <>
-      <WafHeader />
+      <WafHeader
+        breadcrumbs={
+          tab === 'modules'
+            ? [
+                { label: t('Attack Protection', '攻击防护'), to: '/attack' },
+                { label: t('Detection Modules', '语义分析模块') },
+              ]
+            : [{ label: t('Attack Protection', '攻击防护') }]
+        }
+      />
 
-      <Main className='space-y-6'>
-        <PageHeader
-          title='攻击防护'
-          description='实时查看 Web 攻击拦截记录，并按需调节 12 项内置语义检测引擎的灵敏度等级'
-        />
-
-        <Tabs
-          value={tab}
-          onValueChange={(v) => setTab(v as 'events' | 'modules')}
-          className='space-y-5'
-        >
-          <TabsList className='h-9 border border-border/70 bg-card p-1'>
-            <TabsTrigger value='events' className='h-7 gap-1.5 px-3.5 text-xs'>
-              <ShieldAlert className='size-3.5' />
-              攻击记录
-            </TabsTrigger>
-            <TabsTrigger value='modules' className='h-7 gap-1.5 px-3.5 text-xs'>
-              <SlidersHorizontal className='size-3.5' />
-              语义引擎
-            </TabsTrigger>
-          </TabsList>
-
-          <TabsContent value='events'>
-            <ScopedEventsPanel
-              scope='attack'
-              defaultView='events'
-              eventTabLabel='攻击事件'
-              logTabLabel='攻击日志'
-              initialSite={search.site}
-              initialIp={search.ip}
-              emptyEventsText='暂无 Web 攻击聚合事件，业务流量正常'
-              emptyLogsText='暂无 Web 攻击日志记录'
-            />
-          </TabsContent>
-
-          <TabsContent value='modules'>
-            <AttackModulesPage embedded />
-          </TabsContent>
-        </Tabs>
+      <Main className='space-y-4'>
+        {tab === 'modules' ? (
+          <AttackModulesPage embedded onBack={() => setTab('events')} />
+        ) : (
+          <ScopedEventsPanel
+            scope='attack'
+            defaultView='events'
+            eventTabLabel={t('Attack Events', '攻击事件')}
+            logTabLabel={t('Attack Logs', '攻击日志')}
+            initialSite={search.site}
+            initialIp={search.ip}
+            toolbarRight={
+              <>
+                <Button
+                  variant='outline'
+                  size='sm'
+                  className='h-8 text-xs'
+                  onClick={() => setTab('modules')}
+                >
+                  <SlidersHorizontal className='size-3.5' />
+                  {t('Detection Modules', '语义分析模块')}
+                </Button>
+                <Button
+                  variant='outline'
+                  size='sm'
+                  className='h-8 text-xs'
+                  asChild
+                >
+                  <Link to='/patches'>
+                    <FileCode2 className='size-3.5' />
+                    {t('Virtual Patches', '加强规则')}
+                  </Link>
+                </Button>
+              </>
+            }
+            emptyEventsText={t('No data', '暂无数据')}
+            emptyLogsText={t('No data', '暂无数据')}
+          />
+        )}
       </Main>
     </>
   )

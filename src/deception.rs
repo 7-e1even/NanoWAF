@@ -138,7 +138,7 @@ fn default_chaos_headers() -> Vec<HeaderKV> {
 fn default_chaos_html() -> String {
     concat!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\">",
-        "<title>Portal - WebLogic / Jenkins / Confluence / RuoYi / Nacos / 泛微e-cology / 致远OA</title>",
+        "<title>Portal - WebLogic / Jenkins / Confluence / RuoYi / Nacos / Weaver e-cology / Seeyon OA</title>",
         "<meta name=\"generator\" content=\"WordPress 6.1.1; Drupal 9; ThinkPHP 5.0.23; DedeCMS; Discuz! X3.4; JeecgBoot; Struts2\">",
         "<link rel=\"stylesheet\" href=\"/wp-content/themes/default/style.css\">",
         "<link rel=\"stylesheet\" href=\"/seeyon/common/css/default.css\">",
@@ -677,8 +677,8 @@ impl CanarySigner {
         format!("{CANARY_PREFIX}{}", B64_URL.encode(payload))
     }
 
-    /// Verify a candidate `nw_...` token and return its original `entity_hash`.
-    pub fn verify(&self, token: &str) -> Option<u64> {
+    /// Verify a candidate `nw_...` token and return `(entity_hash, issued_unix_secs)`.
+    pub fn verify_with_ts(&self, token: &str) -> Option<(u64, u64)> {
         let b64 = token.strip_prefix(CANARY_PREFIX)?;
         if b64.len() != CANARY_B64_LEN {
             return None;
@@ -700,38 +700,86 @@ impl CanarySigner {
         if now_secs.saturating_sub(issued_ts) > CANARY_TTL_SECS {
             return None;
         }
-        Some(u64::from_be_bytes(decoded[0..8].try_into().ok()?))
+        let entity_hash = u64::from_be_bytes(decoded[0..8].try_into().ok()?);
+        Some((entity_hash, issued_ts))
+    }
+
+    /// Verify a candidate `nw_...` token and return its original `entity_hash`.
+    pub fn verify(&self, token: &str) -> Option<u64> {
+        self.verify_with_ts(token).map(|(h, _)| h)
     }
 
     /// Fast O(N) scan across URI, headers, and body (up to 64KB) for any valid signed `nw_...` token.
     pub fn extract_from_request(&self, req: &RequestContext) -> Option<(u64, String)> {
-        if let Some(hit) = self.find_in_str(&req.raw_uri) {
+        self.extract_from_request_with_ts(req)
+            .map(|(h, _, tok)| (h, tok))
+    }
+
+    /// Fast O(N) scan returning `(entity_hash, issued_unix_secs, token)` for any valid signed `nw_...` token.
+    pub fn extract_from_request_with_ts(&self, req: &RequestContext) -> Option<(u64, u64, String)> {
+        if let Some(hit) = self.find_in_str_with_ts(&req.raw_uri) {
             return Some(hit);
         }
         for (_, v) in &req.headers {
-            if let Some(hit) = self.find_in_str(v) {
+            if let Some(hit) = self.find_in_str_with_ts(v) {
                 return Some(hit);
             }
         }
         if !req.body.is_empty() {
             let slice = &req.body[..req.body.len().min(65_536)];
             let body_str = String::from_utf8_lossy(slice);
-            if let Some(hit) = self.find_in_str(&body_str) {
+            if let Some(hit) = self.find_in_str_with_ts(&body_str) {
                 return Some(hit);
             }
         }
         None
     }
 
-    fn find_in_str(&self, haystack: &str) -> Option<(u64, String)> {
+    /// Inspect `Cookie` header and collect cookie names carrying a revoked/stale `nw_...` canary token
+    /// (plus `rememberMe=deleteMe` when paired with them) so the proxy can expire them via `Max-Age=0`.
+    pub fn find_stale_canary_cookie_names<F>(&self, req: &RequestContext, should_clear: F) -> Vec<String>
+    where
+        F: Fn(u64, u64) -> bool,
+    {
+        let mut names = Vec::new();
+        let mut has_remember_me_decoy = false;
+        for (k, v) in &req.headers {
+            if !k.eq_ignore_ascii_case("cookie") {
+                continue;
+            }
+            for part in v.split(';') {
+                let trimmed = part.trim();
+                let Some((cname, cval)) = trimmed.split_once('=') else {
+                    continue;
+                };
+                let cname = cname.trim();
+                let cval = cval.trim();
+                if cname == "rememberMe" && cval == "deleteMe" {
+                    has_remember_me_decoy = true;
+                    continue;
+                }
+                if let Some((eh, ts, _)) = self.find_in_str_with_ts(cval) {
+                    if should_clear(eh, ts) && !names.iter().any(|n| n == cname) {
+                        names.push(cname.to_string());
+                    }
+                }
+            }
+        }
+        if !names.is_empty() && has_remember_me_decoy && !names.iter().any(|n| n == "rememberMe") {
+            names.push("rememberMe".to_string());
+        }
+        names
+    }
+
+    fn find_in_str_with_ts(&self, haystack: &str) -> Option<(u64, u64, String)> {
         let mut search = haystack;
         while let Some(pos) = search.find(CANARY_PREFIX) {
             let rest = &search[pos..];
             let needed = CANARY_PREFIX.len() + CANARY_B64_LEN;
             if rest.len() >= needed {
                 let cand = &rest[..needed];
-                if let Some(entity_hash) = self.verify(cand) {
-                    return Some((entity_hash, cand.to_string()));
+                if let Some((entity_hash, issued_ts)) = self.verify_with_ts(cand) {
+                    return Some((entity_hash, issued_ts, cand.to_string()));
                 }
             }
             search = &rest[CANARY_PREFIX.len()..];

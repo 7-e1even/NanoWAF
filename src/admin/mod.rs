@@ -5,13 +5,13 @@ use crate::admin::auth::{
     ClientPeerIp,
 };
 use crate::config::{
-    AlertChannel, AlertConfig, CcRule, ConsoleSecurityConfig, CustomErrorPagesConfig, CustomRule,
-    GlobalSsoConfig, GuardMode, IpFeedGroup, IpListEntry, Ja4BlacklistEntry, L1WebConfig,
-    L2AgentConfig, NanoScoreConfig, PolicyModulesConfig, ResponseGuardConfig, RouteConfig,
-    RuleCondition, SchemaConfig, TamperBaseline,
+    parse_listen_host_port, AlertChannel, AlertConfig, CcRule, ConsoleSecurityConfig,
+    CustomErrorPagesConfig, CustomRule, GlobalSsoConfig, GuardMode, IpFeedGroup, IpListEntry,
+    Ja4BlacklistEntry, L1WebConfig, L2AgentConfig, NanoScoreConfig, PolicyModulesConfig,
+    ResponseGuardConfig, RouteConfig, RuleCondition, SchemaConfig, TamperBaseline,
 };
 use crate::deception::{LureDef, TrapDef};
-use crate::pipeline::NanoWafCore;
+use crate::pipeline::{ListenerStatus, NanoWafCore};
 use crate::proxy::vip::{
     normalize_tamper_path, render_report_html, render_report_markdown, sha256_hex,
 };
@@ -81,7 +81,8 @@ pub fn build_admin_router(core: Arc<NanoWafCore>) -> Router {
         // Waiting Room (Unlimited Concurrency)
         .route("/api/waiting-room/status", get(waiting_room_status_handler))
         .route("/api/waiting-room/clear", post(waiting_room_clear_handler))
-        // Sites (Multi-Domain + SafeLine quick gates + Anti-Tamper + Nginx companion config)
+        // Sites (Multi-Domain + Multi-Port + SafeLine quick gates + Anti-Tamper + Nginx companion config)
+        .route("/api/listeners", get(list_listeners_handler))
         .route("/api/sites", get(list_sites_handler).post(create_site_handler))
         .route("/api/sites/test-upstream", post(test_upstream_handler))
         .route(
@@ -110,6 +111,12 @@ pub fn build_admin_router(core: Arc<NanoWafCore>) -> Router {
         .route("/api/quarantine", get(list_quarantine_handler))
         .route("/api/quarantine/clear", post(clear_quarantine_handler))
         .route("/api/quarantine/{client_id}", delete(unquarantine_handler))
+        // Unified Active IP Bans & Auto-Ban Policy (L2 Sinkhole + AI Quarantine + CC Rate-Limit)
+        .route("/api/bans", get(list_bans_handler))
+        .route("/api/bans/policy", put(update_ban_policy_handler))
+        .route("/api/bans/clear", post(clear_quarantine_handler))
+        .route("/api/bans/unban-and-allow", post(unban_and_allow_handler))
+        .route("/api/bans/{id}", delete(unban_entry_handler))
         // Protections: Policy Modules, Custom Rules, IP Lists, CC Rules
         .route(
             "/api/policy/modules",
@@ -475,7 +482,7 @@ async fn dashboard_analytics_handler(
         sites_count: cfg.routes.len(),
         enabled_sites_count,
         certs_count: cfg.certs.len(),
-        quarantined_clients: state.core.agent.active_quarantine_count(),
+        quarantined_clients: state.core.total_active_bans(),
         learned_param_profiles: state.core.agent.learned_profile_count(),
         custom_rules_count: cfg.custom_rules.len(),
         telemetry: state.core.telemetry.snapshot(),
@@ -500,7 +507,7 @@ async fn stats_handler(State(state): State<AdminState>) -> Json<StatsResponse> {
     let cfg = state.core.get_config();
     Json(StatsResponse {
         mode: cfg.server.mode,
-        quarantined_clients: state.core.agent.active_quarantine_count(),
+        quarantined_clients: state.core.total_active_bans(),
         learned_param_profiles: state.core.agent.learned_profile_count(),
         custom_rules_count: cfg.custom_rules.len(),
         rule_bundle: state.core.rules.summary(),
@@ -529,6 +536,36 @@ async fn set_mode_handler(
 struct SitesListResponse {
     sites: Vec<RouteConfig>,
     site_stats: HashMap<String, SiteTrafficCounter>,
+    listeners: Vec<ListenerStatus>,
+}
+
+async fn list_listeners_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(json!({
+        "proxy_listen": state.core.get_config().server.proxy_listen,
+        "admin_listen": state.core.get_config().server.admin_listen,
+        "listeners": state.core.get_listener_statuses(),
+    }))
+}
+
+fn normalize_and_validate_listen_ports(core: &NanoWafCore, site: &mut RouteConfig) -> Result<(), String> {
+    let admin_port = parse_listen_host_port(&core.get_config().server.admin_listen).1;
+    let mut cleaned: Vec<u16> = Vec::new();
+    for &p in &site.listen_ports {
+        if p == 0 {
+            continue;
+        }
+        if p == admin_port {
+            return Err(format!(
+                "Port {p} is reserved by the Admin Console (`admin_listen`); choose a different proxy port"
+            ));
+        }
+        if !cleaned.contains(&p) {
+            cleaned.push(p);
+        }
+    }
+    cleaned.sort_unstable();
+    site.listen_ports = cleaned;
+    Ok(())
 }
 
 fn redact_site(mut site: RouteConfig) -> RouteConfig {
@@ -604,7 +641,12 @@ async fn list_sites_handler(State(state): State<AdminState>) -> Json<SitesListRe
     let cfg = state.core.get_config();
     let sites = cfg.routes.into_iter().map(redact_site).collect();
     let site_stats = state.core.telemetry.site_stats();
-    Json(SitesListResponse { sites, site_stats })
+    let listeners = state.core.get_listener_statuses();
+    Json(SitesListResponse {
+        sites,
+        site_stats,
+        listeners,
+    })
 }
 
 async fn create_site_handler(
@@ -640,6 +682,12 @@ async fn create_site_handler(
                 }
             });
     }
+    if let Err(err) = normalize_and_validate_listen_ports(&state.core, &mut site) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        );
+    }
     if let Err(err) = prepare_site_auth_users(&state.core, &mut site) {
         return (
             StatusCode::BAD_REQUEST,
@@ -648,10 +696,17 @@ async fn create_site_handler(
     }
 
     match state.core.create_site(site) {
-        Ok(saved) => (
-            StatusCode::CREATED,
-            Json(json!({ "ok": true, "site": redact_site(saved) })),
-        ),
+        Ok(saved) => {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            (
+                StatusCode::CREATED,
+                Json(json!({
+                    "ok": true,
+                    "site": redact_site(saved),
+                    "listeners": state.core.get_listener_statuses(),
+                })),
+            )
+        }
         Err(err) => (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "error": err })),
@@ -680,6 +735,12 @@ async fn update_site_handler(
             Json(json!({ "ok": false, "error": "At least one upstream URL is required" })),
         );
     }
+    if let Err(err) = normalize_and_validate_listen_ports(&state.core, &mut site) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        );
+    }
     if let Err(err) = prepare_site_auth_users(&state.core, &mut site) {
         return (
             StatusCode::BAD_REQUEST,
@@ -688,7 +749,15 @@ async fn update_site_handler(
     }
 
     let saved = redact_site(state.core.upsert_site(site));
-    (StatusCode::OK, Json(json!({ "ok": true, "site": saved })))
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "site": saved,
+            "listeners": state.core.get_listener_statuses(),
+        })),
+    )
 }
 
 async fn delete_site_handler(
@@ -1408,6 +1477,214 @@ async fn unquarantine_handler(
     }))
 }
 
+#[derive(Serialize)]
+struct UnifiedBanEntry {
+    id: String,
+    /// "sinkhole" | "ai_quarantine" | "cc_rate_limit"
+    source: String,
+    client_id: String,
+    client_ip: String,
+    reason: String,
+    remaining_secs: u64,
+    agent_risk_score: u32,
+    mutation_events: u32,
+}
+
+#[derive(Serialize)]
+struct AutoBanPolicySnapshot {
+    auto_ban_enabled: bool,
+    sinkhole_enabled: bool,
+    sinkhole_duration_secs: u64,
+    quarantine_secs: u64,
+    exempt_loopback_auto_ban: bool,
+    l2_enabled: bool,
+    anti_ai_scanner_mode: crate::config::ModuleMode,
+}
+
+#[derive(Serialize)]
+struct UnifiedBansResponse {
+    policy: AutoBanPolicySnapshot,
+    total: usize,
+    bans: Vec<UnifiedBanEntry>,
+}
+
+async fn list_bans_handler(State(state): State<AdminState>) -> Json<UnifiedBansResponse> {
+    let cfg = state.core.get_config();
+    let mut bans: Vec<UnifiedBanEntry> = state
+        .core
+        .agent
+        .list_quarantined()
+        .into_iter()
+        .map(|q| UnifiedBanEntry {
+            id: format!("agent:{}", q.client_id),
+            source: q.ban_kind,
+            client_id: q.client_id,
+            client_ip: q.client_ip,
+            reason: q.reason,
+            remaining_secs: q.remaining_secs,
+            agent_risk_score: q.agent_risk_score,
+            mutation_events: q.mutation_events,
+        })
+        .collect();
+
+    for cc in state.core.cc_limiter.list_active_bans() {
+        bans.push(UnifiedBanEntry {
+            id: format!("cc:{}", cc.key),
+            source: "cc_rate_limit".to_string(),
+            client_id: cc.key,
+            client_ip: cc.client_ip,
+            reason: format!("CC rule `{}` ({:?})", cc.rule_name, cc.action),
+            remaining_secs: cc.remaining_secs,
+            agent_risk_score: 0,
+            mutation_events: 0,
+        });
+    }
+
+    bans.sort_by(|a, b| b.remaining_secs.cmp(&a.remaining_secs));
+    let total = bans.len();
+
+    Json(UnifiedBansResponse {
+        policy: AutoBanPolicySnapshot {
+            auto_ban_enabled: cfg.l2_agent.auto_ban_enabled,
+            sinkhole_enabled: cfg.l2_agent.sinkhole_enabled,
+            sinkhole_duration_secs: cfg.l2_agent.sinkhole_duration_secs,
+            quarantine_secs: cfg.l2_agent.quarantine_secs,
+            exempt_loopback_auto_ban: cfg.l2_agent.exempt_loopback_auto_ban,
+            l2_enabled: cfg.l2_agent.enabled,
+            anti_ai_scanner_mode: cfg.policy_modules.anti_ai_scanner,
+        },
+        total,
+        bans,
+    })
+}
+
+#[derive(Deserialize)]
+struct UpdateBanPolicyRequest {
+    auto_ban_enabled: Option<bool>,
+    sinkhole_enabled: Option<bool>,
+    sinkhole_duration_secs: Option<u64>,
+    quarantine_secs: Option<u64>,
+    exempt_loopback_auto_ban: Option<bool>,
+}
+
+async fn update_ban_policy_handler(
+    State(state): State<AdminState>,
+    Json(body): Json<UpdateBanPolicyRequest>,
+) -> impl IntoResponse {
+    state.core.update_config(|cfg| {
+        if let Some(v) = body.auto_ban_enabled {
+            cfg.l2_agent.auto_ban_enabled = v;
+        }
+        if let Some(v) = body.sinkhole_enabled {
+            cfg.l2_agent.sinkhole_enabled = v;
+        }
+        if let Some(v) = body.sinkhole_duration_secs {
+            cfg.l2_agent.sinkhole_duration_secs = v.clamp(30, 86_400);
+        }
+        if let Some(v) = body.quarantine_secs {
+            cfg.l2_agent.quarantine_secs = v.clamp(30, 86_400);
+        }
+        if let Some(v) = body.exempt_loopback_auto_ban {
+            cfg.l2_agent.exempt_loopback_auto_ban = v;
+        }
+    });
+    let cfg = state.core.get_config();
+    Json(json!({
+        "ok": true,
+        "policy": AutoBanPolicySnapshot {
+            auto_ban_enabled: cfg.l2_agent.auto_ban_enabled,
+            sinkhole_enabled: cfg.l2_agent.sinkhole_enabled,
+            sinkhole_duration_secs: cfg.l2_agent.sinkhole_duration_secs,
+            quarantine_secs: cfg.l2_agent.quarantine_secs,
+            exempt_loopback_auto_ban: cfg.l2_agent.exempt_loopback_auto_ban,
+            l2_enabled: cfg.l2_agent.enabled,
+            anti_ai_scanner_mode: cfg.policy_modules.anti_ai_scanner,
+        },
+    }))
+}
+
+async fn unban_entry_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let removed = if let Some(cid) = id.strip_prefix("agent:") {
+        state.core.agent.unquarantine(cid)
+    } else if let Some(key) = id.strip_prefix("cc:") {
+        state.core.cc_limiter.unban_key(key)
+    } else {
+        let a = state.core.agent.unquarantine(&id);
+        let b = state.core.cc_limiter.unban_key(&id);
+        let c = state.core.agent.unquarantine_ip(&id) > 0;
+        let d = state.core.cc_limiter.unban_ip(&id) > 0;
+        a || b || c || d
+    };
+    Json(json!({
+        "ok": true,
+        "unbanned": removed,
+        "id": id,
+    }))
+}
+
+#[derive(Deserialize)]
+struct UnbanAndAllowRequest {
+    client_ip: String,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    comment: Option<String>,
+}
+
+async fn unban_and_allow_handler(
+    State(state): State<AdminState>,
+    Json(body): Json<UnbanAndAllowRequest>,
+) -> impl IntoResponse {
+    let ip = body.client_ip.trim().to_string();
+    if ip.is_empty() || ip == "unknown" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Valid client_ip is required" })),
+        );
+    }
+    if let Some(ref cid) = body.client_id {
+        let clean_cid = cid
+            .strip_prefix("agent:")
+            .or_else(|| cid.strip_prefix("cc:"))
+            .unwrap_or(cid);
+        state.core.agent.unquarantine(clean_cid);
+        state.core.cc_limiter.unban_key(clean_cid);
+    }
+    let released_agent = state.core.agent.unquarantine_ip(&ip);
+    let released_cc = state.core.cc_limiter.unban_ip(&ip);
+
+    let cidr = if ip.contains('/') {
+        ip.clone()
+    } else if ip.contains(':') {
+        format!("{ip}/128")
+    } else {
+        format!("{ip}/32")
+    };
+    let entry = state.core.upsert_ip_entry(IpListEntry {
+        id: format!("allow-{}", cidr.replace(['/', ':', '.'], "-")),
+        cidr: cidr.clone(),
+        list_type: "allow".to_string(),
+        comment: body
+            .comment
+            .unwrap_or_else(|| "Unbanned and allowlisted from Active Bans".to_string()),
+        enabled: true,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    });
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "cidr": cidr,
+            "entry": entry,
+            "released_agent": released_agent,
+            "released_cc": released_cc,
+        })),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // 6. Protections: Policy Modules, Custom Rules, IP Lists, CC Rules
 // ---------------------------------------------------------------------------
@@ -2105,6 +2382,7 @@ struct PublicServerSettings {
 #[derive(Serialize)]
 struct SystemSettingsResponse {
     server: PublicServerSettings,
+    listeners: Vec<ListenerStatus>,
     schema: SchemaConfig,
     nanoscore: NanoScoreConfig,
     response_guard: ResponseGuardConfig,
@@ -2137,6 +2415,7 @@ async fn get_system_settings_handler(
             certs_dir: cfg.server.certs_dir,
             admin_no_auth: cfg.server.admin_no_auth,
         },
+        listeners: state.core.get_listener_statuses(),
         schema: cfg.schema,
         nanoscore: cfg.nanoscore,
         response_guard: cfg.response_guard,
@@ -2391,7 +2670,14 @@ async fn update_system_settings_handler(
         }
     });
 
-    (StatusCode::OK, Json(json!({ "ok": true })))
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "listeners": state.core.get_listener_statuses(),
+        })),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2489,7 +2775,7 @@ async fn generate_report_handler(
 ) -> impl IntoResponse {
     let name = if body.name.trim().is_empty() {
         format!(
-            "安全防护报告 {}",
+            "Security Report {}",
             chrono::Utc::now().format("%Y-%m-%d %H:%M")
         )
     } else {
@@ -2614,7 +2900,7 @@ async fn capture_tamper_baseline_handler(
                     StatusCode::BAD_GATEWAY,
                     Json(json!({
                         "ok": false,
-                        "error": format!("上游返回 HTTP {status}，仅支持对 2xx 正常页面抓取基线")
+                        "error": format!("Upstream returned HTTP {status}; baselines can only be captured from 2xx responses")
                     })),
                 );
             }
@@ -2643,7 +2929,7 @@ async fn capture_tamper_baseline_handler(
         }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
-            Json(json!({ "ok": false, "error": format!("抓取上游页面失败: {e}") })),
+            Json(json!({ "ok": false, "error": format!("Failed to fetch upstream page: {e}") })),
         ),
     }
 }
@@ -2805,7 +3091,7 @@ async fn sync_ip_group_handler(
     else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "该 IP 组未配置远程订阅 URL" })),
+            Json(json!({ "ok": false, "error": "This IP group has no remote feed URL configured" })),
         );
     };
     match fetch_url_text(&url, 1024 * 1024).await {
@@ -2835,11 +3121,11 @@ async fn sync_ip_group_handler(
         }
         Ok((status, _, _)) => (
             StatusCode::BAD_GATEWAY,
-            Json(json!({ "ok": false, "error": format!("订阅地址返回 HTTP {status}") })),
+            Json(json!({ "ok": false, "error": format!("Feed URL returned HTTP {status}") })),
         ),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
-            Json(json!({ "ok": false, "error": format!("拉取 IP 订阅失败: {e}") })),
+            Json(json!({ "ok": false, "error": format!("Failed to fetch IP feed: {e}") })),
         ),
     }
 }
@@ -4010,7 +4296,7 @@ mod tests {
                 ("Authorization", &auth_hdr),
                 ("Content-Type", "application/json"),
             ],
-            r#"{"name":"Q4 安全评估报告","window_mins":60}"#,
+            r#"{"name":"Q4 Security Assessment Report","window_mins":60}"#,
         )
         .await;
         assert_eq!(st, 200);
@@ -4026,7 +4312,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, 200);
-        assert!(html_rpt.contains("Q4 安全评估报告"));
+        assert!(html_rpt.contains("Q4 Security Assessment Report"));
 
         let (st, _, md_rpt) = send_http(
             addr,
@@ -4037,7 +4323,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, 200);
-        assert!(md_rpt.contains("# Q4 安全评估报告"));
+        assert!(md_rpt.contains("# Q4 Security Assessment Report"));
 
         // 3. Waiting Room concurrency admission & queueing
         let wr_cfg = SiteWaitingRoomConfig {

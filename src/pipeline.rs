@@ -1,10 +1,10 @@
 use crate::agent::AgentDefenseEngine;
 use crate::alerts::{AlertDispatcher, AlertMessage};
 use crate::config::{
-    hash_password, strip_host_port, verify_password, AlertConfig, ApiTokenConfig, AppConfig,
-    CcRule, ConsoleSecurityConfig, CustomErrorPagesConfig, CustomRule, GlobalSsoConfig, GuardMode,
-    IpFeedGroup, IpListEntry, Ja4BlacklistEntry, ModuleMode, PolicyModulesConfig, RouteConfig,
-    RuleCondition, SslCertConfig, TamperBaseline,
+    hash_password, is_loopback_ip, strip_host_port, verify_password, AlertConfig, ApiTokenConfig,
+    AppConfig, CcRule, ConsoleSecurityConfig, CustomErrorPagesConfig, CustomRule, GlobalSsoConfig,
+    GuardMode, IpFeedGroup, IpListEntry, Ja4BlacklistEntry, ModuleMode, PolicyModulesConfig,
+    RouteConfig, RuleCondition, SslCertConfig, TamperBaseline,
 };
 use crate::deception::{is_recon_or_scanner_ua, CanarySigner, DeceptionResponse};
 use crate::engine::inspect_web_request;
@@ -29,6 +29,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ListenerStatus {
+    pub listen_addr: String,
+    pub port: u16,
+    pub is_default: bool,
+    pub active: bool,
+    pub site_names: Vec<String>,
+    pub error: Option<String>,
+}
+
 pub struct NanoWafCore {
     pub config: RwLock<AppConfig>,
     pub config_path: RwLock<Option<PathBuf>>,
@@ -41,6 +51,8 @@ pub struct NanoWafCore {
     pub alerts: Arc<AlertDispatcher>,
     pub agent: AgentDefenseEngine,
     pub telemetry: TelemetryStore,
+    pub listeners_notify: Arc<tokio::sync::Notify>,
+    pub listener_statuses: RwLock<Vec<ListenerStatus>>,
     reports: RwLock<Vec<SavedReport>>,
     admin_password_hash: RwLock<String>,
     generated_admin_password: RwLock<Option<String>>,
@@ -113,11 +125,46 @@ impl NanoWafCore {
             alerts: Arc::new(AlertDispatcher::new()),
             agent: AgentDefenseEngine::new(),
             telemetry,
+            listeners_notify: Arc::new(tokio::sync::Notify::new()),
+            listener_statuses: RwLock::new(Vec::new()),
             reports: RwLock::new(Vec::new()),
             admin_password_hash: RwLock::new(pw_hash),
             generated_admin_password: RwLock::new(gen_pw),
             rr_counter: AtomicUsize::new(0),
         })
+    }
+
+    pub fn notify_listeners_changed(&self) {
+        self.listeners_notify.notify_one();
+    }
+
+    pub fn get_listener_statuses(&self) -> Vec<ListenerStatus> {
+        let current = self.listener_statuses.read().clone();
+        if !current.is_empty() {
+            return current;
+        }
+        // Fallback before proxy starts: show desired listeners
+        self.config
+            .read()
+            .desired_proxy_listeners()
+            .into_iter()
+            .map(|(listen_addr, port, is_default, site_names)| ListenerStatus {
+                listen_addr,
+                port,
+                is_default,
+                active: false,
+                site_names,
+                error: None,
+            })
+            .collect()
+    }
+
+    pub fn set_listener_statuses(&self, statuses: Vec<ListenerStatus>) {
+        *self.listener_statuses.write() = statuses;
+    }
+
+    pub fn total_active_bans(&self) -> usize {
+        self.agent.active_quarantine_count() + self.cc_limiter.active_ban_count()
     }
 
     pub fn generated_admin_password(&self) -> Option<String> {
@@ -490,6 +537,7 @@ impl NanoWafCore {
             cfg.routes.push(site.clone());
         }
         let _ = self.persist_config();
+        self.notify_listeners_changed();
         Ok(site)
     }
 
@@ -525,6 +573,7 @@ impl NanoWafCore {
             }
         }
         let _ = self.persist_config();
+        self.notify_listeners_changed();
         site
     }
 
@@ -540,6 +589,7 @@ impl NanoWafCore {
         };
         if deleted {
             let _ = self.persist_config();
+            self.notify_listeners_changed();
         }
         deleted
     }
@@ -706,13 +756,18 @@ impl NanoWafCore {
     }
 
     pub fn update_config<F: FnOnce(&mut AppConfig)>(&self, f: F) {
-        {
+        let prev_listen = self.config.read().server.proxy_listen.clone();
+        let next_listen = {
             let mut cfg = self.config.write();
             f(&mut cfg);
             self.telemetry
                 .set_audit_log_path(cfg.server.audit_log_path.as_ref().map(PathBuf::from));
-        }
+            cfg.server.proxy_listen.clone()
+        };
         let _ = self.persist_config();
+        if prev_listen != next_listen {
+            self.notify_listeners_changed();
+        }
     }
 
     /// Execute the full L0 -> Canary Cross-IP Binding -> Deception Traps/Sinkhole -> External Rules -> L1 -> L2 pipeline.
@@ -721,14 +776,48 @@ impl NanoWafCore {
         let cfg = self.config.read().clone();
         let bundle = self.rules.snapshot();
         let signer = CanarySigner::global();
-        let canary_extract = signer.extract_from_request(req);
+        let is_loopback_exempt =
+            cfg.l2_agent.exempt_loopback_auto_ban && is_loopback_ip(&req.client_ip);
+        let allow_auto_ban = cfg.l2_agent.auto_ban_enabled && !is_loopback_exempt;
+        let effective_sinkhole_enabled =
+            allow_auto_ban && cfg.l2_agent.sinkhole_enabled && bundle.deception.sinkhole.enabled;
+        let effective_sinkhole_secs = cfg
+            .l2_agent
+            .sinkhole_duration_secs
+            .max(30);
+
+        let raw_canary = signer.extract_from_request_with_ts(req);
+        // Any canary token issued before an explicit Unban/Clear — or carried by a loopback-exempt/auto-ban-disabled client —
+        // must NEVER trigger re-banning; instead mark those cookie names for automatic browser cleanup (`Max-Age=0`).
+        let canary_is_stale_or_ignored = match raw_canary {
+            Some((eh, ts, _)) => {
+                !allow_auto_ban || self.agent.is_canary_revoked(eh, &req.client_ip, ts)
+            }
+            None => false,
+        };
+        let clear_cookies: Vec<String> = if canary_is_stale_or_ignored {
+            signer.find_stale_canary_cookie_names(req, |eh, ts| {
+                !allow_auto_ban || self.agent.is_canary_revoked(eh, &req.client_ip, ts)
+            })
+        } else {
+            Vec::new()
+        };
+        let canary_extract = if canary_is_stale_or_ignored {
+            None
+        } else {
+            raw_canary.map(|(eh, _, tok)| (eh, tok))
+        };
+
         let (client_id, entity_hash, canary_correlated) = self
             .agent
             .resolve_entity_with_canary(req, canary_extract.as_ref().map(|(h, _)| *h));
         let fresh_token = signer.issue(entity_hash);
 
         let route = cfg
-            .match_route_with_host(req.header("host"), &req.path)
+            .routes
+            .iter()
+            .find(|r| r.enabled && r.name == req.route_name)
+            .unwrap_or_else(|| cfg.match_route_with_host(req.header("host"), &req.path))
             .clone();
         let route_policy = route.policy.clone();
         let eff_mode = route.mode.unwrap_or(cfg.server.mode);
@@ -737,7 +826,9 @@ impl NanoWafCore {
         let allowlist = cfg.effective_allowlist();
         if !allowlist.is_empty() && ip_matches_any_cidr(&req.client_ip, &allowlist) {
             let latency_us = start.elapsed().as_micros() as u64;
-            let decision = InspectionDecision::allow(req.request_id.clone(), client_id, latency_us);
+            let mut decision =
+                InspectionDecision::allow(req.request_id.clone(), client_id, latency_us);
+            decision.clear_cookies = clear_cookies;
             self.record_decision(req, &decision);
             return decision;
         }
@@ -781,6 +872,7 @@ impl NanoWafCore {
                 canary_token: Some(fresh_token),
                 deception_response: None,
                 nanoscore: None,
+                clear_cookies: Vec::new(),
             };
             self.record_decision(req, &decision);
             return decision;
@@ -828,6 +920,7 @@ impl NanoWafCore {
                     canary_token: Some(fresh_token.clone()),
                     deception_response: None,
                     nanoscore: None,
+                    clear_cookies: Vec::new(),
                 };
                 self.record_decision(req, &decision);
                 if act != Action::Monitor {
@@ -841,7 +934,9 @@ impl NanoWafCore {
             evaluate_custom_rules(req, &cfg.custom_rules);
         if custom_allow {
             let latency_us = start.elapsed().as_micros() as u64;
-            let decision = InspectionDecision::allow(req.request_id.clone(), client_id, latency_us);
+            let mut decision =
+                InspectionDecision::allow(req.request_id.clone(), client_id, latency_us);
+            decision.clear_cookies = clear_cookies;
             self.record_decision(req, &decision);
             return decision;
         }
@@ -855,14 +950,14 @@ impl NanoWafCore {
         // 2.1 Stateless Canary Token cross-IP correlation -> immediately escalate into Silent Sinkhole!
         let mut scanner_or_suspect =
             is_recon_or_scanner_ua(req) || self.agent.is_suspect(&client_id) || canary_correlated;
-        if canary_correlated && bundle.deception.sinkhole.enabled {
+        if canary_correlated && effective_sinkhole_enabled {
             let tok_sample = canary_extract
                 .as_ref()
                 .map(|(_, t)| t.clone())
                 .unwrap_or_default();
             self.agent.enter_sinkhole(
                 &client_id,
-                bundle.deception.sinkhole.duration_secs,
+                effective_sinkhole_secs,
                 format!("canary_token_replay({})", req.client_ip),
             );
             findings.push(Finding {
@@ -897,13 +992,13 @@ impl NanoWafCore {
             {
                 let trap_id = trap_resp.trap_id.clone();
                 let trap_act = trap_resp.trap_action.to_ascii_lowercase();
-                if trap_act == "sinkhole" && bundle.deception.sinkhole.enabled {
+                if trap_act == "sinkhole" && effective_sinkhole_enabled {
                     self.agent.enter_sinkhole(
                         &client_id,
-                        bundle.deception.sinkhole.duration_secs,
+                        effective_sinkhole_secs,
                         format!("trap_hit({trap_id})"),
                     );
-                } else if trap_act == "quarantine" {
+                } else if trap_act == "quarantine" && allow_auto_ban {
                     self.agent.enter_quarantine(
                         &client_id,
                         cfg.l2_agent.quarantine_secs,
@@ -952,6 +1047,7 @@ impl NanoWafCore {
                     canary_token: Some(fresh_token),
                     deception_response: Some(trap_resp),
                     nanoscore: None,
+                    clear_cookies,
                 };
                 self.record_decision(req, &decision);
                 return decision;
@@ -989,45 +1085,49 @@ impl NanoWafCore {
                     canary_token: Some(fresh_token),
                     deception_response: Some(fav_resp),
                     nanoscore: None,
+                    clear_cookies,
                 };
                 self.record_decision(req, &decision);
                 return decision;
             }
 
-            if let Some((rem_secs, sink_reason)) = self.agent.is_sinkholed(&client_id) {
-                let sink_resp = bundle.deception.build_sinkhole_response(req, &fresh_token, true);
-                findings.push(Finding {
-                    layer: Layer::L2AntiAgent,
-                    category: "silent_sinkhole".into(),
-                    rule_id: "L2-SINKHOLE-ACTIVE".into(),
-                    severity: Severity::Critical,
-                    score: 100,
-                    location: "session.sinkhole".into(),
-                    matched_sample: format!("remaining={}s reason={}", rem_secs, sink_reason),
-                    explanation: format!(
-                        "Confirmed attacker entity `{client_id}` silently isolated in deterministic sinkhole ({rem_secs}s left)"
-                    ),
-                    token_trace: Some(format!("sinkhole=true entity={client_id}")),
-                });
-                let latency_us = start.elapsed().as_micros() as u64;
-                let decision = InspectionDecision {
-                    request_id: req.request_id.clone(),
-                    action: Action::Deceive,
-                    total_score: 100,
-                    tarpit_ms: sink_resp.tarpit_ms,
-                    status_code: sink_resp.status,
-                    reason: summarize_findings(&findings),
-                    latency_us,
-                    findings,
-                    client_id,
-                    agent_risk_score: 100,
-                    is_scanner_or_suspect: true,
-                    canary_token: Some(fresh_token),
-                    deception_response: Some(sink_resp),
-                    nanoscore: None,
-                };
-                self.record_decision(req, &decision);
-                return decision;
+            if effective_sinkhole_enabled {
+                if let Some((rem_secs, sink_reason)) = self.agent.is_sinkholed(&client_id) {
+                    let sink_resp = bundle.deception.build_sinkhole_response(req, &fresh_token, true);
+                    findings.push(Finding {
+                        layer: Layer::L2AntiAgent,
+                        category: "silent_sinkhole".into(),
+                        rule_id: "L2-SINKHOLE-ACTIVE".into(),
+                        severity: Severity::Critical,
+                        score: 100,
+                        location: "session.sinkhole".into(),
+                        matched_sample: format!("remaining={}s reason={}", rem_secs, sink_reason),
+                        explanation: format!(
+                            "Confirmed attacker entity `{client_id}` silently isolated in deterministic sinkhole ({rem_secs}s left)"
+                        ),
+                        token_trace: Some(format!("sinkhole=true entity={client_id}")),
+                    });
+                    let latency_us = start.elapsed().as_micros() as u64;
+                    let decision = InspectionDecision {
+                        request_id: req.request_id.clone(),
+                        action: Action::Deceive,
+                        total_score: 100,
+                        tarpit_ms: sink_resp.tarpit_ms,
+                        status_code: sink_resp.status,
+                        reason: summarize_findings(&findings),
+                        latency_us,
+                        findings,
+                        client_id,
+                        agent_risk_score: 100,
+                        is_scanner_or_suspect: true,
+                        canary_token: Some(fresh_token),
+                        deception_response: Some(sink_resp),
+                        nanoscore: None,
+                        clear_cookies,
+                    };
+                    self.record_decision(req, &decision);
+                    return decision;
+                }
             }
         }
 
@@ -1036,7 +1136,9 @@ impl NanoWafCore {
             evaluate_web_rules(&bundle, req, &extraction);
         if pack_allow {
             let latency_us = start.elapsed().as_micros() as u64;
-            let decision = InspectionDecision::allow(req.request_id.clone(), client_id, latency_us);
+            let mut decision =
+                InspectionDecision::allow(req.request_id.clone(), client_id, latency_us);
+            decision.clear_cookies = clear_cookies;
             self.record_decision(req, &decision);
             return decision;
         }
@@ -1274,6 +1376,7 @@ impl NanoWafCore {
             canary_token: Some(fresh_token),
             deception_response: None,
             nanoscore: nanoscore_res,
+            clear_cookies,
         };
 
         self.record_decision(req, &decision);

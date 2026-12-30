@@ -22,6 +22,7 @@ import { toast } from 'sonner'
 import type { DashboardPostureResponse, RankedItem } from '@/types/api'
 import { api } from '@/lib/api'
 import { formatDateTimeFull, formatNumber } from '@/lib/format'
+import { tr, useI18n } from '@/lib/i18n'
 import { Badge } from '@/components/ui/badge'
 import {
   Card,
@@ -36,7 +37,7 @@ function RankCard({
   title,
   description,
   items,
-  emptyText = '暂无记录',
+  emptyText,
   mono = true,
 }: {
   title: string
@@ -45,6 +46,8 @@ function RankCard({
   emptyText?: string
   mono?: boolean
 }) {
+  const { t } = useI18n()
+  const resolvedEmptyText = emptyText ?? t('No records', '暂无记录')
   const max = Math.max(1, ...items.map((x) => x.count))
   return (
     <Card className='rounded-xl border-border/70 shadow-2xs'>
@@ -55,7 +58,7 @@ function RankCard({
       <CardContent>
         {items.length === 0 ? (
           <div className='py-10 text-center text-xs text-muted-foreground'>
-            {emptyText}
+            {resolvedEmptyText}
           </div>
         ) : (
           <div className='space-y-3'>
@@ -97,13 +100,18 @@ export function SecurityPostureView({
   windowMins: number
   autoRefresh: boolean
 }) {
+  const { t } = useI18n()
   const [data, setData] = useState<DashboardPostureResponse | null>(null)
 
   const load = useCallback(async () => {
     try {
       setData(await api.getPosture(windowMins))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载安全态势失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : tr('Failed to load security posture', '加载安全态势失败')
+      )
     }
   }, [windowMins])
 
@@ -121,49 +129,49 @@ export function SecurityPostureView({
 
   const dims = [
     {
-      label: '攻击防护',
+      label: t('Attack Protection', '攻击防护'),
       value: p?.attack_count ?? 0,
       icon: ShieldAlert,
       to: '/attack' as const,
       color: 'text-red-500',
     },
     {
-      label: '黑白名单 / JA4',
+      label: t('Access Control / JA4', '黑白名单 / JA4'),
       value: p?.acl_count ?? 0,
       icon: ShieldBan,
       to: '/acl' as const,
       color: 'text-orange-500',
     },
     {
-      label: 'CC 频率限制',
+      label: t('Rate Limiting', 'CC 频率限制'),
       value: p?.cc_count ?? 0,
       icon: Gauge,
       to: '/cc' as const,
       color: 'text-amber-500',
     },
     {
-      label: '等候室排队',
+      label: t('Waiting Room', '等候室排队'),
       value: p?.waiting_room_count ?? 0,
       icon: Hourglass,
       to: '/cc' as const,
       color: 'text-sky-500',
     },
     {
-      label: '人机验证',
+      label: t('CAPTCHA', '人机验证'),
       value: p?.captcha_count ?? 0,
       icon: Bot,
       to: '/captcha' as const,
       color: 'text-indigo-500',
     },
     {
-      label: '身份认证',
+      label: t('Authentication', '身份认证'),
       value: p?.auth_count ?? 0,
       icon: KeyRound,
       to: '/auth-guard' as const,
       color: 'text-violet-500',
     },
     {
-      label: '网页防篡改',
+      label: t('Anti-Tamper', '网页防篡改'),
       value: p?.tamper_count ?? 0,
       icon: FileWarning,
       to: '/sites' as const,
@@ -204,10 +212,16 @@ export function SecurityPostureView({
         <Card className='rounded-xl border-border/70 shadow-2xs'>
           <CardHeader className='pb-2'>
             <CardTitle className='text-sm font-semibold'>
-              攻击防护 &amp; 黑白名单趋势
+              {t(
+                'Attack Protection & Access Control Trends',
+                '攻击防护 & 黑白名单趋势'
+              )}
             </CardTitle>
             <CardDescription className='text-xs'>
-              语义攻击拦截与黑白名单 / JA4 指纹命中走势
+              {t(
+                'Semantic attack blocks, ACL rules, and JA4 fingerprint hits',
+                '语义攻击拦截与黑白名单 / JA4 指纹命中走势'
+              )}
             </CardDescription>
           </CardHeader>
           <CardContent className='h-64 pt-2'>
@@ -230,7 +244,7 @@ export function SecurityPostureView({
                 <Area
                   type='monotone'
                   dataKey='attack'
-                  name='语义攻击'
+                  name={t('Semantic Attacks', '语义攻击')}
                   stroke='#ef4444'
                   fill='#ef4444'
                   fillOpacity={0.14}
@@ -239,7 +253,7 @@ export function SecurityPostureView({
                 <Area
                   type='monotone'
                   dataKey='acl'
-                  name='黑白名单/JA4'
+                  name={t('ACL / JA4', '黑白名单/JA4')}
                   stroke='#f97316'
                   fill='#f97316'
                   fillOpacity={0.12}
@@ -253,10 +267,16 @@ export function SecurityPostureView({
         <Card className='rounded-xl border-border/70 shadow-2xs'>
           <CardHeader className='pb-2'>
             <CardTitle className='text-sm font-semibold'>
-              CC 限频 / 人机验证 / 等候室 / 认证 &amp; 防篡改趋势
+              {t(
+                'Rate Limit, CAPTCHA, Waiting Room, Auth & Anti-Tamper Trends',
+                'CC 限频 / 人机验证 / 等候室 / 认证 & 防篡改趋势'
+              )}
             </CardTitle>
             <CardDescription className='text-xs'>
-              全维度边缘防线触发曲线
+              {t(
+                'Trigger volume across edge defense modules',
+                '全维度边缘防线触发曲线'
+              )}
             </CardDescription>
           </CardHeader>
           <CardContent className='h-64 pt-2'>
@@ -279,7 +299,7 @@ export function SecurityPostureView({
                 <Area
                   type='monotone'
                   dataKey='cc'
-                  name='CC 限频'
+                  name={t('Rate Limiting', 'CC 限频')}
                   stroke='#eab308'
                   fill='#eab308'
                   fillOpacity={0.12}
@@ -288,7 +308,7 @@ export function SecurityPostureView({
                 <Area
                   type='monotone'
                   dataKey='captcha'
-                  name='人机验证'
+                  name={t('CAPTCHA', '人机验证')}
                   stroke='#6366f1'
                   fill='#6366f1'
                   fillOpacity={0.12}
@@ -297,7 +317,7 @@ export function SecurityPostureView({
                 <Area
                   type='monotone'
                   dataKey='waiting_room'
-                  name='等候室'
+                  name={t('Waiting Room', '等候室')}
                   stroke='#0ea5e9'
                   fill='#0ea5e9'
                   fillOpacity={0.12}
@@ -306,7 +326,7 @@ export function SecurityPostureView({
                 <Area
                   type='monotone'
                   dataKey='auth'
-                  name='身份认证'
+                  name={t('Authentication', '身份认证')}
                   stroke='#8b5cf6'
                   fill='#8b5cf6'
                   fillOpacity={0.1}
@@ -315,7 +335,7 @@ export function SecurityPostureView({
                 <Area
                   type='monotone'
                   dataKey='tamper'
-                  name='防篡改'
+                  name={t('Anti-Tamper', '防篡改')}
                   stroke='#f43f5e'
                   fill='#f43f5e'
                   fillOpacity={0.12}
@@ -330,24 +350,36 @@ export function SecurityPostureView({
       {/* Attack Distributions & Top Targets */}
       <div className='grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-4'>
         <RankCard
-          title='Web 攻击分布'
-          description='按语义引擎与虚拟补丁命中分类'
+          title={t('Web Attack Distribution', 'Web 攻击分布')}
+          description={t(
+            'Breakdown by semantic engine and virtual patches',
+            '按语义引擎与虚拟补丁命中分类'
+          )}
           items={p?.web_attack_distribution ?? []}
           mono={false}
         />
         <RankCard
-          title='黑白名单与指纹命中'
-          description='自定义规则、IP 黑名单与 JA4 指纹'
+          title={t('ACL & Fingerprint Hits', '黑白名单与指纹命中')}
+          description={t(
+            'Custom rules, IP blocklists, and JA4 fingerprints',
+            '自定义规则、IP 黑名单与 JA4 指纹'
+          )}
           items={p?.acl_rule_distribution ?? []}
         />
         <RankCard
-          title='受攻击页面 Top'
-          description='最常被探测与攻击的 URL 路径'
+          title={t('Top Targeted Paths', '受攻击页面 Top')}
+          description={t(
+            'Most frequently probed and attacked URL paths',
+            '最常被探测与攻击的 URL 路径'
+          )}
           items={p?.top_attack_pages ?? []}
         />
         <RankCard
-          title='受攻击域名 / 应用 Top'
-          description='按 Host 与应用统计攻击集中度'
+          title={t('Top Targeted Sites', '受攻击域名 / 应用 Top')}
+          description={t(
+            'Attack concentration by host and site',
+            '按 Host 与应用统计攻击集中度'
+          )}
           items={p?.top_attack_domains ?? []}
         />
       </div>
@@ -357,22 +389,27 @@ export function SecurityPostureView({
         <Card className='rounded-xl border-border/70 shadow-2xs lg:col-span-8'>
           <CardHeader className='flex flex-row items-center justify-between pb-3'>
             <div>
-              <CardTitle className='text-sm font-semibold'>实时安全事件</CardTitle>
+              <CardTitle className='text-sm font-semibold'>
+                {t('Real-Time Security Events', '实时安全事件')}
+              </CardTitle>
               <CardDescription className='text-xs'>
-                最新拦截、挑战、欺骗与防篡改处置流
+                {t(
+                  'Live stream of blocks, challenges, deceptions, and anti-tamper hits',
+                  '最新拦截、挑战、欺骗与防篡改处置流'
+                )}
               </CardDescription>
             </div>
             <Link
               to='/attack'
               className='text-xs text-muted-foreground hover:text-foreground'
             >
-              查看完整日志 →
+              {t('View full logs →', '查看完整日志 →')}
             </Link>
           </CardHeader>
           <CardContent>
             {(p?.realtime_events ?? []).length === 0 ? (
               <div className='py-12 text-center text-xs text-muted-foreground'>
-                暂无安全拦截事件
+                {t('No security events recorded', '暂无安全拦截事件')}
               </div>
             ) : (
               <div className='divide-y divide-border/60'>
@@ -413,8 +450,11 @@ export function SecurityPostureView({
 
         <div className='lg:col-span-4'>
           <RankCard
-            title='攻击源 IP 排行'
-            description='按攻击与拦截总次数排序'
+            title={t('Top Attack Source IPs', '攻击源 IP 排行')}
+            description={t(
+              'Ranked by total attack and block hits',
+              '按攻击与拦截总次数排序'
+            )}
             items={p?.top_attack_ips ?? []}
           />
         </div>

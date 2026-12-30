@@ -16,6 +16,7 @@ import {
   formatLatencyUs,
   makeId,
 } from '@/lib/format'
+import { useI18n } from '@/lib/i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -54,6 +55,7 @@ export function EventInspectorSheet({
   onClose,
   onActionDone,
 }: EventInspectorSheetProps) {
+  const { t } = useI18n()
   const [blockingIp, setBlockingIp] = useState(false)
   const [whitelisting, setWhitelisting] = useState(false)
 
@@ -109,14 +111,19 @@ export function EventInspectorSheet({
         id: makeId('deny'),
         cidr,
         list_type: 'deny',
-        comment: `事件 ${event.request_id.slice(0, 8)} 拉黑 (${event.reason})`,
+        comment: t(
+          `Blocked from event ${event.request_id.slice(0, 8)} (${event.reason})`,
+          `事件 ${event.request_id.slice(0, 8)} 拉黑 (${event.reason})`
+        ),
         enabled: true,
         created_at: new Date().toISOString(),
       })
-      toast.success(`已拉黑 ${cidr}`)
+      toast.success(t(`Blocked ${cidr}`, `已拉黑 ${cidr}`))
       onActionDone?.()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '拉黑失败')
+      toast.error(
+        err instanceof Error ? err.message : t('Failed to block IP', '拉黑失败')
+      )
     } finally {
       setBlockingIp(false)
     }
@@ -126,10 +133,14 @@ export function EventInspectorSheet({
     setWhitelisting(true)
     try {
       const res = await api.whitelistEvent(event.request_id, scope)
-      toast.success(res.message || '误报加白策略已生效')
+      toast.success(
+        res.message || t('False-positive allowlist rule applied', '误报加白策略已生效')
+      )
       onActionDone?.()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加白失败')
+      toast.error(
+        err instanceof Error ? err.message : t('Failed to allowlist', '加白失败')
+      )
     } finally {
       setWhitelisting(false)
     }
@@ -154,10 +165,10 @@ export function EventInspectorSheet({
                   className='h-7 gap-1 px-2 text-xs'
                   disabled={!hasPrev}
                   onClick={onPrev}
-                  title='上一条 (↑)'
+                  title={t('Previous (↑)', '上一条 (↑)')}
                 >
                   <ArrowUp className='size-3.5' />
-                  上一条
+                  {t('Prev', '上一条')}
                 </Button>
                 <Button
                   variant='outline'
@@ -165,17 +176,17 @@ export function EventInspectorSheet({
                   className='h-7 gap-1 px-2 text-xs'
                   disabled={!hasNext}
                   onClick={onNext}
-                  title='下一条 (↓)'
+                  title={t('Next (↓)', '下一条 (↓)')}
                 >
                   <ArrowDown className='size-3.5' />
-                  下一条
+                  {t('Next', '下一条')}
                 </Button>
               </div>
               <Badge variant='secondary' className='font-mono text-xs tabular-nums'>
                 {currentIndex + 1} / {totalCount}
               </Badge>
               <span className='hidden text-[11px] text-muted-foreground sm:inline'>
-                键盘 ↑ / ↓ 快速切换
+                {t('Use ↑ / ↓ keys to navigate', '键盘 ↑ / ↓ 快速切换')}
               </span>
             </div>
           )}
@@ -188,8 +199,8 @@ export function EventInspectorSheet({
             <span className='font-mono text-sm break-all'>{event.path}</span>
           </SheetTitle>
           <SheetDescription className='tabular-nums'>
-            {event.route_name} · {formatDateTimeFull(event.timestamp)} · 耗时{' '}
-            {formatLatencyUs(event.latency_us)}
+            {event.route_name} · {formatDateTimeFull(event.timestamp)} ·{' '}
+            {t('Latency', '耗时')} {formatLatencyUs(event.latency_us)}
           </SheetDescription>
         </SheetHeader>
 
@@ -201,7 +212,9 @@ export function EventInspectorSheet({
             </div>
             <div className='grid grid-cols-2 divide-y text-xs sm:grid-cols-3 sm:divide-x sm:divide-y-0'>
               <div className='space-y-1 p-3'>
-                <div className='text-muted-foreground'>来源 IP</div>
+                <div className='text-muted-foreground'>
+                  {t('Source IP', '来源 IP')}
+                </div>
                 <div className='flex items-center justify-between gap-2'>
                   <span className='font-mono font-medium tabular-nums'>
                     {event.client_ip}
@@ -214,21 +227,26 @@ export function EventInspectorSheet({
                     className='h-6 px-2 text-xs text-destructive hover:text-destructive'
                   >
                     <Ban className='size-3' />
-                    {blockingIp ? '...' : '拉黑'}
+                    {blockingIp ? '...' : t('Block', '拉黑')}
                   </Button>
                 </div>
               </div>
               <div className='space-y-1 p-3'>
-                <div className='text-muted-foreground'>风险分 / 状态码</div>
+                <div className='text-muted-foreground'>
+                  {t('Risk Score / Status', '风险分 / 状态码')}
+                </div>
                 <div className='font-mono font-medium tabular-nums'>
-                  {event.total_score} 分 · HTTP {event.status_code}
+                  {t(`${event.total_score} pts`, `${event.total_score} 分`)} ·
+                  HTTP {event.status_code}
                   {event.agent_risk_score > 0
                     ? ` · AI ${event.agent_risk_score}`
                     : ''}
                 </div>
               </div>
               <div className='col-span-2 space-y-1 p-3 sm:col-span-1'>
-                <div className='text-muted-foreground'>请求 ID</div>
+                <div className='text-muted-foreground'>
+                  {t('Request ID', '请求 ID')}
+                </div>
                 <div className='truncate font-mono' title={event.request_id}>
                   {event.request_id}
                 </div>
@@ -237,7 +255,9 @@ export function EventInspectorSheet({
             {event.ja4 && (
               <div className='flex items-center gap-2 border-t px-3.5 py-2 text-xs'>
                 <Fingerprint className='size-3.5 text-muted-foreground' />
-                <span className='text-muted-foreground'>TLS JA4 指纹</span>
+                <span className='text-muted-foreground'>
+                  {t('TLS JA4 Fingerprint', 'TLS JA4 指纹')}
+                </span>
                 <span className='font-mono'>{event.ja4}</span>
               </div>
             )}
@@ -248,7 +268,7 @@ export function EventInspectorSheet({
             <div className='space-y-3 rounded-lg border p-4'>
               <div className='flex items-center justify-between'>
                 <span className='text-xs font-semibold'>
-                  NanoScore 白盒评分归因
+                  {t('NanoScore White-Box Attribution', 'NanoScore 白盒评分归因')}
                 </span>
                 <span className='font-mono text-sm font-semibold tabular-nums'>
                   {event.nanoscore} / 100
@@ -296,15 +316,19 @@ export function EventInspectorSheet({
           <div className='space-y-2.5'>
             <div className='flex items-center justify-between text-xs'>
               <span className='font-semibold'>
-                AST 语义与 Token 追踪 ({event.findings?.length ?? 0})
+                {t('AST Semantics & Token Trace', 'AST 语义与 Token 追踪')} (
+                {event.findings?.length ?? 0})
               </span>
               <span className='text-muted-foreground'>
-                原因：{event.reason}
+                {t(`Reason: ${event.reason}`, `原因：${event.reason}`)}
               </span>
             </div>
             {!event.findings || event.findings.length === 0 ? (
               <div className='rounded-lg border p-3.5 text-xs text-muted-foreground'>
-                无细分规则命中（触发原因：{event.reason}）
+                {t(
+                  `No specific rule hits (Reason: ${event.reason})`,
+                  `无细分规则命中（触发原因：${event.reason}）`
+                )}
               </div>
             ) : (
               <div className='space-y-2.5'>
@@ -337,7 +361,7 @@ export function EventInspectorSheet({
                     {f.matched_sample && (
                       <div className='rounded-md border bg-muted/50 px-3 py-1.5 font-mono break-all'>
                         <span className='me-2 text-muted-foreground select-none'>
-                          载荷
+                          {t('Payload', '载荷')}
                         </span>
                         {f.matched_sample}
                       </div>
@@ -359,11 +383,13 @@ export function EventInspectorSheet({
           {/* Raw HTTP Request */}
           <div className='space-y-2'>
             <div className='flex items-center justify-between'>
-              <span className='text-xs font-semibold'>原始 HTTP 请求</span>
+              <span className='text-xs font-semibold'>
+                {t('Raw HTTP Request', '原始 HTTP 请求')}
+              </span>
               <CopyButton
                 text={`${rawHttpLines.join('\n')}${event.req_body_preview ? `\n\n${event.req_body_preview}` : ''}`}
-                label='复制报文'
-                toastMessage='已复制 HTTP 报文'
+                label={t('Copy Raw', '复制报文')}
+                toastMessage={t('HTTP request copied', '已复制 HTTP 报文')}
               />
             </div>
             <pre className='max-h-60 overflow-auto rounded-md border bg-muted/50 p-3.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all'>
@@ -378,13 +404,15 @@ export function EventInspectorSheet({
             <CopyButton
               text={curlCmd}
               label='Copy as cURL'
-              toastMessage='已复制 cURL 命令'
+              toastMessage={t('cURL command copied', '已复制 cURL 命令')}
             />
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button variant='outline' size='sm' disabled={whitelisting}>
                   <ShieldCheck className='size-3.5' />
-                  {whitelisting ? '处理中...' : '一键误报加白'}
+                  {whitelisting
+                    ? t('Applying...', '处理中...')
+                    : t('Allowlist False Positive', '一键误报加白')}
                   <ChevronDown className='size-3.5' />
                 </Button>
               </DropdownMenuTrigger>
@@ -393,15 +421,22 @@ export function EventInspectorSheet({
                   onClick={() => handleWhitelist('path_and_rule')}
                 >
                   <div className='flex flex-col'>
-                    <span className='text-xs font-medium'>加白命中规则</span>
+                    <span className='text-xs font-medium'>
+                      {t('Allowlist Matched Rule', '加白命中规则')}
+                    </span>
                     <span className='text-[11px] text-muted-foreground'>
-                      在站点「{event.route_name}」禁用命中规则
+                      {t(
+                        `Disable matched rule on site "${event.route_name}"`,
+                        `在站点「${event.route_name}」禁用命中规则`
+                      )}
                     </span>
                   </div>
                 </DropdownMenuItem>
                 <DropdownMenuItem onClick={() => handleWhitelist('path')}>
                   <div className='flex flex-col'>
-                    <span className='text-xs font-medium'>加白此路径</span>
+                    <span className='text-xs font-medium'>
+                      {t('Allowlist Path', '加白此路径')}
+                    </span>
                     <span className='truncate font-mono text-[11px] text-muted-foreground'>
                       {event.path}
                     </span>
@@ -409,7 +444,9 @@ export function EventInspectorSheet({
                 </DropdownMenuItem>
                 <DropdownMenuItem onClick={() => handleWhitelist('ip')}>
                   <div className='flex flex-col'>
-                    <span className='text-xs font-medium'>加白来源 IP</span>
+                    <span className='text-xs font-medium'>
+                      {t('Allowlist Source IP', '加白来源 IP')}
+                    </span>
                     <span className='font-mono text-[11px] text-muted-foreground'>
                       {event.client_ip}
                     </span>
@@ -420,7 +457,7 @@ export function EventInspectorSheet({
           </div>
 
           <Button variant='outline' size='sm' onClick={onClose}>
-            关闭
+            {t('Close', '关闭')}
           </Button>
         </SheetFooter>
       </SheetContent>

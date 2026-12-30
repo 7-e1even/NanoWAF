@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import type { RouteConfig, SiteHeaderRule } from '@/types/api'
 import { api } from '@/lib/api'
 import { formatDateTimeFull, makeId } from '@/lib/format'
+import { useI18n } from '@/lib/i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -40,6 +41,7 @@ export function SiteVipDialog({
   onSave: (updated: RouteConfig) => Promise<void>
   onRefreshSites: () => Promise<void>
 }) {
+  const { t } = useI18n()
   const [draft, setDraft] = useState<RouteConfig | null>(null)
   const [wrPaths, setWrPaths] = useState('')
   const [capturePath, setCapturePath] = useState('/')
@@ -105,7 +107,11 @@ export function SiteVipDialog({
       await onSave(next)
       onClose()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to save settings', '保存失败')
+      )
     } finally {
       setSaving(false)
     }
@@ -117,7 +123,10 @@ export function SiteVipDialog({
     try {
       const res = await api.captureTamperBaseline(draft.id, p)
       toast.success(
-        `已抓取 ${res.baseline.path} 安全基线 (${res.baseline.size_bytes} bytes · SHA256 ${res.baseline.sha256.slice(0, 12)}...)`
+        t(
+          `Captured baseline for ${res.baseline.path} (${res.baseline.size_bytes} bytes · SHA256 ${res.baseline.sha256.slice(0, 12)}...)`,
+          `已抓取 ${res.baseline.path} 安全基线 (${res.baseline.size_bytes} bytes · SHA256 ${res.baseline.sha256.slice(0, 12)}...)`
+        )
       )
       await onRefreshSites()
       const fresh = (await api.getSites()).sites.find((s) => s.id === draft.id)
@@ -125,7 +134,11 @@ export function SiteVipDialog({
         setDraft((prev) => (prev ? { ...prev, tamper: fresh.tamper } : prev))
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '抓取基线失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to capture baseline', '抓取基线失败')
+      )
     } finally {
       setCapturing(false)
     }
@@ -134,7 +147,7 @@ export function SiteVipDialog({
   const handleDeleteBaseline = async (path: string) => {
     try {
       await api.deleteTamperBaseline(draft.id, path)
-      toast.success(`已移除基线 ${path}`)
+      toast.success(t(`Removed baseline for ${path}`, `已移除基线 ${path}`))
       setDraft((prev) =>
         prev && prev.tamper
           ? {
@@ -148,7 +161,11 @@ export function SiteVipDialog({
       )
       await onRefreshSites()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除基线失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to delete baseline', '删除基线失败')
+      )
     }
   }
 
@@ -182,18 +199,33 @@ export function SiteVipDialog({
   }
 
   const titleMap: Record<SiteVipTab, string> = {
-    waiting_room: `等候室排队配置 · ${draft.name}`,
-    tamper: `网页防篡改保护 · ${draft.name}`,
-    headers: `HTTP Header 改写规则 · ${draft.name}`,
+    waiting_room: t(
+      `Waiting Room · ${draft.name}`,
+      `等候室排队配置 · ${draft.name}`
+    ),
+    tamper: t(
+      `Anti-Tamper · ${draft.name}`,
+      `网页防篡改保护 · ${draft.name}`
+    ),
+    headers: t(
+      `Header Rules · ${draft.name}`,
+      `HTTP Header 改写规则 · ${draft.name}`
+    ),
   }
 
   const descMap: Record<SiteVipTab, string> = {
-    waiting_room:
-      '并发流量超限时自动引导访客进入排队等候室并轮询放行，不设免费版人数上限',
-    tamper:
-      '基于 SHA-256 哈希实时校验关键页面完整性，发现异常篡改时自动回滚安全缓存快照并触发告警',
-    headers:
-      '在请求转发至上游前或响应返回客户端前，动态添加、覆盖或移除指定 HTTP 请求头与安全响应头',
+    waiting_room: t(
+      'Queue excess traffic in a waiting room when concurrency exceeds the limit and release visitors automatically.',
+      '并发流量超限时自动引导访客进入排队等候室并轮询放行，不设免费版人数上限'
+    ),
+    tamper: t(
+      'Verify page integrity with real-time SHA-256 checksums, restore trusted snapshots automatically, and send alerts on tampering.',
+      '基于 SHA-256 哈希实时校验关键页面完整性，发现异常篡改时自动回滚安全缓存快照并触发告警'
+    ),
+    headers: t(
+      'Set, append, or remove HTTP request and response headers before forwarding to upstream or returning to clients.',
+      '在请求转发至上游前或响应返回客户端前，动态添加、覆盖或移除指定 HTTP 请求头与安全响应头'
+    ),
   }
 
   return (
@@ -208,9 +240,14 @@ export function SiteVipDialog({
           <div className='space-y-4'>
             <div className='flex items-center justify-between rounded-lg border p-3.5'>
               <div>
-                <div className='text-sm font-medium'>开启等候室排队</div>
+                <div className='text-sm font-medium'>
+                  {t('Enable Waiting Room', '开启等候室排队')}
+                </div>
                 <div className='text-xs text-muted-foreground'>
-                  同时在线人数超出上限时自动排队，保护上游数据库与核心接口不被打垮
+                  {t(
+                    'Queue visitors automatically when active concurrency exceeds the limit to protect upstream services',
+                    '同时在线人数超出上限时自动排队，保护上游数据库与核心接口不被打垮'
+                  )}
                 </div>
               </div>
               <Switch
@@ -226,7 +263,12 @@ export function SiteVipDialog({
 
             <div className='grid gap-4 sm:grid-cols-2'>
               <div className='grid gap-1.5'>
-                <Label className='text-xs'>同时在线并发上限（不限人数）</Label>
+                <Label className='text-xs'>
+                  {t(
+                    'Max Concurrent Visitors',
+                    '同时在线并发上限（不限人数）'
+                  )}
+                </Label>
                 <Input
                   type='number'
                   min={1}
@@ -243,7 +285,9 @@ export function SiteVipDialog({
                 />
               </div>
               <div className='grid gap-1.5'>
-                <Label className='text-xs'>活跃会话超时释放（秒）</Label>
+                <Label className='text-xs'>
+                  {t('Session Timeout (s)', '活跃会话超时释放（秒）')}
+                </Label>
                 <Input
                   type='number'
                   min={15}
@@ -263,12 +307,18 @@ export function SiteVipDialog({
 
             <div className='grid gap-1.5'>
               <Label className='text-xs'>
-                生效路径前缀（逗号分隔，留空表示全站生效）
+                {t(
+                  'Target Path Prefixes (comma-separated; blank for entire site)',
+                  '生效路径前缀（逗号分隔，留空表示全站生效）'
+                )}
               </Label>
               <Input
                 value={wrPaths}
                 onChange={(e) => setWrPaths(e.target.value)}
-                placeholder='例如 /checkout, /seckill（留空全站生效）'
+                placeholder={t(
+                  'e.g. /checkout, /flash-sale (blank for entire site)',
+                  '例如 /checkout, /seckill（留空全站生效）'
+                )}
                 className='font-mono text-xs'
               />
             </div>
@@ -279,9 +329,14 @@ export function SiteVipDialog({
           <div className='space-y-4'>
             <div className='flex items-center justify-between rounded-lg border p-3.5'>
               <div>
-                <div className='text-sm font-medium'>开启网页防篡改校验</div>
+                <div className='text-sm font-medium'>
+                  {t('Enable Anti-Tamper', '开启网页防篡改校验')}
+                </div>
                 <div className='text-xs text-muted-foreground'>
-                  实时核对受保护路径的 SHA-256 哈希，阻断挂马与主页篡改
+                  {t(
+                    'Continuously verify SHA-256 hashes of protected paths to block defacement and injected payloads',
+                    '实时核对受保护路径的 SHA-256 哈希，阻断挂马与主页篡改'
+                  )}
                 </div>
               </div>
               <Switch
@@ -298,9 +353,14 @@ export function SiteVipDialog({
             <div className='grid gap-3 sm:grid-cols-2'>
               <div className='flex items-center justify-between rounded-lg border p-3'>
                 <div>
-                  <div className='text-xs font-medium'>发现篡改自动恢复快照</div>
+                  <div className='text-xs font-medium'>
+                    {t('Auto-Restore Snapshot', '发现篡改自动恢复快照')}
+                  </div>
                   <div className='text-[11px] text-muted-foreground'>
-                    直接返回安全基线快照，业务零感知
+                    {t(
+                      'Serve the verified baseline snapshot immediately with zero downtime',
+                      '直接返回安全基线快照，业务零感知'
+                    )}
                   </div>
                 </div>
                 <Switch
@@ -315,9 +375,14 @@ export function SiteVipDialog({
               </div>
               <div className='flex items-center justify-between rounded-lg border p-3'>
                 <div>
-                  <div className='text-xs font-medium'>仅告警不拦截</div>
+                  <div className='text-xs font-medium'>
+                    {t('Alert Only', '仅告警不拦截')}
+                  </div>
                   <div className='text-[11px] text-muted-foreground'>
-                    记录日志并推送告警，不修改响应
+                    {t(
+                      'Log events and send alerts without modifying responses',
+                      '记录日志并推送告警，不修改响应'
+                    )}
                   </div>
                 </div>
                 <Switch
@@ -334,13 +399,19 @@ export function SiteVipDialog({
 
             <div className='space-y-2 rounded-lg border bg-muted/20 p-3.5'>
               <Label className='text-xs font-medium'>
-                一键抓取上游页面建立安全基线
+                {t(
+                  'Capture Baseline from Upstream',
+                  '一键抓取上游页面建立安全基线'
+                )}
               </Label>
               <div className='flex gap-2'>
                 <Input
                   value={capturePath}
                   onChange={(e) => setCapturePath(e.target.value)}
-                  placeholder='页面路径，例如 / 或 /index.html'
+                  placeholder={t(
+                    'Page path, e.g. / or /index.html',
+                    '页面路径，例如 / 或 /index.html'
+                  )}
                   className='font-mono text-xs'
                 />
                 <Button
@@ -350,18 +421,31 @@ export function SiteVipDialog({
                   disabled={capturing}
                 >
                   <Camera className='size-3.5' />
-                  {capturing ? '抓取中...' : '抓取基线'}
+                  {capturing
+                    ? t('Capturing...', '抓取中...')
+                    : t('Capture Baseline', '抓取基线')}
                 </Button>
               </div>
             </div>
 
             <div className='space-y-2'>
               <div className='text-xs font-medium text-muted-foreground'>
-                已锁定的安全基线（{draft.tamper.baselines.length} 个页面）
+                {t(
+                  `Locked Baselines (${draft.tamper.baselines.length})`,
+                  `已锁定的安全基线（${draft.tamper.baselines.length} 个页面）`
+                )}
               </div>
               {draft.tamper.baselines.length === 0 ? (
                 <div className='rounded-lg border border-dashed py-8 text-center text-xs text-muted-foreground'>
-                  尚未抓取基线，输入路径（如 <code>/</code>）并点击「抓取基线」即可锁定正常页面快照
+                  {t(
+                    'No baselines captured yet. Enter a path (such as ',
+                    '尚未抓取基线，输入路径（如 '
+                  )}
+                  <code>/</code>
+                  {t(
+                    ') and click Capture Baseline to lock a verified snapshot.',
+                    '）并点击「抓取基线」即可锁定正常页面快照'
+                  )}
                 </div>
               ) : (
                 <div className='divide-y rounded-lg border'>
@@ -378,7 +462,8 @@ export function SiteVipDialog({
                           </Badge>
                         </div>
                         <div className='mt-0.5 text-[11px] text-muted-foreground'>
-                          {b.content_type} · 更新于 {formatDateTimeFull(b.updated_at)}
+                          {b.content_type} · {t('Updated', '更新于')}{' '}
+                          {formatDateTimeFull(b.updated_at)}
                         </div>
                       </div>
                       <Button
@@ -387,7 +472,7 @@ export function SiteVipDialog({
                         size='icon'
                         className='size-7 text-muted-foreground hover:text-destructive'
                         onClick={() => handleDeleteBaseline(b.path)}
-                        title='删除基线'
+                        title={t('Delete baseline', '删除基线')}
                       >
                         <Trash2 className='size-3.5' />
                       </Button>
@@ -433,7 +518,7 @@ export function SiteVipDialog({
                     })
                   }
                 >
-                  + 防点击劫持
+                  {t('+ Clickjacking', '+ 防点击劫持')}
                 </Button>
                 <Button
                   type='button'
@@ -449,7 +534,7 @@ export function SiteVipDialog({
                     })
                   }
                 >
-                  - 隐藏 X-Powered-By
+                  {t('- Strip X-Powered-By', '- 隐藏 X-Powered-By')}
                 </Button>
               </div>
               <Button
@@ -459,13 +544,16 @@ export function SiteVipDialog({
                 onClick={() => addHeaderRule()}
               >
                 <Plus className='size-3.5' />
-                添加 Header 规则
+                {t('Add Rule', '添加 Header 规则')}
               </Button>
             </div>
 
             {(draft.header_rules || []).length === 0 ? (
               <div className='rounded-lg border border-dashed py-10 text-center text-xs text-muted-foreground'>
-                暂无自定义 HTTP Header 改写规则，可使用上方快捷模板或新增自定义规则
+                {t(
+                  'No header rewrite rules configured. Use a preset above or add a custom rule.',
+                  '暂无自定义 HTTP Header 改写规则，可使用上方快捷模板或新增自定义规则'
+                )}
               </div>
             ) : (
               <div className='space-y-2'>
@@ -490,8 +578,12 @@ export function SiteVipDialog({
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value='response'>响应头</SelectItem>
-                        <SelectItem value='request'>请求头</SelectItem>
+                        <SelectItem value='response'>
+                          {t('Response', '响应头')}
+                        </SelectItem>
+                        <SelectItem value='request'>
+                          {t('Request', '请求头')}
+                        </SelectItem>
                       </SelectContent>
                     </Select>
                     <Select
@@ -506,9 +598,13 @@ export function SiteVipDialog({
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value='set'>设置/覆盖</SelectItem>
-                        <SelectItem value='add'>追加</SelectItem>
-                        <SelectItem value='remove'>移除</SelectItem>
+                        <SelectItem value='set'>
+                          {t('Set', '设置/覆盖')}
+                        </SelectItem>
+                        <SelectItem value='add'>{t('Add', '追加')}</SelectItem>
+                        <SelectItem value='remove'>
+                          {t('Remove', '移除')}
+                        </SelectItem>
                       </SelectContent>
                     </Select>
                     <Input
@@ -516,7 +612,7 @@ export function SiteVipDialog({
                       onChange={(e) =>
                         updateHeaderRule(idx, { name: e.target.value })
                       }
-                      placeholder='Header 名'
+                      placeholder={t('Header name', 'Header 名')}
                       className='h-8 font-mono text-xs sm:w-44'
                     />
                     {r.action !== 'remove' && (
@@ -525,7 +621,7 @@ export function SiteVipDialog({
                         onChange={(e) =>
                           updateHeaderRule(idx, { value: e.target.value })
                         }
-                        placeholder='Header 值'
+                        placeholder={t('Header value', 'Header 值')}
                         className='h-8 flex-1 font-mono text-xs'
                       />
                     )}
@@ -554,10 +650,12 @@ export function SiteVipDialog({
 
         <DialogFooter>
           <Button variant='outline' onClick={onClose}>
-            取消
+            {t('Cancel', '取消')}
           </Button>
           <Button onClick={handleSave} disabled={saving}>
-            {saving ? '保存中...' : '保存配置'}
+            {saving
+              ? t('Saving...', '保存中...')
+              : t('Save Settings', '保存配置')}
           </Button>
         </DialogFooter>
       </DialogContent>

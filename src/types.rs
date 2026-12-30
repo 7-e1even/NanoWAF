@@ -87,6 +87,9 @@ pub struct InspectionDecision {
     pub deception_response: Option<DeceptionResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nanoscore: Option<NanoScoreResult>,
+    /// Cookie names carrying revoked/stale canary tokens that the proxy should expire (`Max-Age=0`) on response
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clear_cookies: Vec<String>,
 }
 
 impl InspectionDecision {
@@ -106,6 +109,7 @@ impl InspectionDecision {
             canary_token: None,
             deception_response: None,
             nanoscore: None,
+            clear_cookies: Vec::new(),
         }
     }
 }

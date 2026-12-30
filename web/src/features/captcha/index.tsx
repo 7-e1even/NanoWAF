@@ -3,6 +3,7 @@ import { Bot, RefreshCw, ShieldAlert } from 'lucide-react'
 import { toast } from 'sonner'
 import type { RouteConfig } from '@/types/api'
 import { api } from '@/lib/api'
+import { tr, useI18n } from '@/lib/i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -22,6 +23,7 @@ import { WafHeader } from '@/components/layout/waf-header'
 import { ScopedEventsPanel } from '@/components/scoped-event-views'
 
 export function CaptchaGuardPage() {
+  const { t } = useI18n()
   const [sites, setSites] = useState<RouteConfig[]>([])
   const [pathsDraft, setPathsDraft] = useState<Record<string, string>>({})
   const [loading, setLoading] = useState(true)
@@ -39,7 +41,11 @@ export function CaptchaGuardPage() {
       }
       setPathsDraft(map)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载应用人机配置失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : tr('Failed to load CAPTCHA configuration', '加载应用人机配置失败')
+      )
     } finally {
       setLoading(false)
     }
@@ -73,9 +79,18 @@ export function CaptchaGuardPage() {
       }
       await api.updateSite(site.id, payload)
       setSites((prev) => prev.map((s) => (s.id === site.id ? payload : s)))
-      toast.success(`应用「${site.name}」人机验证配置已保存`)
+      toast.success(
+        t(
+          `CAPTCHA settings saved for "${site.name}"`,
+          `应用「${site.name}」人机验证配置已保存`
+        )
+      )
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to save settings', '保存失败')
+      )
       await loadSites()
     } finally {
       setSavingId(null)
@@ -90,16 +105,22 @@ export function CaptchaGuardPage() {
 
       <Main className='space-y-6'>
         <PageHeader
-          title='人机验证'
+          title={t('CAPTCHA', '人机验证')}
           badge={
             <Badge
               variant='secondary'
               className='rounded-full px-2.5 py-0.5 text-xs font-normal tabular-nums'
             >
-              已开启 {enabledCount} / {sites.length}
+              {t(
+                `${enabledCount} / ${sites.length} enabled`,
+                `已开启 ${enabledCount} / ${sites.length}`
+              )}
             </Badge>
           }
-          description='对恶意爬虫与敏感入口下发本地 SHA-256 工作量证明（PoW）挑战，无需依赖第三方验证码'
+          description={t(
+            'Serve local SHA-256 Proof-of-Work (PoW) challenges to bots and sensitive endpoints with zero third-party dependencies',
+            '对恶意爬虫与敏感入口下发本地 SHA-256 工作量证明（PoW）挑战，无需依赖第三方验证码'
+          )}
           actions={
             <Button
               variant='outline'
@@ -111,7 +132,7 @@ export function CaptchaGuardPage() {
               <RefreshCw
                 className={`size-3.5 ${loading ? 'animate-spin' : ''}`}
               />
-              刷新
+              {t('Refresh', '刷新')}
             </Button>
           }
         />
@@ -120,18 +141,18 @@ export function CaptchaGuardPage() {
           <TabsList className='h-9 border border-border/70 bg-card p-1'>
             <TabsTrigger value='config' className='h-7 gap-1.5 px-3.5 text-xs'>
               <Bot className='size-3.5' />
-              应用策略 ({sites.length})
+              {t('Site Policies', '应用策略')} ({sites.length})
             </TabsTrigger>
             <TabsTrigger value='logs' className='h-7 gap-1.5 px-3.5 text-xs'>
               <ShieldAlert className='size-3.5' />
-              验证记录
+              {t('Challenge Logs', '验证记录')}
             </TabsTrigger>
           </TabsList>
 
           <TabsContent value='config'>
             {sites.length === 0 ? (
               <div className='rounded-xl border border-border/70 bg-card py-14 text-center text-sm text-muted-foreground shadow-2xs'>
-                尚未接入任何防护应用
+                {t('No protected sites configured yet', '尚未接入任何防护应用')}
               </div>
             ) : (
               <div className='grid gap-4 lg:grid-cols-2'>
@@ -153,8 +174,11 @@ export function CaptchaGuardPage() {
                             className='text-[11px]'
                           >
                             {site.captcha.enabled
-                              ? `已开启 · ${site.captcha.difficulty} bit`
-                              : '未开启'}
+                              ? t(
+                                  `Enabled · ${site.captcha.difficulty} bit`,
+                                  `已开启 · ${site.captcha.difficulty} bit`
+                                )
+                              : t('Disabled', '未开启')}
                           </Badge>
                         </div>
                         <div className='mt-0.5 truncate font-mono text-xs text-muted-foreground'>
@@ -179,7 +203,9 @@ export function CaptchaGuardPage() {
                       <div className='space-y-3 border-t border-border/60 pt-3.5'>
                         <div className='grid gap-3 sm:grid-cols-2'>
                           <div className='space-y-1.5'>
-                            <Label className='text-xs'>PoW 验证难度</Label>
+                            <Label className='text-xs'>
+                              {t('PoW Difficulty', 'PoW 验证难度')}
+                            </Label>
                             <Select
                               value={String(site.captcha.difficulty)}
                               onValueChange={(v) =>
@@ -193,20 +219,31 @@ export function CaptchaGuardPage() {
                               </SelectTrigger>
                               <SelectContent>
                                 <SelectItem value='10'>
-                                  10 bit（极速无感）
+                                  {t(
+                                    '10 bit (Fast / Seamless)',
+                                    '10 bit（极速无感）'
+                                  )}
                                 </SelectItem>
                                 <SelectItem value='12'>
-                                  12 bit（标准推荐）
+                                  {t(
+                                    '12 bit (Recommended)',
+                                    '12 bit（标准推荐）'
+                                  )}
                                 </SelectItem>
                                 <SelectItem value='15'>
-                                  15 bit（高强度防爬）
+                                  {t(
+                                    '15 bit (High Protection)',
+                                    '15 bit（高强度防爬）'
+                                  )}
                                 </SelectItem>
                               </SelectContent>
                             </Select>
                           </div>
 
                           <div className='space-y-1.5'>
-                            <Label className='text-xs'>通过有效期 (秒)</Label>
+                            <Label className='text-xs'>
+                              {t('Pass TTL (seconds)', '通过有效期 (秒)')}
+                            </Label>
                             <Input
                               type='number'
                               min={60}
@@ -223,7 +260,10 @@ export function CaptchaGuardPage() {
 
                         <div className='space-y-1.5'>
                           <Label className='text-xs'>
-                            生效路径前缀（逗号分隔，留空覆盖全站）
+                            {t(
+                              'Protected Path Prefixes (comma-separated, leave blank for entire site)',
+                              '生效路径前缀（逗号分隔，留空覆盖全站）'
+                            )}
                           </Label>
                           <div className='flex gap-2'>
                             <Input
@@ -243,7 +283,9 @@ export function CaptchaGuardPage() {
                               disabled={savingId === site.id}
                               onClick={() => saveSite(site)}
                             >
-                              {savingId === site.id ? '保存中...' : '保存'}
+                              {savingId === site.id
+                                ? t('Saving...', '保存中...')
+                                : t('Save', '保存')}
                             </Button>
                           </div>
                         </div>
@@ -259,11 +301,17 @@ export function CaptchaGuardPage() {
             <ScopedEventsPanel
               scope='captcha'
               defaultView='logs'
-              eventTabLabel='验证事件'
-              logTabLabel='验证日志'
+              eventTabLabel={t('Challenge Events', '验证事件')}
+              logTabLabel={t('Challenge Logs', '验证日志')}
               showActionPills={false}
-              emptyEventsText='暂无人机验证触发事件'
-              emptyLogsText='暂无人机验证触发日志'
+              emptyEventsText={t(
+                'No CAPTCHA challenge events',
+                '暂无人机验证触发事件'
+              )}
+              emptyLogsText={t(
+                'No CAPTCHA challenge logs',
+                '暂无人机验证触发日志'
+              )}
             />
           </TabsContent>
         </Tabs>

@@ -1,10 +1,11 @@
 import type { SecurityEvent } from '../types/api';
+import { getIntlLocale } from './i18n';
 
 export function formatNumber(n: number | undefined | null): string {
   if (n === undefined || n === null || Number.isNaN(n)) return '0';
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
-  return n.toLocaleString('zh-CN');
+  return n.toLocaleString(getIntlLocale());
 }
 
 export function formatLatencyUs(us: number | undefined | null): string {
@@ -25,7 +26,7 @@ export function formatTimeShort(ts: string): string {
   try {
     const d = new Date(ts);
     if (Number.isNaN(d.getTime())) return ts;
-    return d.toLocaleString('zh-CN', {
+    return d.toLocaleString(getIntlLocale(), {
       month: '2-digit',
       day: '2-digit',
       hour: '2-digit',
@@ -43,7 +44,7 @@ export function formatDateTimeFull(ts: string | null | undefined): string {
   try {
     const d = new Date(ts);
     if (Number.isNaN(d.getTime())) return ts;
-    return d.toLocaleString('zh-CN', {
+    return d.toLocaleString(getIntlLocale(), {
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',

@@ -1,3 +1,4 @@
+import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 import {
   AlertDialog,
@@ -28,6 +29,7 @@ type ConfirmDialogProps = {
 )
 
 export function ConfirmDialog(props: ConfirmDialogProps) {
+  const { t } = useI18n()
   const {
     title,
     desc,
@@ -54,7 +56,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
         {children}
         <AlertDialogFooter>
           <AlertDialogCancel disabled={isLoading}>
-            {cancelBtnText ?? '取消'}
+            {cancelBtnText ?? t('Cancel', '取消')}
           </AlertDialogCancel>
           <Button
             type={form ? 'submit' : 'button'}
@@ -63,7 +65,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
             variant={destructive ? 'destructive' : 'default'}
             disabled={disabled || isLoading}
           >
-            {confirmText ?? '确认'}
+            {confirmText ?? t('Continue', '继续')}
           </Button>
         </AlertDialogFooter>
       </AlertDialogContent>

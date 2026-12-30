@@ -1,5 +1,6 @@
 import { useMemo } from 'react'
 import { useLayout } from '@/context/layout-provider'
+import { useI18n } from '@/lib/i18n'
 import { useWafStore } from '@/stores/waf-store'
 import {
   Sidebar,
@@ -15,23 +16,31 @@ import { NavUser } from './nav-user'
 
 export function AppSidebar() {
   const { collapsible } = useLayout()
+  const { isZh } = useI18n()
   const quarantinedCount = useWafStore((s) => s.quarantinedCount)
 
   const navGroups = useMemo(
     () =>
       sidebarData.navGroups.map((group) => ({
         ...group,
+        title: isZh && group.titleZh ? group.titleZh : group.title,
         items: group.items.map((item) => {
-          if (!item.items && item.url === '/deception' && quarantinedCount > 0) {
+          const localizedTitle =
+            isZh && item.titleZh ? item.titleZh : item.title
+          if (!item.items && item.url === '/acl' && quarantinedCount > 0) {
             return {
               ...item,
+              title: localizedTitle,
               badge: String(quarantinedCount),
             }
           }
-          return item
+          return {
+            ...item,
+            title: localizedTitle,
+          }
         }),
       })),
-    [quarantinedCount]
+    [quarantinedCount, isZh]
   )
 
   return (

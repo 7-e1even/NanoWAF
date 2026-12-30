@@ -9,6 +9,7 @@ import type {
   TrapDef,
 } from '@/types/api'
 import { makeId } from '@/lib/format'
+import { useI18n } from '@/lib/i18n'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -31,35 +32,63 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 
 const WEB_TARGET_OPTIONS = [
-  { value: 'uri', label: '完整 URI' },
-  { value: 'path', label: '请求路径' },
-  { value: 'query', label: '查询参数' },
-  { value: 'headers', label: '全部请求头' },
-  { value: 'header', label: '指定请求头' },
-  { value: 'cookie', label: 'Cookie' },
-  { value: 'body', label: '请求体' },
-  { value: 'fields', label: '归一化字段' },
-  { value: 'method', label: 'HTTP 方法' },
-  { value: 'filename', label: '上传文件名' },
+  { value: 'uri', en: 'Full URI', zh: '完整 URI' },
+  { value: 'path', en: 'Request Path', zh: '请求路径' },
+  { value: 'query', en: 'Query String', zh: '查询参数' },
+  { value: 'headers', en: 'All Headers', zh: '全部请求头' },
+  { value: 'header', en: 'Specific Header', zh: '指定请求头' },
+  { value: 'cookie', en: 'Cookie', zh: 'Cookie' },
+  { value: 'body', en: 'Request Body', zh: '请求体' },
+  { value: 'fields', en: 'Normalized Fields', zh: '归一化字段' },
+  { value: 'method', en: 'HTTP Method', zh: 'HTTP 方法' },
+  { value: 'filename', en: 'Uploaded Filename', zh: '上传文件名' },
 ]
 
 const WEB_MATCH_TYPES = [
-  { value: 'contains', label: '包含' },
-  { value: 'exact', label: '精确等于' },
-  { value: 'prefix', label: '前缀匹配' },
-  { value: 'regex', label: '正则表达式' },
+  { value: 'contains', en: 'Contains', zh: '包含' },
+  { value: 'exact', en: 'Exact Match', zh: '精确等于' },
+  { value: 'prefix', en: 'Prefix Match', zh: '前缀匹配' },
+  { value: 'regex', en: 'Regex', zh: '正则表达式' },
 ]
 
 const CATEGORY_PRESETS = [
-  { value: 'virtual_patch', label: '虚拟补丁 (virtual_patch)' },
-  { value: 'rce', label: '远程命令执行 (rce)' },
-  { value: 'expression_injection', label: '表达式注入 (expression_injection)' },
-  { value: 'sqli', label: 'SQL 注入 (sqli)' },
-  { value: 'xss', label: '跨站脚本 (xss)' },
-  { value: 'ssrf', label: '服务端请求伪造 (ssrf)' },
-  { value: 'webshell', label: 'WebShell / 木马上传 (webshell)' },
-  { value: 'path_traversal', label: '路径穿越 (path_traversal)' },
-  { value: 'info_leak', label: '敏感信息泄露 (info_leak)' },
+  {
+    value: 'virtual_patch',
+    en: 'Virtual Patch (virtual_patch)',
+    zh: '虚拟补丁 (virtual_patch)',
+  },
+  {
+    value: 'rce',
+    en: 'Remote Code Execution (rce)',
+    zh: '远程命令执行 (rce)',
+  },
+  {
+    value: 'expression_injection',
+    en: 'Expression Injection (expression_injection)',
+    zh: '表达式注入 (expression_injection)',
+  },
+  { value: 'sqli', en: 'SQL Injection (sqli)', zh: 'SQL 注入 (sqli)' },
+  { value: 'xss', en: 'Cross-Site Scripting (xss)', zh: '跨站脚本 (xss)' },
+  {
+    value: 'ssrf',
+    en: 'Server-Side Request Forgery (ssrf)',
+    zh: '服务端请求伪造 (ssrf)',
+  },
+  {
+    value: 'webshell',
+    en: 'WebShell / Malicious Upload (webshell)',
+    zh: 'WebShell / 木马上传 (webshell)',
+  },
+  {
+    value: 'path_traversal',
+    en: 'Path Traversal (path_traversal)',
+    zh: '路径穿越 (path_traversal)',
+  },
+  {
+    value: 'info_leak',
+    en: 'Information Disclosure (info_leak)',
+    zh: '敏感信息泄露 (info_leak)',
+  },
 ]
 
 function emptyWebRule(): DeclarativeRule {
@@ -95,6 +124,7 @@ export function WebRuleDialog({
   initialRule: DeclarativeRule | null
   onSave: (rule: DeclarativeRule, isEdit: boolean) => Promise<void>
 }) {
+  const { t } = useI18n()
   const isEdit = Boolean(initialRule)
   const [rule, setRule] = useState<DeclarativeRule>(emptyWebRule)
   const [saving, setSaving] = useState(false)
@@ -128,11 +158,16 @@ export function WebRuleDialog({
 
   const handleSubmit = async () => {
     if (!rule.id.trim()) {
-      setError('请填写规则 ID（例如 VP-CVE-2026-0001）')
+      setError(
+        t(
+          'Please enter a rule ID (e.g., VP-CVE-2026-0001)',
+          '请填写规则 ID（例如 VP-CVE-2026-0001）'
+        )
+      )
       return
     }
     if (!rule.name.trim()) {
-      setError('请填写规则名称')
+      setError(t('Please enter a rule name', '请填写规则名称'))
       return
     }
     const validConds = rule.conditions
@@ -143,12 +178,22 @@ export function WebRuleDialog({
       }))
       .filter((c) => c.pattern.length > 0)
     if (validConds.length === 0) {
-      setError('请至少填写一条有效匹配条件')
+      setError(
+        t(
+          'Please add at least one valid match condition',
+          '请至少填写一条有效匹配条件'
+        )
+      )
       return
     }
     for (const c of validConds) {
       if (c.target === 'header' && !c.header_name) {
-        setError('当检测目标为「指定请求头」时，请填写请求头名称')
+        setError(
+          t(
+            'Header name is required when target is "Specific Header"',
+            '当检测目标为「指定请求头」时，请填写请求头名称'
+          )
+        )
         return
       }
     }
@@ -169,7 +214,7 @@ export function WebRuleDialog({
       )
       onOpenChange(false)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败')
+      setError(err instanceof Error ? err.message : t('Failed to save', '保存失败'))
     } finally {
       setSaving(false)
     }
@@ -180,38 +225,49 @@ export function WebRuleDialog({
       <DialogContent className='max-h-[90vh] overflow-y-auto sm:max-w-3xl'>
         <DialogHeader>
           <DialogTitle>
-            {isEdit ? `编辑虚拟补丁 · ${initialRule?.id}` : '新建虚拟补丁规则'}
+            {isEdit
+              ? t(
+                  `Edit Virtual Patch · ${initialRule?.id}`,
+                  `编辑虚拟补丁 · ${initialRule?.id}`
+                )
+              : t('New Virtual Patch Rule', '新建虚拟补丁规则')}
           </DialogTitle>
           <DialogDescription>
-            声明式热补丁规则会在请求进入业务前实时匹配，支持多条件 AND / OR 与正则校验
+            {t(
+              'Declarative hot-patch rules inspect requests before they reach your application, supporting multi-condition AND/OR logic and regex matching.',
+              '声明式热补丁规则会在请求进入业务前实时匹配，支持多条件 AND / OR 与正则校验'
+            )}
           </DialogDescription>
         </DialogHeader>
 
         <div className='space-y-4'>
           <div className='grid gap-4 sm:grid-cols-2'>
             <div className='grid gap-2'>
-              <Label>规则 ID</Label>
+              <Label>{t('Rule ID', '规则 ID')}</Label>
               <Input
                 value={rule.id}
                 disabled={isEdit}
                 onChange={(e) => setRule({ ...rule, id: e.target.value })}
-                placeholder='例如 VP-CVE-2026-1234'
+                placeholder={t('e.g., VP-CVE-2026-1234', '例如 VP-CVE-2026-1234')}
                 className='font-mono text-xs'
               />
             </div>
             <div className='grid gap-2'>
-              <Label>规则名称</Label>
+              <Label>{t('Rule Name', '规则名称')}</Label>
               <Input
                 value={rule.name}
                 onChange={(e) => setRule({ ...rule, name: e.target.value })}
-                placeholder='例如 Spring SpEL 表达式注入虚拟补丁'
+                placeholder={t(
+                  'e.g., Spring SpEL Expression Injection Virtual Patch',
+                  '例如 Spring SpEL 表达式注入虚拟补丁'
+                )}
               />
             </div>
           </div>
 
           <div className='grid gap-4 sm:grid-cols-4'>
             <div className='grid gap-2 sm:col-span-2'>
-              <Label>漏洞分类</Label>
+              <Label>{t('Category', '漏洞分类')}</Label>
               <Select
                 value={
                   CATEGORY_PRESETS.some((p) => p.value === rule.category)
@@ -228,7 +284,7 @@ export function WebRuleDialog({
                 <SelectContent>
                   {CATEGORY_PRESETS.map((p) => (
                     <SelectItem key={p.value} value={p.value}>
-                      {p.label}
+                      {t(p.en, p.zh)}
                     </SelectItem>
                   ))}
                   {!CATEGORY_PRESETS.some((p) => p.value === rule.category) && (
@@ -239,7 +295,7 @@ export function WebRuleDialog({
             </div>
 
             <div className='grid gap-2'>
-              <Label>严重级别</Label>
+              <Label>{t('Severity', '严重级别')}</Label>
               <Select
                 value={rule.severity}
                 onValueChange={(v) =>
@@ -250,16 +306,22 @@ export function WebRuleDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value='critical'>严重 (Critical)</SelectItem>
-                  <SelectItem value='high'>高危 (High)</SelectItem>
-                  <SelectItem value='medium'>中危 (Medium)</SelectItem>
-                  <SelectItem value='low'>低危 (Low)</SelectItem>
+                  <SelectItem value='critical'>
+                    {t('Critical', '严重 (Critical)')}
+                  </SelectItem>
+                  <SelectItem value='high'>
+                    {t('High', '高危 (High)')}
+                  </SelectItem>
+                  <SelectItem value='medium'>
+                    {t('Medium', '中危 (Medium)')}
+                  </SelectItem>
+                  <SelectItem value='low'>{t('Low', '低危 (Low)')}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
 
             <div className='grid gap-2'>
-              <Label>风险评分 (0-100)</Label>
+              <Label>{t('Risk Score (0-100)', '风险评分 (0-100)')}</Label>
               <Input
                 type='number'
                 min={0}
@@ -274,7 +336,7 @@ export function WebRuleDialog({
 
           <div className='grid gap-4 sm:grid-cols-3'>
             <div className='grid gap-2'>
-              <Label>执行动作</Label>
+              <Label>{t('Action', '执行动作')}</Label>
               <Select
                 value={rule.action}
                 onValueChange={(v) => setRule({ ...rule, action: v })}
@@ -283,16 +345,24 @@ export function WebRuleDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value='block'>硬阻断 (block)</SelectItem>
-                  <SelectItem value='deceive'>反 AI 欺骗 (deceive)</SelectItem>
-                  <SelectItem value='monitor'>仅观察记录 (monitor)</SelectItem>
-                  <SelectItem value='allow'>直接放行 (allow)</SelectItem>
+                  <SelectItem value='block'>
+                    {t('Block (block)', '硬阻断 (block)')}
+                  </SelectItem>
+                  <SelectItem value='deceive'>
+                    {t('Deceive (deceive)', '反 AI 欺骗 (deceive)')}
+                  </SelectItem>
+                  <SelectItem value='monitor'>
+                    {t('Monitor (monitor)', '仅观察记录 (monitor)')}
+                  </SelectItem>
+                  <SelectItem value='allow'>
+                    {t('Allow (allow)', '直接放行 (allow)')}
+                  </SelectItem>
                 </SelectContent>
               </Select>
             </div>
 
             <div className='grid gap-2'>
-              <Label>多条件组合逻辑</Label>
+              <Label>{t('Match Logic', '多条件组合逻辑')}</Label>
               <Select
                 value={rule.match_logic}
                 onValueChange={(v) => setRule({ ...rule, match_logic: v })}
@@ -301,14 +371,20 @@ export function WebRuleDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value='all'>全部满足 (AND)</SelectItem>
-                  <SelectItem value='any'>满足任一 (OR)</SelectItem>
+                  <SelectItem value='all'>
+                    {t('Match all (AND)', '全部满足 (AND)')}
+                  </SelectItem>
+                  <SelectItem value='any'>
+                    {t('Match any (OR)', '满足任一 (OR)')}
+                  </SelectItem>
                 </SelectContent>
               </Select>
             </div>
 
             <div className='flex items-center justify-between rounded-md border px-3 py-2 sm:mt-6'>
-              <Label className='cursor-pointer text-xs'>启用此规则</Label>
+              <Label className='cursor-pointer text-xs'>
+                {t('Enable this rule', '启用此规则')}
+              </Label>
               <Switch
                 checked={rule.enabled}
                 onCheckedChange={(v) => setRule({ ...rule, enabled: v })}
@@ -318,7 +394,7 @@ export function WebRuleDialog({
 
           <div className='space-y-2.5'>
             <div className='flex items-center justify-between'>
-              <Label>匹配条件列表</Label>
+              <Label>{t('Match Conditions', '匹配条件列表')}</Label>
               <Button
                 type='button'
                 variant='outline'
@@ -340,7 +416,7 @@ export function WebRuleDialog({
                 }
               >
                 <Plus className='size-3.5' />
-                添加条件
+                {t('Add Condition', '添加条件')}
               </Button>
             </div>
 
@@ -358,9 +434,9 @@ export function WebRuleDialog({
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      {WEB_TARGET_OPTIONS.map((t) => (
-                        <SelectItem key={t.value} value={t.value}>
-                          {t.label}
+                      {WEB_TARGET_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {t(opt.en, opt.zh)}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -372,7 +448,7 @@ export function WebRuleDialog({
                       onChange={(e) =>
                         updateCond(idx, { header_name: e.target.value })
                       }
-                      placeholder='Header 名称'
+                      placeholder={t('Header name', 'Header 名称')}
                       className='font-mono text-xs sm:w-40'
                     />
                   )}
@@ -387,7 +463,7 @@ export function WebRuleDialog({
                     <SelectContent>
                       {WEB_MATCH_TYPES.map((m) => (
                         <SelectItem key={m.value} value={m.value}>
-                          {m.label}
+                          {t(m.en, m.zh)}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -400,8 +476,11 @@ export function WebRuleDialog({
                     }
                     placeholder={
                       cond.match_type === 'regex'
-                        ? '正则表达式，例如 (?i)eval\\s*\\('
-                        : '匹配关键字或路径'
+                        ? t(
+                            'Regex pattern, e.g., (?i)eval\\s*\\(',
+                            '正则表达式，例如 (?i)eval\\s*\\('
+                          )
+                        : t('Keyword or path to match', '匹配关键字或路径')
                     }
                     className='flex-1 font-mono text-xs'
                   />
@@ -411,10 +490,10 @@ export function WebRuleDialog({
                     variant={cond.negate ? 'secondary' : 'ghost'}
                     size='sm'
                     onClick={() => updateCond(idx, { negate: !cond.negate })}
-                    title='对当前条件取反 (NOT)'
+                    title={t('Negate condition (NOT)', '对当前条件取反 (NOT)')}
                     className='h-8 shrink-0 px-2 font-mono text-[11px]'
                   >
-                    {cond.negate ? 'NOT' : '正向'}
+                    {cond.negate ? 'NOT' : t('MATCH', '正向')}
                   </Button>
 
                   <Button
@@ -429,7 +508,7 @@ export function WebRuleDialog({
                       }))
                     }
                     className='size-8 shrink-0 text-muted-foreground hover:text-destructive'
-                    title='删除条件'
+                    title={t('Remove condition', '删除条件')}
                   >
                     <Trash2 className='size-3.5' />
                   </Button>
@@ -447,10 +526,14 @@ export function WebRuleDialog({
 
         <DialogFooter>
           <Button variant='outline' onClick={() => onOpenChange(false)}>
-            取消
+            {t('Cancel', '取消')}
           </Button>
           <Button onClick={handleSubmit} disabled={saving}>
-            {saving ? '保存中...' : isEdit ? '保存并热生效' : '创建并热生效'}
+            {saving
+              ? t('Saving...', '保存中...')
+              : isEdit
+                ? t('Save & Hot Reload', '保存并热生效')
+                : t('Create & Hot Reload', '创建并热生效')}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -474,6 +557,7 @@ export function AgentSigDialog({
     label: string
   }) => Promise<void>
 }) {
+  const { t } = useI18n()
   const isEdit = Boolean(initialSig)
   const [pattern, setPattern] = useState('')
   const [score, setScore] = useState(85)
@@ -497,7 +581,12 @@ export function AgentSigDialog({
 
   const handleSubmit = async () => {
     if (!pattern.trim()) {
-      setError('请填写 User-Agent 匹配特征（不区分大小写）')
+      setError(
+        t(
+          'Please enter a User-Agent signature (case-insensitive)',
+          '请填写 User-Agent 匹配特征（不区分大小写）'
+        )
+      )
       return
     }
     setSaving(true)
@@ -511,7 +600,7 @@ export function AgentSigDialog({
       })
       onOpenChange(false)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败')
+      setError(err instanceof Error ? err.message : t('Failed to save', '保存失败'))
     } finally {
       setSaving(false)
     }
@@ -522,25 +611,39 @@ export function AgentSigDialog({
       <DialogContent className='sm:max-w-lg'>
         <DialogHeader>
           <DialogTitle>
-            {isEdit ? `编辑扫描器特征 · ${initialSig?.pattern}` : '新建扫描器 / AI Agent 特征'}
+            {isEdit
+              ? t(
+                  `Edit Scanner Signature · ${initialSig?.pattern}`,
+                  `编辑扫描器特征 · ${initialSig?.pattern}`
+                )
+              : t(
+                  'New Scanner / AI Agent Signature',
+                  '新建扫描器 / AI Agent 特征'
+                )}
           </DialogTitle>
           <DialogDescription>
-            使用 Aho-Corasick 自动机毫秒级匹配请求 User-Agent（不区分大小写）
+            {t(
+              'Matches request User-Agent headers in milliseconds using Aho-Corasick (case-insensitive).',
+              '使用 Aho-Corasick 自动机毫秒级匹配请求 User-Agent（不区分大小写）'
+            )}
           </DialogDescription>
         </DialogHeader>
 
         <div className='space-y-4'>
           <div className='grid gap-2'>
-            <Label>UA 关键字特征</Label>
+            <Label>{t('User-Agent Pattern', 'UA 关键字特征')}</Label>
             <Input
               value={pattern}
               onChange={(e) => setPattern(e.target.value)}
-              placeholder='例如 sqlmap、nuclei、browser-use'
+              placeholder={t(
+                'e.g., sqlmap, nuclei, browser-use',
+                '例如 sqlmap、nuclei、browser-use'
+              )}
               className='font-mono text-xs'
             />
           </div>
           <div className='grid gap-2'>
-            <Label>威胁评分 (0-100)</Label>
+            <Label>{t('Threat Score (0-100)', '威胁评分 (0-100)')}</Label>
             <Input
               type='number'
               min={0}
@@ -550,11 +653,14 @@ export function AgentSigDialog({
             />
           </div>
           <div className='grid gap-2'>
-            <Label>特征说明</Label>
+            <Label>{t('Description', '特征说明')}</Label>
             <Input
               value={label}
               onChange={(e) => setLabel(e.target.value)}
-              placeholder='例如 自动化漏洞扫描器或 AI 浏览器代理'
+              placeholder={t(
+                'e.g., Automated vulnerability scanner or AI browser agent',
+                '例如 自动化漏洞扫描器或 AI 浏览器代理'
+              )}
             />
           </div>
 
@@ -567,10 +673,12 @@ export function AgentSigDialog({
 
         <DialogFooter>
           <Button variant='outline' onClick={() => onOpenChange(false)}>
-            取消
+            {t('Cancel', '取消')}
           </Button>
           <Button onClick={handleSubmit} disabled={saving}>
-            {saving ? '保存中...' : '保存并热生效'}
+            {saving
+              ? t('Saving...', '保存中...')
+              : t('Save & Hot Reload', '保存并热生效')}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -600,6 +708,7 @@ export function LureDialog({
   initialLure: LureDef | null
   onSave: (lure: LureDef, isEdit: boolean) => Promise<void>
 }) {
+  const { t } = useI18n()
   const isEdit = Boolean(initialLure)
   const [lure, setLure] = useState<LureDef>(emptyLure)
   const [saving, setSaving] = useState(false)
@@ -617,15 +726,20 @@ export function LureDialog({
 
   const handleSubmit = async () => {
     if (!lure.id.trim()) {
-      setError('请填写诱饵 ID')
+      setError(t('Please enter a lure ID', '请填写诱饵 ID'))
       return
     }
     if (lure.place === 'header' && !lure.header_name?.trim()) {
-      setError('植入位置为响应头时，请填写 Header 名称')
+      setError(
+        t(
+          'Header name is required when placement is HTTP Response Header',
+          '植入位置为响应头时，请填写 Header 名称'
+        )
+      )
       return
     }
     if (!lure.content.trim()) {
-      setError('请填写诱饵内容模板')
+      setError(t('Please enter a lure content template', '请填写诱饵内容模板'))
       return
     }
     setSaving(true)
@@ -644,7 +758,7 @@ export function LureDialog({
       )
       onOpenChange(false)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败')
+      setError(err instanceof Error ? err.message : t('Failed to save', '保存失败'))
     } finally {
       setSaving(false)
     }
@@ -655,17 +769,25 @@ export function LureDialog({
       <DialogContent className='sm:max-w-xl'>
         <DialogHeader>
           <DialogTitle>
-            {isEdit ? `编辑蜜罐诱饵 · ${initialLure?.id}` : '新建蜜罐诱饵 (Lure)'}
+            {isEdit
+              ? t(
+                  `Edit Honeypot Lure · ${initialLure?.id}`,
+                  `编辑蜜罐诱饵 · ${initialLure?.id}`
+                )
+              : t('New Honeypot Lure', '新建蜜罐诱饵 (Lure)')}
           </DialogTitle>
           <DialogDescription>
-            在特定响应中植入带签名金丝雀的虚假线索，诱捕扫描器与 AI Agent 踩入陷阱
+            {t(
+              'Embed signed tracking token clues in targeted responses to entice scanners and AI agents into traps.',
+              '在特定响应中植入带签名追踪令牌的虚假线索，诱捕扫描器与 AI Agent 踩入陷阱'
+            )}
           </DialogDescription>
         </DialogHeader>
 
         <div className='space-y-4'>
           <div className='grid gap-4 sm:grid-cols-2'>
             <div className='grid gap-2'>
-              <Label>诱饵 ID</Label>
+              <Label>{t('Lure ID', '诱饵 ID')}</Label>
               <Input
                 value={lure.id}
                 disabled={isEdit}
@@ -674,7 +796,9 @@ export function LureDialog({
               />
             </div>
             <div className='flex items-center justify-between rounded-md border px-3 py-2 sm:mt-6'>
-              <Label className='cursor-pointer text-xs'>启用此诱饵</Label>
+              <Label className='cursor-pointer text-xs'>
+                {t('Enable this lure', '启用此诱饵')}
+              </Label>
               <Switch
                 checked={lure.enabled}
                 onCheckedChange={(v) => setLure({ ...lure, enabled: v })}
@@ -684,7 +808,7 @@ export function LureDialog({
 
           <div className='grid gap-4 sm:grid-cols-2'>
             <div className='grid gap-2'>
-              <Label>触发时机</Label>
+              <Label>{t('Trigger', '触发时机')}</Label>
               <Input
                 value={lure.trigger}
                 onChange={(e) => setLure({ ...lure, trigger: e.target.value })}
@@ -706,7 +830,7 @@ export function LureDialog({
             </div>
 
             <div className='grid gap-2'>
-              <Label>植入位置</Label>
+              <Label>{t('Placement', '植入位置')}</Label>
               <Select
                 value={lure.place}
                 onValueChange={(v) => setLure({ ...lure, place: v })}
@@ -715,15 +839,20 @@ export function LureDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value='header'>HTTP 响应头 (header)</SelectItem>
+                  <SelectItem value='header'>
+                    {t('HTTP Response Header (header)', 'HTTP 响应头 (header)')}
+                  </SelectItem>
                   <SelectItem value='html_comment'>
-                    HTML 注释 (html_comment)
+                    {t('HTML Comment (html_comment)', 'HTML 注释 (html_comment)')}
                   </SelectItem>
                   <SelectItem value='html_script'>
-                    HTML 脚本标签 (html_script)
+                    {t(
+                      'HTML Script Tag (html_script)',
+                      'HTML 脚本标签 (html_script)'
+                    )}
                   </SelectItem>
                   <SelectItem value='robots'>
-                    robots.txt 追加 (robots)
+                    {t('robots.txt Append (robots)', 'robots.txt 追加 (robots)')}
                   </SelectItem>
                 </SelectContent>
               </Select>
@@ -732,25 +861,31 @@ export function LureDialog({
 
           {lure.place === 'header' && (
             <div className='grid gap-2'>
-              <Label>响应头名称 (Header Name)</Label>
+              <Label>{t('Header Name', '响应头名称 (Header Name)')}</Label>
               <Input
                 value={lure.header_name || ''}
                 onChange={(e) =>
                   setLure({ ...lure, header_name: e.target.value })
                 }
-                placeholder='例如 Link、X-Api-Spec、SourceMap'
+                placeholder={t(
+                  'e.g., Link, X-Api-Spec, SourceMap',
+                  '例如 Link、X-Api-Spec、SourceMap'
+                )}
                 className='font-mono text-xs'
               />
             </div>
           )}
 
           <div className='grid gap-2'>
-            <Label>诱饵内容模板</Label>
+            <Label>{t('Lure Content Template', '诱饵内容模板')}</Label>
             <Textarea
               rows={4}
               value={lure.content}
               onChange={(e) => setLure({ ...lure, content: e.target.value })}
-              placeholder='支持 {{token}}（签名金丝雀）与 {{rand_hex}} 变量'
+              placeholder={t(
+                'Supports {{token}} (signed tracking token) and {{rand_hex}} variables',
+                '支持 {{token}}（签名追踪令牌）与 {{rand_hex}} 变量'
+              )}
               className='font-mono text-xs'
             />
           </div>
@@ -764,10 +899,12 @@ export function LureDialog({
 
         <DialogFooter>
           <Button variant='outline' onClick={() => onOpenChange(false)}>
-            取消
+            {t('Cancel', '取消')}
           </Button>
           <Button onClick={handleSubmit} disabled={saving}>
-            {saving ? '保存中...' : '保存并热生效'}
+            {saving
+              ? t('Saving...', '保存中...')
+              : t('Save & Hot Reload', '保存并热生效')}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -808,6 +945,7 @@ export function TrapDialog({
   initialTrap: TrapDef | null
   onSave: (trap: TrapDef, isEdit: boolean) => Promise<void>
 }) {
+  const { t } = useI18n()
   const isEdit = Boolean(initialTrap)
   const [trap, setTrap] = useState<TrapDef>(emptyTrap)
   const [saving, setSaving] = useState(false)
@@ -825,7 +963,7 @@ export function TrapDialog({
 
   const handleSubmit = async () => {
     if (!trap.id.trim()) {
-      setError('请填写陷阱 ID')
+      setError(t('Please enter a trap ID', '请填写陷阱 ID'))
       return
     }
     const hasMatcher = Boolean(
@@ -837,11 +975,21 @@ export function TrapDialog({
         trap.header_regex?.trim()
     )
     if (!hasMatcher) {
-      setError('请至少配置一项请求匹配条件（精确路径、前缀或正则）')
+      setError(
+        t(
+          'Configure at least one match condition (exact path, prefix, or regex)',
+          '请至少配置一项请求匹配条件（精确路径、前缀或正则）'
+        )
+      )
       return
     }
     if (trap.header_regex?.trim() && !trap.header_name?.trim()) {
-      setError('配置请求头正则时，请同时填写请求头名称')
+      setError(
+        t(
+          'Header name is required when configuring a header regex',
+          '配置请求头正则时，请同时填写请求头名称'
+        )
+      )
       return
     }
     setSaving(true)
@@ -869,7 +1017,7 @@ export function TrapDialog({
       )
       onOpenChange(false)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败')
+      setError(err instanceof Error ? err.message : t('Failed to save', '保存失败'))
     } finally {
       setSaving(false)
     }
@@ -880,17 +1028,25 @@ export function TrapDialog({
       <DialogContent className='max-h-[90vh] overflow-y-auto sm:max-w-3xl'>
         <DialogHeader>
           <DialogTitle>
-            {isEdit ? `编辑交互陷阱 · ${initialTrap?.id}` : '新建交互反制陷阱 (Trap)'}
+            {isEdit
+              ? t(
+                  `Edit Honeypot Trap · ${initialTrap?.id}`,
+                  `编辑交互陷阱 · ${initialTrap?.id}`
+                )
+              : t('New Honeypot Trap', '新建交互反制陷阱 (Trap)')}
           </DialogTitle>
           <DialogDescription>
-            命中恶意探测路径或 POC 特征时，返回伪造业务响应并可自动拖延、黑洞或隔离客户端
+            {t(
+              'Respond to malicious probes or PoC requests with realistic decoy data, and automatically tarpit, sinkhole, or quarantine the client.',
+              '命中恶意探测路径或 POC 特征时，返回伪造业务响应并可自动拖延、黑洞或隔离客户端'
+            )}
           </DialogDescription>
         </DialogHeader>
 
         <div className='space-y-4'>
           <div className='grid gap-4 sm:grid-cols-3'>
             <div className='grid gap-2'>
-              <Label>陷阱 ID</Label>
+              <Label>{t('Trap ID', '陷阱 ID')}</Label>
               <Input
                 value={trap.id}
                 disabled={isEdit}
@@ -899,15 +1055,20 @@ export function TrapDialog({
               />
             </div>
             <div className='grid gap-2'>
-              <Label>名称</Label>
+              <Label>{t('Name', '名称')}</Label>
               <Input
                 value={trap.name}
                 onChange={(e) => setTrap({ ...trap, name: e.target.value })}
-                placeholder='例如 伪造 .env 凭证文件'
+                placeholder={t(
+                  'e.g., Fake .env credentials file',
+                  '例如 伪造 .env 凭证文件'
+                )}
               />
             </div>
             <div className='flex items-center justify-between rounded-md border px-3 py-2 sm:mt-6'>
-              <Label className='cursor-pointer text-xs'>启用此陷阱</Label>
+              <Label className='cursor-pointer text-xs'>
+                {t('Enable this trap', '启用此陷阱')}
+              </Label>
               <Switch
                 checked={trap.enabled}
                 onCheckedChange={(v) => setTrap({ ...trap, enabled: v })}
@@ -917,7 +1078,7 @@ export function TrapDialog({
 
           <div className='grid gap-4 sm:grid-cols-4'>
             <div className='grid gap-2'>
-              <Label>HTTP 方法</Label>
+              <Label>{t('HTTP Method', 'HTTP 方法')}</Label>
               <Select
                 value={trap.method || '__ANY__'}
                 onValueChange={(v) =>
@@ -928,7 +1089,9 @@ export function TrapDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value='__ANY__'>任意方法</SelectItem>
+                  <SelectItem value='__ANY__'>
+                    {t('Any Method', '任意方法')}
+                  </SelectItem>
                   <SelectItem value='GET'>GET</SelectItem>
                   <SelectItem value='POST'>POST</SelectItem>
                   <SelectItem value='PUT'>PUT</SelectItem>
@@ -937,33 +1100,40 @@ export function TrapDialog({
               </Select>
             </div>
             <div className='grid gap-2'>
-              <Label>精确路径 (path)</Label>
+              <Label>{t('Exact Path (path)', '精确路径 (path)')}</Label>
               <Input
                 value={trap.path || ''}
                 onChange={(e) => setTrap({ ...trap, path: e.target.value })}
-                placeholder='例如 /.env'
+                placeholder={t('e.g., /.env', '例如 /.env')}
                 className='font-mono text-xs'
               />
             </div>
             <div className='grid gap-2'>
-              <Label>路径前缀 (path_prefix)</Label>
+              <Label>
+                {t('Path Prefix (path_prefix)', '路径前缀 (path_prefix)')}
+              </Label>
               <Input
                 value={trap.path_prefix || ''}
                 onChange={(e) =>
                   setTrap({ ...trap, path_prefix: e.target.value })
                 }
-                placeholder='例如 /actuator/'
+                placeholder={t('e.g., /actuator/', '例如 /actuator/')}
                 className='font-mono text-xs'
               />
             </div>
             <div className='grid gap-2'>
-              <Label>路径正则 (path_regex)</Label>
+              <Label>
+                {t('Path Regex (path_regex)', '路径正则 (path_regex)')}
+              </Label>
               <Input
                 value={trap.path_regex || ''}
                 onChange={(e) =>
                   setTrap({ ...trap, path_regex: e.target.value })
                 }
-                placeholder='例如 (?i)\\.git/config$'
+                placeholder={t(
+                  'e.g., (?i)\\.git/config$',
+                  '例如 (?i)\\.git/config$'
+                )}
                 className='font-mono text-xs'
               />
             </div>
@@ -971,46 +1141,46 @@ export function TrapDialog({
 
           <div className='grid gap-4 sm:grid-cols-4'>
             <div className='grid gap-2'>
-              <Label>Query 正则</Label>
+              <Label>{t('Query Regex', 'Query 正则')}</Label>
               <Input
                 value={trap.query_regex || ''}
                 onChange={(e) =>
                   setTrap({ ...trap, query_regex: e.target.value })
                 }
-                placeholder='可选'
+                placeholder={t('Optional', '可选')}
                 className='font-mono text-xs'
               />
             </div>
             <div className='grid gap-2'>
-              <Label>Body 正则</Label>
+              <Label>{t('Body Regex', 'Body 正则')}</Label>
               <Input
                 value={trap.body_regex || ''}
                 onChange={(e) =>
                   setTrap({ ...trap, body_regex: e.target.value })
                 }
-                placeholder='可选'
+                placeholder={t('Optional', '可选')}
                 className='font-mono text-xs'
               />
             </div>
             <div className='grid gap-2'>
-              <Label>请求头名称</Label>
+              <Label>{t('Header Name', '请求头名称')}</Label>
               <Input
                 value={trap.header_name || ''}
                 onChange={(e) =>
                   setTrap({ ...trap, header_name: e.target.value })
                 }
-                placeholder='可选'
+                placeholder={t('Optional', '可选')}
                 className='font-mono text-xs'
               />
             </div>
             <div className='grid gap-2'>
-              <Label>请求头正则</Label>
+              <Label>{t('Header Regex', '请求头正则')}</Label>
               <Input
                 value={trap.header_regex || ''}
                 onChange={(e) =>
                   setTrap({ ...trap, header_regex: e.target.value })
                 }
-                placeholder='可选'
+                placeholder={t('Optional', '可选')}
                 className='font-mono text-xs'
               />
             </div>
@@ -1018,7 +1188,7 @@ export function TrapDialog({
 
           <div className='grid gap-4 sm:grid-cols-4'>
             <div className='grid gap-2'>
-              <Label>反制动作</Label>
+              <Label>{t('Action', '反制动作')}</Label>
               <Select
                 value={trap.action}
                 onValueChange={(v) => setTrap({ ...trap, action: v })}
@@ -1027,17 +1197,23 @@ export function TrapDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value='sinkhole'>黑洞欺骗 (sinkhole)</SelectItem>
-                  <SelectItem value='quarantine'>
-                    拉入隔离 (quarantine)
+                  <SelectItem value='sinkhole'>
+                    {t('Sinkhole (sinkhole)', '黑洞欺骗 (sinkhole)')}
                   </SelectItem>
-                  <SelectItem value='tarpit'>延时拖延 (tarpit)</SelectItem>
-                  <SelectItem value='log_only'>仅记录 (log_only)</SelectItem>
+                  <SelectItem value='quarantine'>
+                    {t('Quarantine (quarantine)', '拉入隔离 (quarantine)')}
+                  </SelectItem>
+                  <SelectItem value='tarpit'>
+                    {t('Tarpit (tarpit)', '延时拖延 (tarpit)')}
+                  </SelectItem>
+                  <SelectItem value='log_only'>
+                    {t('Log Only (log_only)', '仅记录 (log_only)')}
+                  </SelectItem>
                 </SelectContent>
               </Select>
             </div>
             <div className='grid gap-2'>
-              <Label>HTTP 状态码</Label>
+              <Label>{t('HTTP Status Code', 'HTTP 状态码')}</Label>
               <Input
                 type='number'
                 min={100}
@@ -1049,7 +1225,7 @@ export function TrapDialog({
               />
             </div>
             <div className='grid gap-2'>
-              <Label>Tarpit 延迟 (ms)</Label>
+              <Label>{t('Tarpit Delay (ms)', 'Tarpit 延迟 (ms)')}</Label>
               <Input
                 type='number'
                 min={0}
@@ -1072,12 +1248,15 @@ export function TrapDialog({
           </div>
 
           <div className='grid gap-2'>
-            <Label>伪造响应体模板</Label>
+            <Label>{t('Decoy Response Body Template', '伪造响应体模板')}</Label>
             <Textarea
               rows={5}
               value={trap.body}
               onChange={(e) => setTrap({ ...trap, body: e.target.value })}
-              placeholder='支持 {{token}}、{{rand_hex}}、{{md5(v)}}、{{b64(v)}} 等 Yarx 动态变量'
+              placeholder={t(
+                'Supports Yarx dynamic variables such as {{token}}, {{rand_hex}}, {{md5(v)}}, and {{b64(v)}}',
+                '支持 {{token}}、{{rand_hex}}、{{md5(v)}}、{{b64(v)}} 等 Yarx 动态变量'
+              )}
               className='font-mono text-xs'
             />
           </div>
@@ -1091,10 +1270,12 @@ export function TrapDialog({
 
         <DialogFooter>
           <Button variant='outline' onClick={() => onOpenChange(false)}>
-            取消
+            {t('Cancel', '取消')}
           </Button>
           <Button onClick={handleSubmit} disabled={saving}>
-            {saving ? '保存中...' : '保存并热生效'}
+            {saving
+              ? t('Saving...', '保存中...')
+              : t('Save & Hot Reload', '保存并热生效')}
           </Button>
         </DialogFooter>
       </DialogContent>

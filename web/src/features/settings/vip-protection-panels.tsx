@@ -20,6 +20,7 @@ import type {
 } from '@/types/api'
 import { api } from '@/lib/api'
 import { formatDateTimeFull, makeId } from '@/lib/format'
+import { useI18n } from '@/lib/i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -57,28 +58,67 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 
-const CHANNEL_KIND_LABEL: Record<AlertChannel['kind'], string> = {
-  dingtalk: '钉钉机器人',
-  feishu: '飞书机器人',
-  wecom: '企业微信',
-  webhook: '通用 Webhook',
-  syslog: 'Syslog (UDP)',
+const CHANNEL_KIND_LABEL: Record<
+  AlertChannel['kind'],
+  { en: string; zh: string }
+> = {
+  dingtalk: { en: 'DingTalk', zh: '钉钉机器人' },
+  feishu: { en: 'Feishu', zh: '飞书机器人' },
+  wecom: { en: 'WeCom', zh: '企业微信' },
+  webhook: { en: 'Webhook', zh: '通用 Webhook' },
+  syslog: { en: 'Syslog (UDP)', zh: 'Syslog (UDP)' },
 }
 
 const PAGE_SCENES: {
   key: keyof Omit<CustomErrorPagesConfig, 'accent_color'>
-  label: string
+  labelEn: string
+  labelZh: string
   code: string
 }[] = [
-  { key: 'block_403_html', label: '攻击拦截', code: '403' },
-  { key: 'rate_limit_429_html', label: '频率限制', code: '429' },
-  { key: 'maintenance_503_html', label: '应用维护', code: '503' },
-  { key: 'waiting_room_465_html', label: '等候室', code: '465' },
-  { key: 'auth_467_html', label: '身份认证', code: '467' },
-  { key: 'captcha_468_html', label: '人机验证', code: '468' },
+  {
+    key: 'block_403_html',
+    labelEn: 'Attack Blocked',
+    labelZh: '攻击拦截',
+    code: '403',
+  },
+  {
+    key: 'rate_limit_429_html',
+    labelEn: 'Rate Limited',
+    labelZh: '频率限制',
+    code: '429',
+  },
+  {
+    key: 'maintenance_503_html',
+    labelEn: 'Maintenance',
+    labelZh: '应用维护',
+    code: '503',
+  },
+  {
+    key: 'waiting_room_465_html',
+    labelEn: 'Waiting Room',
+    labelZh: '等候室',
+    code: '465',
+  },
+  {
+    key: 'auth_467_html',
+    labelEn: 'Authentication',
+    labelZh: '身份认证',
+    code: '467',
+  },
+  {
+    key: 'captcha_468_html',
+    labelEn: 'CAPTCHA',
+    labelZh: '人机验证',
+    code: '468',
+  },
 ]
 
 export function VipProtectionPanels() {
+  const { t, isZh } = useI18n()
+  const getChannelLabel = (kind: AlertChannel['kind']) => {
+    const entry = CHANNEL_KIND_LABEL[kind]
+    return entry ? t(entry.en, entry.zh) : kind
+  }
   // --- Alerts ---
   const [alerts, setAlerts] = useState<AlertConfig>({
     enabled: false,
@@ -157,9 +197,13 @@ export function VipProtectionPanels() {
     try {
       const res = await api.updateAlerts(next)
       setAlerts(res.alerts)
-      toast.success('告警通知策略已保存')
+      toast.success(t('Alert policy saved', '告警通知策略已保存'))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to save settings', '保存失败')
+      )
     } finally {
       setSavingAlerts(false)
     }
@@ -167,12 +211,17 @@ export function VipProtectionPanels() {
 
   const handleAddChannel = () => {
     if (!newCh.endpoint.trim()) {
-      toast.error('请填写 Webhook 地址或 Syslog 服务器地址')
+      toast.error(
+        t(
+          'Enter a Webhook URL or Syslog server address',
+          '请填写 Webhook 地址或 Syslog 服务器地址'
+        )
+      )
       return
     }
     const ch: AlertChannel = {
       id: makeId('alert'),
-      name: newCh.name.trim() || CHANNEL_KIND_LABEL[newCh.kind],
+      name: newCh.name.trim() || getChannelLabel(newCh.kind),
       kind: newCh.kind,
       enabled: true,
       endpoint: newCh.endpoint.trim(),
@@ -187,9 +236,18 @@ export function VipProtectionPanels() {
     setTestingChId(ch.id)
     try {
       const res = await api.testAlert(ch)
-      toast.success(`测试告警发送成功：${res.message || 'OK'}`)
+      toast.success(
+        t(
+          `Test alert sent: ${res.message || 'OK'}`,
+          `测试告警发送成功：${res.message || 'OK'}`
+        )
+      )
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '发送失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to send test alert', '发送失败')
+      )
     } finally {
       setTestingChId(null)
     }
@@ -198,7 +256,12 @@ export function VipProtectionPanels() {
   // --- JA4 Handlers ---
   const handleAddJa4 = async () => {
     if (!newJa4.ja4.trim()) {
-      toast.error('请输入 JA4 指纹字符串（支持完整指纹或前缀）')
+      toast.error(
+        t(
+          'Enter a full JA4 fingerprint or prefix',
+          '请输入 JA4 指纹字符串（支持完整指纹或前缀）'
+        )
+      )
       return
     }
     try {
@@ -210,19 +273,23 @@ export function VipProtectionPanels() {
         enabled: true,
         created_at: new Date().toISOString(),
       })
-      toast.success('已添加恶意 JA4 指纹规则')
+      toast.success(t('JA4 fingerprint rule added', '已添加恶意 JA4 指纹规则'))
       setNewJa4({ ja4: '', label: '', action: 'block' })
       const res = await api.getJa4Rules()
       setJa4Rules(res.rules || [])
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '添加失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to add rule', '添加失败')
+      )
     }
   }
 
   // --- IP Group Handlers ---
   const handleAddIpGroup = async () => {
     if (!newGroup.name.trim()) {
-      toast.error('请填写 IP 组名称')
+      toast.error(t('Enter an IP group name', '请填写 IP 组名称'))
       return
     }
     const cidrs = newGroup.cidrs_text
@@ -240,7 +307,12 @@ export function VipProtectionPanels() {
         comment: newGroup.comment.trim(),
         cidrs,
       })
-      toast.success(`已创建 IP 情报组「${newGroup.name.trim()}」`)
+      toast.success(
+        t(
+          `IP feed group "${newGroup.name.trim()}" created`,
+          `已创建 IP 情报组「${newGroup.name.trim()}」`
+        )
+      )
       setNewGroup({
         name: '',
         list_type: 'deny',
@@ -251,7 +323,11 @@ export function VipProtectionPanels() {
       const res = await api.getIpGroups()
       setIpGroups(res.groups || [])
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '创建失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to create IP group', '创建失败')
+      )
     }
   }
 
@@ -259,11 +335,20 @@ export function VipProtectionPanels() {
     setSyncingGroupId(id)
     try {
       const res = await api.syncIpGroup(id)
-      toast.success(`同步成功，共拉取 ${res.synced_count} 条有效 IP / CIDR`)
+      toast.success(
+        t(
+          `Synced ${res.synced_count} valid IP/CIDR entries`,
+          `同步成功，共拉取 ${res.synced_count} 条有效 IP / CIDR`
+        )
+      )
       const list = await api.getIpGroups()
       setIpGroups(list.groups || [])
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '拉取同步失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to sync IP feed', '拉取同步失败')
+      )
     } finally {
       setSyncingGroupId(null)
     }
@@ -275,9 +360,15 @@ export function VipProtectionPanels() {
     try {
       const res = await api.updateErrorPages(errorPages)
       setErrorPages(res.error_pages)
-      toast.success('自定义拦截与提示页面模板已保存')
+      toast.success(
+        t('Custom error pages saved', '自定义拦截与提示页面模板已保存')
+      )
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to save error pages', '保存失败')
+      )
     } finally {
       setSavingPages(false)
     }
@@ -291,10 +382,13 @@ export function VipProtectionPanels() {
           <div>
             <CardTitle className='flex items-center gap-2 text-base'>
               <BellRing className='size-4 text-muted-foreground' />
-              实时告警通知与 Syslog 推送
+              {t('Alert Channels & Syslog', '实时告警通知与 Syslog 推送')}
             </CardTitle>
             <CardDescription>
-              支持钉钉、飞书、企业微信、通用 Webhook 及 RFC 5424 Syslog UDP 实时告警推送与防风暴冷却
+              {t(
+                'Send real-time alerts via DingTalk, Feishu, WeCom, generic webhooks, or RFC 5424 Syslog (UDP) with storm cooldown',
+                '支持钉钉、飞书、企业微信、通用 Webhook 及 RFC 5424 Syslog UDP 实时告警推送与防风暴冷却'
+              )}
             </CardDescription>
           </div>
           <Switch
@@ -305,7 +399,7 @@ export function VipProtectionPanels() {
         <CardContent className='space-y-4'>
           <div className='grid gap-3 sm:grid-cols-2 lg:grid-cols-5'>
             <label className='flex items-center justify-between rounded-lg border px-3 py-2 text-xs'>
-              <span>高危攻击拦截</span>
+              <span>{t('High-Risk Attacks', '高危攻击拦截')}</span>
               <Switch
                 checked={alerts.on_high_attack}
                 onCheckedChange={(v) =>
@@ -314,21 +408,21 @@ export function VipProtectionPanels() {
               />
             </label>
             <label className='flex items-center justify-between rounded-lg border px-3 py-2 text-xs'>
-              <span>网页防篡改告警</span>
+              <span>{t('Anti-Tamper Alerts', '网页防篡改告警')}</span>
               <Switch
                 checked={alerts.on_tamper}
                 onCheckedChange={(v) => setAlerts({ ...alerts, on_tamper: v })}
               />
             </label>
             <label className='flex items-center justify-between rounded-lg border px-3 py-2 text-xs'>
-              <span>CC 频率封禁</span>
+              <span>{t('Rate Limit Bans', 'CC 频率封禁')}</span>
               <Switch
                 checked={alerts.on_cc_ban}
                 onCheckedChange={(v) => setAlerts({ ...alerts, on_cc_ban: v })}
               />
             </label>
             <label className='flex items-center justify-between rounded-lg border px-3 py-2 text-xs'>
-              <span>蜜罐陷阱命中</span>
+              <span>{t('Honeypot Hits', '蜜罐陷阱命中')}</span>
               <Switch
                 checked={alerts.on_honeypot}
                 onCheckedChange={(v) =>
@@ -337,7 +431,9 @@ export function VipProtectionPanels() {
               />
             </label>
             <div className='flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs'>
-              <span className='shrink-0 text-muted-foreground'>冷却(秒)</span>
+              <span className='shrink-0 text-muted-foreground'>
+                {t('Cooldown (s)', '冷却(秒)')}
+              </span>
               <Input
                 type='number'
                 min={5}
@@ -364,17 +460,23 @@ export function VipProtectionPanels() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value='dingtalk'>钉钉机器人</SelectItem>
-                <SelectItem value='feishu'>飞书机器人</SelectItem>
-                <SelectItem value='wecom'>企业微信</SelectItem>
-                <SelectItem value='webhook'>通用 Webhook</SelectItem>
+                <SelectItem value='dingtalk'>
+                  {t('DingTalk', '钉钉机器人')}
+                </SelectItem>
+                <SelectItem value='feishu'>
+                  {t('Feishu', '飞书机器人')}
+                </SelectItem>
+                <SelectItem value='wecom'>{t('WeCom', '企业微信')}</SelectItem>
+                <SelectItem value='webhook'>
+                  {t('Webhook', '通用 Webhook')}
+                </SelectItem>
                 <SelectItem value='syslog'>Syslog (UDP)</SelectItem>
               </SelectContent>
             </Select>
             <Input
               value={newCh.name}
               onChange={(e) => setNewCh({ ...newCh, name: e.target.value })}
-              placeholder='通道名称'
+              placeholder={t('Channel name', '通道名称')}
               className='h-8 text-xs sm:col-span-2'
             />
             <Input
@@ -382,7 +484,10 @@ export function VipProtectionPanels() {
               onChange={(e) => setNewCh({ ...newCh, endpoint: e.target.value })}
               placeholder={
                 newCh.kind === 'syslog'
-                  ? 'Syslog 地址，如 10.0.0.5:514'
+                  ? t(
+                      'Syslog address, e.g. 10.0.0.5:514',
+                      'Syslog 地址，如 10.0.0.5:514'
+                    )
                   : 'Webhook URL (https://...)'
               }
               className='h-8 font-mono text-xs sm:col-span-4'
@@ -390,7 +495,10 @@ export function VipProtectionPanels() {
             <Input
               value={newCh.secret}
               onChange={(e) => setNewCh({ ...newCh, secret: e.target.value })}
-              placeholder='加签密钥 / Bearer Token（可选）'
+              placeholder={t(
+                'Signing secret / Bearer token (optional)',
+                '加签密钥 / Bearer Token（可选）'
+              )}
               className='h-8 font-mono text-xs sm:col-span-2'
             />
             <Button
@@ -400,7 +508,7 @@ export function VipProtectionPanels() {
               onClick={handleAddChannel}
             >
               <Plus className='size-3.5' />
-              添加通道
+              {t('Add Channel', '添加通道')}
             </Button>
           </div>
 
@@ -424,9 +532,7 @@ export function VipProtectionPanels() {
                         handleSaveAlerts(next)
                       }}
                     />
-                    <Badge variant='outline'>
-                      {CHANNEL_KIND_LABEL[ch.kind] || ch.kind}
-                    </Badge>
+                    <Badge variant='outline'>{getChannelLabel(ch.kind)}</Badge>
                     <span className='font-medium'>{ch.name}</span>
                     <span className='max-w-md truncate font-mono text-muted-foreground'>
                       {ch.endpoint}
@@ -442,7 +548,9 @@ export function VipProtectionPanels() {
                       onClick={() => handleTestChannel(ch)}
                     >
                       <Send className='size-3' />
-                      {testingChId === ch.id ? '发送中...' : '发送测试'}
+                      {testingChId === ch.id
+                        ? t('Sending...', '发送中...')
+                        : t('Send Test', '发送测试')}
                     </Button>
                     <Button
                       type='button'
@@ -472,7 +580,9 @@ export function VipProtectionPanels() {
             disabled={savingAlerts}
             onClick={() => handleSaveAlerts(alerts)}
           >
-            {savingAlerts ? '保存中...' : '保存告警策略'}
+            {savingAlerts
+              ? t('Saving...', '保存中...')
+              : t('Save Alert Policy', '保存告警策略')}
           </Button>
         </CardFooter>
       </Card>
@@ -482,10 +592,16 @@ export function VipProtectionPanels() {
         <CardHeader>
           <CardTitle className='flex items-center gap-2 text-base'>
             <Fingerprint className='size-4 text-muted-foreground' />
-            恶意 JA4 指纹库（共 {ja4Rules.length} 条）
+            {t(
+              `JA4 Fingerprint Denylist (${ja4Rules.length})`,
+              `恶意 JA4 指纹库（共 ${ja4Rules.length} 条）`
+            )}
           </CardTitle>
           <CardDescription>
-            在 TLS 握手层基于 JA4 指纹识别 C2 框架、扫描器与恶意爬虫，支持在线增删改与动作定制
+            {t(
+              'Detect C2 frameworks, scanners, and malicious bots at the TLS handshake layer using JA4 fingerprints',
+              '在 TLS 握手层基于 JA4 指纹识别 C2 框架、扫描器与恶意爬虫，支持在线增删改与动作定制'
+            )}
           </CardDescription>
         </CardHeader>
         <CardContent className='space-y-4'>
@@ -493,13 +609,19 @@ export function VipProtectionPanels() {
             <Input
               value={newJa4.ja4}
               onChange={(e) => setNewJa4({ ...newJa4, ja4: e.target.value })}
-              placeholder='JA4 指纹或前缀，如 t13d190900_9dc949149365_...'
+              placeholder={t(
+                'JA4 fingerprint or prefix, e.g. t13d190900_9dc949149365_...',
+                'JA4 指纹或前缀，如 t13d190900_9dc949149365_...'
+              )}
               className='h-8 font-mono text-xs sm:col-span-5'
             />
             <Input
               value={newJa4.label}
               onChange={(e) => setNewJa4({ ...newJa4, label: e.target.value })}
-              placeholder='指纹说明（如 Sliver / 自定义爬虫）'
+              placeholder={t(
+                'Description (e.g. Sliver / custom scraper)',
+                '指纹说明（如 Sliver / 自定义爬虫）'
+              )}
               className='h-8 text-xs sm:col-span-3'
             />
             <Select
@@ -515,10 +637,16 @@ export function VipProtectionPanels() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value='block'>硬阻断</SelectItem>
-                <SelectItem value='challenge'>人机验证</SelectItem>
-                <SelectItem value='deceive'>反AI欺骗</SelectItem>
-                <SelectItem value='monitor'>仅观察</SelectItem>
+                <SelectItem value='block'>{t('Block', '硬阻断')}</SelectItem>
+                <SelectItem value='challenge'>
+                  {t('CAPTCHA', '人机验证')}
+                </SelectItem>
+                <SelectItem value='deceive'>
+                  {t('Deceive', '反AI欺骗')}
+                </SelectItem>
+                <SelectItem value='monitor'>
+                  {t('Monitor', '仅观察')}
+                </SelectItem>
               </SelectContent>
             </Select>
             <Button
@@ -528,7 +656,7 @@ export function VipProtectionPanels() {
               onClick={handleAddJa4}
             >
               <Plus className='size-3.5' />
-              添加指纹
+              {t('Add Rule', '添加指纹')}
             </Button>
           </div>
 
@@ -536,11 +664,15 @@ export function VipProtectionPanels() {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead className='w-16 ps-4'>启用</TableHead>
-                  <TableHead>JA4 指纹</TableHead>
-                  <TableHead>说明</TableHead>
-                  <TableHead>动作</TableHead>
-                  <TableHead className='pe-4 text-right'>操作</TableHead>
+                  <TableHead className='w-16 ps-4'>
+                    {t('Enabled', '启用')}
+                  </TableHead>
+                  <TableHead>{t('JA4 Fingerprint', 'JA4 指纹')}</TableHead>
+                  <TableHead>{t('Description', '说明')}</TableHead>
+                  <TableHead>{t('Action', '动作')}</TableHead>
+                  <TableHead className='pe-4 text-right'>
+                    {t('Actions', '操作')}
+                  </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -559,7 +691,12 @@ export function VipProtectionPanels() {
                               x.id === r.id ? { ...x, enabled: v } : x
                             )
                           )
-                          toast.success(`指纹规则已${v ? '启用' : '停用'}`)
+                          toast.success(
+                            t(
+                              `JA4 rule ${v ? 'enabled' : 'disabled'}`,
+                              `指纹规则已${v ? '启用' : '停用'}`
+                            )
+                          )
                         }}
                       />
                     </TableCell>
@@ -583,7 +720,9 @@ export function VipProtectionPanels() {
                           setJa4Rules((prev) =>
                             prev.filter((x) => x.id !== r.id)
                           )
-                          toast.success('已删除 JA4 指纹规则')
+                          toast.success(
+                            t('JA4 fingerprint rule deleted', '已删除 JA4 指纹规则')
+                          )
                         }}
                       >
                         <Trash2 className='size-3.5' />
@@ -602,10 +741,16 @@ export function VipProtectionPanels() {
         <CardHeader>
           <CardTitle className='flex items-center gap-2 text-base'>
             <Globe2 className='size-4 text-muted-foreground' />
-            IP 情报组与远程订阅（共 {ipGroups.length} 个组）
+            {t(
+              `IP Intelligence Feeds (${ipGroups.length})`,
+              `IP 情报组与远程订阅（共 ${ipGroups.length} 个组）`
+            )}
           </CardTitle>
           <CardDescription>
-            批量管理威胁情报黑名单或办公网/爬虫白名单，支持配置远程纯文本 IP/CIDR 订阅链接一键拉取同步
+            {t(
+              'Manage bulk threat denylists or office/crawler allowlists with one-click sync from remote plain-text IP/CIDR URLs',
+              '批量管理威胁情报黑名单或办公网/爬虫白名单，支持配置远程纯文本 IP/CIDR 订阅链接一键拉取同步'
+            )}
           </CardDescription>
         </CardHeader>
         <CardContent className='space-y-4'>
@@ -616,7 +761,10 @@ export function VipProtectionPanels() {
                 onChange={(e) =>
                   setNewGroup({ ...newGroup, name: e.target.value })
                 }
-                placeholder='IP 组名称（如 恶意扫描 IP 情报）'
+                placeholder={t(
+                  'Group name (e.g. Malicious Scanner Feed)',
+                  'IP 组名称（如 恶意扫描 IP 情报）'
+                )}
                 className='h-8 text-xs sm:col-span-3'
               />
               <Select
@@ -632,8 +780,12 @@ export function VipProtectionPanels() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value='deny'>黑名单组 (拦截)</SelectItem>
-                  <SelectItem value='allow'>白名单组 (放行)</SelectItem>
+                  <SelectItem value='deny'>
+                    {t('Denylist (Block)', '黑名单组 (拦截)')}
+                  </SelectItem>
+                  <SelectItem value='allow'>
+                    {t('Allowlist (Bypass)', '白名单组 (放行)')}
+                  </SelectItem>
                 </SelectContent>
               </Select>
               <Input
@@ -641,7 +793,10 @@ export function VipProtectionPanels() {
                 onChange={(e) =>
                   setNewGroup({ ...newGroup, source_url: e.target.value })
                 }
-                placeholder='可选：远程 IP 列表订阅 URL（每行一个 IP/CIDR）'
+                placeholder={t(
+                  'Optional: remote IP feed URL (one IP/CIDR per line)',
+                  '可选：远程 IP 列表订阅 URL（每行一个 IP/CIDR）'
+                )}
                 className='h-8 font-mono text-xs sm:col-span-5'
               />
               <Button
@@ -651,7 +806,7 @@ export function VipProtectionPanels() {
                 onClick={handleAddIpGroup}
               >
                 <Plus className='size-3.5' />
-                添加 IP 组
+                {t('Add Group', '添加 IP 组')}
               </Button>
             </div>
             <Textarea
@@ -660,7 +815,10 @@ export function VipProtectionPanels() {
               onChange={(e) =>
                 setNewGroup({ ...newGroup, cidrs_text: e.target.value })
               }
-              placeholder='可选：直接粘贴多条 IP 或 CIDR（换行或逗号分隔），如 203.0.113.0/24, 198.51.100.10'
+              placeholder={t(
+                'Optional: paste IPs or CIDRs (newline or comma separated), e.g. 203.0.113.0/24, 198.51.100.10',
+                '可选：直接粘贴多条 IP 或 CIDR（换行或逗号分隔），如 203.0.113.0/24, 198.51.100.10'
+              )}
               className='font-mono text-xs'
             />
           </div>
@@ -680,16 +838,23 @@ export function VipProtectionPanels() {
                           g.list_type === 'deny' ? 'destructive' : 'secondary'
                         }
                       >
-                        {g.list_type === 'deny' ? '黑名单' : '白名单'} ·{' '}
-                        {g.cidrs.length} 条
+                        {g.list_type === 'deny'
+                          ? t('Denylist', '黑名单')
+                          : t('Allowlist', '白名单')}{' '}
+                        ·{' '}
+                        {t(
+                          `${g.cidrs.length} ${g.cidrs.length === 1 ? 'entry' : 'entries'}`,
+                          `${g.cidrs.length} 条`
+                        )}
                       </Badge>
                       <span className='text-[11px] text-muted-foreground'>
-                        更新于 {formatDateTimeFull(g.updated_at)}
+                        {t('Updated', '更新于')}{' '}
+                        {formatDateTimeFull(g.updated_at)}
                       </span>
                     </div>
                     {g.source_url && (
                       <div className='truncate font-mono text-[11px] text-muted-foreground'>
-                        订阅源：{g.source_url}
+                        {t('Feed URL:', '订阅源：')} {g.source_url}
                       </div>
                     )}
                   </div>
@@ -706,7 +871,7 @@ export function VipProtectionPanels() {
                         <RefreshCw
                           className={`size-3 ${syncingGroupId === g.id ? 'animate-spin' : ''}`}
                         />
-                        同步订阅
+                        {t('Sync Feed', '同步订阅')}
                       </Button>
                     )}
                     <Button
@@ -717,7 +882,12 @@ export function VipProtectionPanels() {
                       onClick={async () => {
                         await api.deleteIpGroup(g.id)
                         setIpGroups((prev) => prev.filter((x) => x.id !== g.id))
-                        toast.success(`已删除 IP 组「${g.name}」`)
+                        toast.success(
+                          t(
+                            `IP group "${g.name}" deleted`,
+                            `已删除 IP 组「${g.name}」`
+                          )
+                        )
                       }}
                     >
                       <Trash2 className='size-3.5' />
@@ -735,18 +905,27 @@ export function VipProtectionPanels() {
         <CardHeader>
           <CardTitle className='flex items-center gap-2 text-base'>
             <Code2 className='size-4 text-muted-foreground' />
-            自定义拦截与提示页面 HTML（去品牌白标）
+            {t('Custom Error Pages', '自定义拦截与提示页面 HTML（去品牌白标）')}
           </CardTitle>
           <CardDescription>
-            为各防护场景定制专属 HTML 页面（留空则使用内置页面），支持占位符{' '}
-            <code>{'{{site_name}}'}</code>、<code>{'{{request_id}}'}</code>、
-            <code>{'{{reason}}'}</code>、<code>{'{{client_ip}}'}</code>、
+            {t(
+              'Customize HTML responses for each security gate (leave blank to use built-in pages). Supported placeholders: ',
+              '为各防护场景定制专属 HTML 页面（留空则使用内置页面），支持占位符 '
+            )}
+            <code>{'{{site_name}}'}</code>
+            {t(', ', '、')}
+            <code>{'{{request_id}}'}</code>
+            {t(', ', '、')}
+            <code>{'{{reason}}'}</code>
+            {t(', ', '、')}
+            <code>{'{{client_ip}}'}</code>
+            {t(', ', '、')}
             <code>{'{{accent_color}}'}</code>
           </CardDescription>
         </CardHeader>
         <CardContent className='space-y-4'>
           <div className='flex items-center gap-3'>
-            <Label className='text-xs'>品牌强调色</Label>
+            <Label className='text-xs'>{t('Accent Color', '品牌强调色')}</Label>
             <Input
               type='color'
               value={errorPages.accent_color || '#ea580c'}
@@ -768,68 +947,82 @@ export function VipProtectionPanels() {
             <TabsList className='flex flex-wrap'>
               {PAGE_SCENES.map((s) => (
                 <TabsTrigger key={s.key} value={s.key} className='text-xs'>
-                  {s.label} ({s.code})
+                  {t(s.labelEn, s.labelZh)} ({s.code})
                 </TabsTrigger>
               ))}
             </TabsList>
 
-            {PAGE_SCENES.map((s) => (
-              <TabsContent key={s.key} value={s.key} className='space-y-2'>
-                <div className='flex items-center justify-between'>
-                  <span className='text-xs text-muted-foreground'>
-                    {s.label}（HTTP {s.code}）自定义 HTML
-                  </span>
-                  <div className='flex items-center gap-2'>
-                    <Button
-                      type='button'
-                      variant='outline'
-                      size='sm'
-                      className='h-7 text-xs'
-                      onClick={() =>
-                        setErrorPages({
-                          ...errorPages,
-                          [s.key]: `<!doctype html>\n<html lang="zh-CN">\n<head><meta charset="utf-8"><title>${s.label} · {{site_name}}</title></head>\n<body style="font-family:system-ui;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#f6f7f9">\n  <div style="background:#fff;border:1px solid #e4e4e7;border-radius:12px;padding:32px;max-width:460px;text-align:center">\n    <h1 style="color:{{accent_color}};margin-top:0">${s.label} (${s.code})</h1>\n    <p style="color:#52525b">访问 {{site_name}} 的请求已被安全策略处理。</p>\n    <p style="font-size:12px;color:#a1a1aa">事件编号: {{request_id}} · IP: {{client_ip}}</p>\n  </div>\n</body>\n</html>`,
-                        })
-                      }
-                    >
-                      填入示例模板
-                    </Button>
-                    <Button
-                      type='button'
-                      variant='outline'
-                      size='sm'
-                      className='h-7 gap-1 text-xs'
-                      disabled={!errorPages[s.key]?.trim()}
-                      onClick={() =>
-                        setPreviewHtml(
-                          errorPages[s.key]
-                            .replace(/\{\{site_name\}\}/g, 'demo.example.com')
-                            .replace(/\{\{request_id\}\}/g, 'req-preview-8842')
-                            .replace(/\{\{reason\}\}/g, 'SQLI-AST-BLOCK')
-                            .replace(/\{\{client_ip\}\}/g, '203.0.113.42')
-                            .replace(
-                              /\{\{accent_color\}\}/g,
-                              errorPages.accent_color || '#ea580c'
-                            )
-                        )
-                      }
-                    >
-                      <Eye className='size-3' />
-                      预览
-                    </Button>
+            {PAGE_SCENES.map((s) => {
+              const sceneLabel = t(s.labelEn, s.labelZh)
+              return (
+                <TabsContent key={s.key} value={s.key} className='space-y-2'>
+                  <div className='flex items-center justify-between'>
+                    <span className='text-xs text-muted-foreground'>
+                      {t(
+                        `${s.labelEn} (HTTP ${s.code}) Custom HTML`,
+                        `${s.labelZh}（HTTP ${s.code}）自定义 HTML`
+                      )}
+                    </span>
+                    <div className='flex items-center gap-2'>
+                      <Button
+                        type='button'
+                        variant='outline'
+                        size='sm'
+                        className='h-7 text-xs'
+                        onClick={() =>
+                          setErrorPages({
+                            ...errorPages,
+                            [s.key]: isZh
+                              ? `<!doctype html>\n<html lang="zh-CN">\n<head><meta charset="utf-8"><title>${sceneLabel} · {{site_name}}</title></head>\n<body style="font-family:system-ui;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#f6f7f9">\n  <div style="background:#fff;border:1px solid #e4e4e7;border-radius:12px;padding:32px;max-width:460px;text-align:center">\n    <h1 style="color:{{accent_color}};margin-top:0">${sceneLabel} (${s.code})</h1>\n    <p style="color:#52525b">访问 {{site_name}} 的请求已被安全策略处理。</p>\n    <p style="font-size:12px;color:#a1a1aa">事件编号: {{request_id}} · IP: {{client_ip}}</p>\n  </div>\n</body>\n</html>`
+                              : `<!doctype html>\n<html lang="en">\n<head><meta charset="utf-8"><title>${sceneLabel} · {{site_name}}</title></head>\n<body style="font-family:system-ui;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#f6f7f9">\n  <div style="background:#fff;border:1px solid #e4e4e7;border-radius:12px;padding:32px;max-width:460px;text-align:center">\n    <h1 style="color:{{accent_color}};margin-top:0">${sceneLabel} (${s.code})</h1>\n    <p style="color:#52525b">Your request to {{site_name}} was handled by the security policy.</p>\n    <p style="font-size:12px;color:#a1a1aa">Request ID: {{request_id}} · IP: {{client_ip}}</p>\n  </div>\n</body>\n</html>`,
+                          })
+                        }
+                      >
+                        {t('Insert Template', '填入示例模板')}
+                      </Button>
+                      <Button
+                        type='button'
+                        variant='outline'
+                        size='sm'
+                        className='h-7 gap-1 text-xs'
+                        disabled={!errorPages[s.key]?.trim()}
+                        onClick={() =>
+                          setPreviewHtml(
+                            errorPages[s.key]
+                              .replace(/\{\{site_name\}\}/g, 'demo.example.com')
+                              .replace(
+                                /\{\{request_id\}\}/g,
+                                'req-preview-8842'
+                              )
+                              .replace(/\{\{reason\}\}/g, 'SQLI-AST-BLOCK')
+                              .replace(/\{\{client_ip\}\}/g, '203.0.113.42')
+                              .replace(
+                                /\{\{accent_color\}\}/g,
+                                errorPages.accent_color || '#ea580c'
+                              )
+                          )
+                        }
+                      >
+                        <Eye className='size-3' />
+                        {t('Preview', '预览')}
+                      </Button>
+                    </div>
                   </div>
-                </div>
-                <Textarea
-                  rows={8}
-                  value={errorPages[s.key]}
-                  onChange={(e) =>
-                    setErrorPages({ ...errorPages, [s.key]: e.target.value })
-                  }
-                  placeholder='留空则使用内置页面；填入完整 HTML 即可替换对应拦截/提示页'
-                  className='font-mono text-xs'
-                />
-              </TabsContent>
-            ))}
+                  <Textarea
+                    rows={8}
+                    value={errorPages[s.key]}
+                    onChange={(e) =>
+                      setErrorPages({ ...errorPages, [s.key]: e.target.value })
+                    }
+                    placeholder={t(
+                      'Leave blank to use the built-in page; enter full HTML to customize this response',
+                      '留空则使用内置页面；填入完整 HTML 即可替换对应拦截/提示页'
+                    )}
+                    className='font-mono text-xs'
+                  />
+                </TabsContent>
+              )
+            })}
           </Tabs>
         </CardContent>
         <CardFooter className='justify-end border-t pt-4'>
@@ -838,7 +1031,9 @@ export function VipProtectionPanels() {
             disabled={savingPages}
             onClick={handleSaveErrorPages}
           >
-            {savingPages ? '保存中...' : '保存页面模板'}
+            {savingPages
+              ? t('Saving...', '保存中...')
+              : t('Save Templates', '保存页面模板')}
           </Button>
         </CardFooter>
       </Card>
@@ -849,7 +1044,9 @@ export function VipProtectionPanels() {
       >
         <DialogContent className='sm:max-w-3xl'>
           <DialogHeader>
-            <DialogTitle>自定义页面实时预览</DialogTitle>
+            <DialogTitle>
+              {t('Custom Error Page Preview', '自定义页面实时预览')}
+            </DialogTitle>
           </DialogHeader>
           {previewHtml && (
             <iframe

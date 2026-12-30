@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import type { ApiTokenItem, ConsoleSecurityConfig } from '@/types/api'
 import { api } from '@/lib/api'
 import { formatDateTimeFull } from '@/lib/format'
+import { useI18n } from '@/lib/i18n'
 import { useWafStore } from '@/stores/waf-store'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -28,6 +29,7 @@ import {
 import { CopyButton } from '@/components/copy-button'
 
 export function VipConsolePanels() {
+  const { t } = useI18n()
   const checkAuth = useWafStore((s) => s.checkAuth)
   const [tokens, setTokens] = useState<ApiTokenItem[]>([])
   const [newTokenName, setNewTokenName] = useState('')
@@ -71,10 +73,19 @@ export function VipConsolePanels() {
       const res = await api.createApiToken(newTokenName.trim() || 'API Token')
       setCreatedPlainToken(res.token)
       setNewTokenName('')
-      toast.success('已生成新的 API Token，请及时复制保存')
+      toast.success(
+        t(
+          'API token created. Copy and store it now.',
+          '已生成新的 API Token，请及时复制保存'
+        )
+      )
       await loadAll()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '生成 Token 失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to create token', '生成 Token 失败')
+      )
     } finally {
       setCreatingTok(false)
     }
@@ -84,9 +95,13 @@ export function VipConsolePanels() {
     try {
       await api.deleteApiToken(id)
       setTokens((prev) => prev.filter((t) => t.id !== id))
-      toast.success('API Token 已吊销')
+      toast.success(t('API token revoked', 'API Token 已吊销'))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '吊销失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to revoke token', '吊销失败')
+      )
     }
   }
 
@@ -101,9 +116,18 @@ export function VipConsolePanels() {
       const res = await api.updateConsoleSecurity({ ...sec, allow_ips })
       setSec(res.console_security)
       await checkAuth()
-      toast.success('控制台安全策略与品牌样式已保存')
+      toast.success(
+        t(
+          'Console security policy and branding saved',
+          '控制台安全策略与品牌样式已保存'
+        )
+      )
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to save settings', '保存失败')
+      )
     } finally {
       setSavingSec(false)
     }
@@ -116,11 +140,14 @@ export function VipConsolePanels() {
         <CardHeader>
           <CardTitle className='flex items-center gap-2 text-base'>
             <KeyRound className='size-4 text-muted-foreground' />
-            控制台 API Token（OpenAPI / CI 自动化集成）
+            {t('API Tokens', '控制台 API Token（OpenAPI / CI 自动化集成）')}
           </CardTitle>
           <CardDescription>
-            通过请求头 <code>Authorization: Bearer &lt;token&gt;</code> 或{' '}
-            <code>X-NanoWAF-Token</code> 免 Cookie 调用全部管理 API
+            {t('Authenticate management API requests without cookies using ', '通过请求头 ')}
+            <code>Authorization: Bearer &lt;token&gt;</code>
+            {t(' or ', ' 或 ')}
+            <code>X-NanoWAF-Token</code>
+            {t(' headers', ' 免 Cookie 调用全部管理 API')}
           </CardDescription>
         </CardHeader>
         <CardContent className='space-y-4'>
@@ -128,12 +155,17 @@ export function VipConsolePanels() {
             <Input
               value={newTokenName}
               onChange={(e) => setNewTokenName(e.target.value)}
-              placeholder='Token 用途名称，例如 CI/CD 规则同步、SOC 态势对接'
+              placeholder={t(
+                'Token name, e.g. CI/CD rule sync or SOC integration',
+                'Token 用途名称，例如 CI/CD 规则同步、SOC 态势对接'
+              )}
               className='h-9 max-w-md text-xs'
             />
             <Button type='submit' size='sm' className='h-9' disabled={creatingTok}>
               <Plus className='size-4' />
-              {creatingTok ? '生成中...' : '生成 API Token'}
+              {creatingTok
+                ? t('Creating...', '生成中...')
+                : t('Create Token', '生成 API Token')}
             </Button>
           </form>
 
@@ -141,9 +173,15 @@ export function VipConsolePanels() {
             <div className='space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs'>
               <div className='flex items-center justify-between gap-2'>
                 <span className='font-medium text-amber-700 dark:text-amber-300'>
-                  新 Token 仅明文展示这一次，请立即复制保存：
+                  {t(
+                    'This token will only be shown once. Copy and store it securely:',
+                    '新 Token 仅明文展示这一次，请立即复制保存：'
+                  )}
                 </span>
-                <CopyButton text={createdPlainToken} label='复制 Token' />
+                <CopyButton
+                  text={createdPlainToken}
+                  label={t('Copy Token', '复制 Token')}
+                />
               </div>
               <div className='break-all rounded bg-background/80 px-2.5 py-1.5 font-mono text-xs'>
                 {createdPlainToken}
@@ -155,11 +193,13 @@ export function VipConsolePanels() {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead className='ps-4'>名称</TableHead>
-                  <TableHead>前缀</TableHead>
-                  <TableHead>创建时间</TableHead>
-                  <TableHead>最近使用</TableHead>
-                  <TableHead className='pe-4 text-right'>操作</TableHead>
+                  <TableHead className='ps-4'>{t('Name', '名称')}</TableHead>
+                  <TableHead>{t('Prefix', '前缀')}</TableHead>
+                  <TableHead>{t('Created', '创建时间')}</TableHead>
+                  <TableHead>{t('Last Used', '最近使用')}</TableHead>
+                  <TableHead className='pe-4 text-right'>
+                    {t('Actions', '操作')}
+                  </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -169,27 +209,27 @@ export function VipConsolePanels() {
                       colSpan={5}
                       className='py-8 text-center text-xs text-muted-foreground'
                     >
-                      尚未生成 API Token
+                      {t('No API tokens created yet', '尚未生成 API Token')}
                     </TableCell>
                   </TableRow>
                 ) : (
-                  tokens.map((t) => (
-                    <TableRow key={t.id}>
+                  tokens.map((tok) => (
+                    <TableRow key={tok.id}>
                       <TableCell className='ps-4 font-medium text-xs'>
-                        {t.name}
+                        {tok.name}
                       </TableCell>
                       <TableCell>
                         <Badge variant='outline' className='font-mono text-[11px]'>
-                          {t.prefix}
+                          {tok.prefix}
                         </Badge>
                       </TableCell>
                       <TableCell className='font-mono text-xs text-muted-foreground'>
-                        {formatDateTimeFull(t.created_at)}
+                        {formatDateTimeFull(tok.created_at)}
                       </TableCell>
                       <TableCell className='font-mono text-xs text-muted-foreground'>
-                        {t.last_used_at
-                          ? formatDateTimeFull(t.last_used_at)
-                          : '未使用'}
+                        {tok.last_used_at
+                          ? formatDateTimeFull(tok.last_used_at)
+                          : t('Never', '未使用')}
                       </TableCell>
                       <TableCell className='pe-4 text-right'>
                         <Button
@@ -197,8 +237,8 @@ export function VipConsolePanels() {
                           variant='ghost'
                           size='icon'
                           className='size-7 text-muted-foreground hover:text-destructive'
-                          title='吊销 Token'
-                          onClick={() => handleDeleteToken(t.id)}
+                          title={t('Revoke Token', '吊销 Token')}
+                          onClick={() => handleDeleteToken(tok.id)}
                         >
                           <Trash2 className='size-3.5' />
                         </Button>
@@ -218,16 +258,24 @@ export function VipConsolePanels() {
           <CardHeader>
             <CardTitle className='flex items-center gap-2 text-base'>
               <ShieldCheck className='size-4 text-muted-foreground' />
-              控制台登录安全策略与品牌样式
+              {t(
+                'Console Login Security & Branding',
+                '控制台登录安全策略与品牌样式'
+              )}
             </CardTitle>
             <CardDescription>
-              自定义控制台品牌名称、登录防爆破锁定阈值、会话时长及管理端 IP 访问白名单
+              {t(
+                'Customize console branding, brute-force lockout thresholds, session duration, and admin IP allowlist',
+                '自定义控制台品牌名称、登录防爆破锁定阈值、会话时长及管理端 IP 访问白名单'
+              )}
             </CardDescription>
           </CardHeader>
           <CardContent className='space-y-4'>
             <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-4'>
               <div className='grid gap-1.5'>
-                <Label className='text-xs'>控制台品牌名称</Label>
+                <Label className='text-xs'>
+                  {t('Brand Name', '控制台品牌名称')}
+                </Label>
                 <Input
                   value={sec.brand_name}
                   onChange={(e) =>
@@ -238,7 +286,9 @@ export function VipConsolePanels() {
                 />
               </div>
               <div className='grid gap-1.5'>
-                <Label className='text-xs'>连续失败锁定阈值（次）</Label>
+                <Label className='text-xs'>
+                  {t('Max Failed Logins', '连续失败锁定阈值（次）')}
+                </Label>
                 <Input
                   type='number'
                   min={1}
@@ -254,7 +304,9 @@ export function VipConsolePanels() {
                 />
               </div>
               <div className='grid gap-1.5'>
-                <Label className='text-xs'>账号锁定时长（秒）</Label>
+                <Label className='text-xs'>
+                  {t('Lockout Duration (s)', '账号锁定时长（秒）')}
+                </Label>
                 <Input
                   type='number'
                   min={10}
@@ -269,7 +321,9 @@ export function VipConsolePanels() {
                 />
               </div>
               <div className='grid gap-1.5'>
-                <Label className='text-xs'>登录会话有效期（小时）</Label>
+                <Label className='text-xs'>
+                  {t('Session TTL (hours)', '登录会话有效期（小时）')}
+                </Label>
                 <Input
                   type='number'
                   min={1}
@@ -288,19 +342,27 @@ export function VipConsolePanels() {
 
             <div className='grid gap-1.5'>
               <Label className='text-xs'>
-                控制台访问 IP 白名单（CIDR 逗号分隔，留空不限制；配置时请确保包含本机 127.0.0.1/32）
+                {t(
+                  'Console IP Allowlist (comma-separated CIDRs; leave blank for unrestricted access, include 127.0.0.1/32 when set)',
+                  '控制台访问 IP 白名单（CIDR 逗号分隔，留空不限制；配置时请确保包含本机 127.0.0.1/32）'
+                )}
               </Label>
               <Input
                 value={allowIpsText}
                 onChange={(e) => setAllowIpsText(e.target.value)}
-                placeholder='例如 127.0.0.1/32, 10.0.0.0/8'
+                placeholder={t(
+                  'e.g. 127.0.0.1/32, 10.0.0.0/8',
+                  '例如 127.0.0.1/32, 10.0.0.0/8'
+                )}
                 className='max-w-2xl font-mono text-xs'
               />
             </div>
           </CardContent>
           <CardFooter className='justify-end border-t pt-4'>
             <Button type='submit' size='sm' disabled={savingSec}>
-              {savingSec ? '保存中...' : '保存安全策略'}
+              {savingSec
+                ? t('Saving...', '保存中...')
+                : t('Save Security Policy', '保存安全策略')}
             </Button>
           </CardFooter>
         </Card>

@@ -1,6 +1,7 @@
 import { Link } from '@tanstack/react-router'
 import { ChevronsUpDown, KeyRound, LogOut } from 'lucide-react'
 import { toast } from 'sonner'
+import { useI18n } from '@/lib/i18n'
 import { useWafStore } from '@/stores/waf-store'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import {
@@ -20,6 +21,7 @@ import {
 
 export function NavUser() {
   const { isMobile } = useSidebar()
+  const { t } = useI18n()
   const auth = useWafStore((s) => s.auth)
   const logout = useWafStore((s) => s.logout)
 
@@ -28,7 +30,7 @@ export function NavUser() {
 
   const handleLogout = async () => {
     await logout()
-    toast.info('已退出登录')
+    toast.info(t('Signed out', '已退出登录'))
   }
 
   return (
@@ -48,7 +50,9 @@ export function NavUser() {
               <div className='grid flex-1 text-start text-sm leading-tight'>
                 <span className='truncate font-semibold'>{username}</span>
                 <span className='truncate text-xs text-muted-foreground'>
-                  {auth?.auth_disabled ? '免登录模式' : '系统管理员'}
+                  {auth?.auth_disabled
+                    ? t('No-Auth Mode', '免登录模式')
+                    : t('Administrator', '系统管理员')}
                 </span>
               </div>
               <ChevronsUpDown className='ms-auto size-4' />
@@ -70,7 +74,9 @@ export function NavUser() {
                 <div className='grid flex-1 text-start text-sm leading-tight'>
                   <span className='truncate font-semibold'>{username}</span>
                   <span className='truncate text-xs text-muted-foreground'>
-                    {auth?.auth_disabled ? '免登录模式' : '系统管理员'}
+                    {auth?.auth_disabled
+                      ? t('No-Auth Mode', '免登录模式')
+                      : t('Administrator', '系统管理员')}
                   </span>
                 </div>
               </div>
@@ -79,7 +85,7 @@ export function NavUser() {
             <DropdownMenuItem asChild>
               <Link to='/settings' search={{ tab: 'console' }}>
                 <KeyRound />
-                修改密码
+                {t('Change Password', '修改密码')}
               </Link>
             </DropdownMenuItem>
             {showLogout && (
@@ -87,7 +93,7 @@ export function NavUser() {
                 <DropdownMenuSeparator />
                 <DropdownMenuItem onClick={handleLogout}>
                   <LogOut />
-                  退出登录
+                  {t('Sign Out', '退出登录')}
                 </DropdownMenuItem>
               </>
             )}

@@ -4,6 +4,7 @@ import type {
   AlertConfig,
   ApiTokenItem,
   AuthMeResponse,
+  AutoBanPolicySnapshot,
   CcRule,
   CertsListResponse,
   ConsoleSecurityConfig,
@@ -19,6 +20,7 @@ import type {
   IpFeedGroup,
   IpListEntry,
   Ja4BlacklistEntry,
+  ListenerStatus,
   LureDef,
   ModelSummary,
   PagedEventGroupsResponse,
@@ -35,8 +37,10 @@ import type {
   SslCertConfig,
   SystemSettingsResponse,
   TrapDef,
+  UnifiedBansResponse,
   WaitingRoomSiteStatus,
 } from '@/types/api'
+import { tr } from './i18n'
 
 type UnauthorizedListener = () => void
 let onUnauthorized: UnauthorizedListener | null = null
@@ -93,7 +97,7 @@ async function request<T>(
         ? String((data as { error: unknown }).error)
         : typeof data === 'object' && data !== null && 'message' in data
           ? String((data as { message: unknown }).message)
-          : `请求失败 (${res.status})`
+          : tr(`Request failed (${res.status})`, `请求失败 (${res.status})`)
     throw new ApiError(errMsg, res.status)
   }
 
@@ -139,15 +143,24 @@ export const api = {
       body: JSON.stringify({ mode }),
     }),
 
-  // --- Sites ---
+  // --- Sites & Listeners ---
+  getListeners: () =>
+    request<{
+      proxy_listen: string
+      admin_listen: string
+      listeners: ListenerStatus[]
+    }>('/api/listeners'),
   getSites: () => request<SitesListResponse>('/api/sites'),
   createSite: (site: RouteConfig) =>
-    request<{ ok: boolean; site: RouteConfig }>('/api/sites', {
-      method: 'POST',
-      body: JSON.stringify(site),
-    }),
+    request<{ ok: boolean; site: RouteConfig; listeners?: ListenerStatus[] }>(
+      '/api/sites',
+      {
+        method: 'POST',
+        body: JSON.stringify(site),
+      }
+    ),
   updateSite: (id: string, site: RouteConfig) =>
-    request<{ ok: boolean; site: RouteConfig }>(
+    request<{ ok: boolean; site: RouteConfig; listeners?: ListenerStatus[] }>(
       `/api/sites/${encodeURIComponent(id)}`,
       {
         method: 'PUT',
@@ -256,6 +269,44 @@ export const api = {
   clearAllQuarantines: () =>
     request<{ ok: boolean; cleared_quarantines: number; cleared_cc_bans: number }>(
       '/api/quarantine/clear',
+      { method: 'POST' }
+    ),
+
+  // --- Unified Active IP Bans & Auto-Ban Policy ---
+  getBans: () => request<UnifiedBansResponse>('/api/bans'),
+  updateBanPolicy: (patch: {
+    auto_ban_enabled?: boolean
+    sinkhole_enabled?: boolean
+    sinkhole_duration_secs?: number
+    quarantine_secs?: number
+    exempt_loopback_auto_ban?: boolean
+  }) =>
+    request<{ ok: boolean; policy: AutoBanPolicySnapshot }>('/api/bans/policy', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  unbanEntry: (id: string) =>
+    request<{ ok: boolean; unbanned: boolean; id: string }>(
+      `/api/bans/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+  unbanAndAllow: (payload: {
+    client_ip: string
+    client_id?: string
+    comment?: string
+  }) =>
+    request<{
+      ok: boolean
+      cidr: string
+      released_agent: number
+      released_cc: number
+    }>('/api/bans/unban-and-allow', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  clearAllBans: () =>
+    request<{ ok: boolean; cleared_quarantines: number; cleared_cc_bans: number }>(
+      '/api/bans/clear',
       { method: 'POST' }
     ),
 
@@ -468,7 +519,7 @@ export const api = {
   getSystemSettings: () =>
     request<SystemSettingsResponse>('/api/system/settings'),
   updateSystemSettings: (patch: Record<string, unknown>) =>
-    request<{ ok: boolean }>('/api/system/settings', {
+    request<{ ok: boolean; listeners?: ListenerStatus[] }>('/api/system/settings', {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),

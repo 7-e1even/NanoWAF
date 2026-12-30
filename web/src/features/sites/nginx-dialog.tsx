@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api } from '@/lib/api'
+import { tr, useI18n } from '@/lib/i18n'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -19,6 +20,7 @@ interface NginxDialogProps {
 }
 
 export function NginxDialog({ siteId, siteName, onClose }: NginxDialogProps) {
+  const { t } = useI18n()
   const [snippet, setSnippet] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -30,7 +32,13 @@ export function NginxDialog({ siteId, siteName, onClose }: NginxDialogProps) {
     api
       .getSiteNginx(siteId)
       .then((res) => setSnippet(res.snippet))
-      .catch((err) => setError(err instanceof Error ? err.message : '获取失败'))
+      .catch((err) =>
+        setError(
+          err instanceof Error
+            ? err.message
+            : tr('Failed to load Nginx config', '获取失败')
+        )
+      )
       .finally(() => setLoading(false))
   }, [siteId])
 
@@ -38,9 +46,14 @@ export function NginxDialog({ siteId, siteName, onClose }: NginxDialogProps) {
     <Dialog open={Boolean(siteId)} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className='sm:max-w-2xl'>
         <DialogHeader>
-          <DialogTitle>Nginx 接入配置 · {siteName}</DialogTitle>
+          <DialogTitle>
+            {t('Nginx Integration', 'Nginx 接入配置')} · {siteName}
+          </DialogTitle>
           <DialogDescription>
-            将下方配置段加入现有 Nginx 中以转发流量至 NanoWAF
+            {t(
+              'Add the snippet below to your existing Nginx configuration to proxy traffic through NanoWAF',
+              '将下方配置段加入现有 Nginx 中以转发流量至 NanoWAF'
+            )}
           </DialogDescription>
         </DialogHeader>
 
@@ -58,18 +71,21 @@ export function NginxDialog({ siteId, siteName, onClose }: NginxDialogProps) {
 
         <DialogFooter className='sm:justify-between'>
           <span className='self-center text-xs text-muted-foreground'>
-            请确保 Nginx 节点 IP 已加入「源 IP 与代理」可信列表
+            {t(
+              'Ensure your Nginx node IP is added to the Trusted Proxies list in Proxy & Client IP settings',
+              '请确保 Nginx 节点 IP 已加入「源 IP 与代理」可信列表'
+            )}
           </span>
           <div className='flex items-center gap-2'>
             {snippet && (
               <CopyButton
                 text={snippet}
-                label='复制配置'
-                toastMessage='Nginx 配置已复制'
+                label={t('Copy Config', '复制配置')}
+                toastMessage={t('Nginx config copied', 'Nginx 配置已复制')}
               />
             )}
             <Button variant='outline' size='sm' onClick={onClose}>
-              关闭
+              {t('Close', '关闭')}
             </Button>
           </div>
         </DialogFooter>

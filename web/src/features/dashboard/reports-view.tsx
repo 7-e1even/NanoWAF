@@ -10,6 +10,7 @@ import { toast } from 'sonner'
 import type { SavedReport } from '@/types/api'
 import { api } from '@/lib/api'
 import { formatDateTimeFull, formatNumber } from '@/lib/format'
+import { tr, useI18n } from '@/lib/i18n'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -38,6 +39,7 @@ import {
 import { ConfirmDialog } from '@/components/confirm-dialog'
 
 export function ReportsView({ siteNames }: { siteNames: string[] }) {
+  const { t } = useI18n()
   const [reports, setReports] = useState<SavedReport[]>([])
   const [name, setName] = useState('')
   const [siteFilter, setSiteFilter] = useState('__all__')
@@ -51,7 +53,11 @@ export function ReportsView({ siteNames }: { siteNames: string[] }) {
       const res = await api.getReports()
       setReports(res.reports || [])
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载防护报告列表失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : tr('Failed to load reports', '加载防护报告列表失败')
+      )
     }
   }, [])
 
@@ -68,11 +74,20 @@ export function ReportsView({ siteNames }: { siteNames: string[] }) {
         site_filter: siteFilter === '__all__' ? null : siteFilter,
         window_mins: Number(windowMins) || 1440,
       })
-      toast.success(`已生成防护报告「${res.report.name}」`)
+      toast.success(
+        t(
+          `Generated report "${res.report.name}"`,
+          `已生成防护报告「${res.report.name}」`
+        )
+      )
       setName('')
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '生成报告失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to generate report', '生成报告失败')
+      )
     } finally {
       setGenerating(false)
     }
@@ -83,11 +98,20 @@ export function ReportsView({ siteNames }: { siteNames: string[] }) {
     setDeleting(true)
     try {
       await api.deleteReport(deleteTarget.id)
-      toast.success(`已删除报告「${deleteTarget.name}」`)
+      toast.success(
+        t(
+          `Deleted report "${deleteTarget.name}"`,
+          `已删除报告「${deleteTarget.name}」`
+        )
+      )
       setDeleteTarget(null)
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to delete report', '删除失败')
+      )
     } finally {
       setDeleting(false)
     }
@@ -97,9 +121,14 @@ export function ReportsView({ siteNames }: { siteNames: string[] }) {
     <div className='space-y-5'>
       <Card className='rounded-xl border-border/70 shadow-2xs'>
         <CardHeader className='pb-3'>
-          <CardTitle className='text-sm font-semibold'>生成安全防护报告</CardTitle>
+          <CardTitle className='text-sm font-semibold'>
+            {t('Generate Security Report', '生成安全防护报告')}
+          </CardTitle>
           <CardDescription className='text-xs'>
-            一键归档流量总览、七维安全态势、Top 攻击来源与受攻击页面，支持导出可打印 HTML（直接另存 PDF）、Markdown 与 JSON
+            {t(
+              'Archive traffic overview, 7-dimension security posture, top attack sources, and targeted paths. Export as printable HTML (save as PDF), Markdown, or JSON.',
+              '一键归档流量总览、七维安全态势、Top 攻击来源与受攻击页面，支持导出可打印 HTML（直接另存 PDF）、Markdown 与 JSON'
+            )}
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -110,7 +139,10 @@ export function ReportsView({ siteNames }: { siteNames: string[] }) {
             <Input
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder='报告名称（留空自动按时间命名，如 2026-Q4 安全周报）'
+              placeholder={t(
+                'Report name (optional, auto-timestamped e.g. 2026-Q4 Weekly Report)',
+                '报告名称（留空自动按时间命名，如 2026-Q4 安全周报）'
+              )}
               className='h-9 min-w-[240px] flex-1 text-xs'
             />
             <Select value={siteFilter} onValueChange={setSiteFilter}>
@@ -118,7 +150,9 @@ export function ReportsView({ siteNames }: { siteNames: string[] }) {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value='__all__'>全部防护应用</SelectItem>
+                <SelectItem value='__all__'>
+                  {t('All Sites', '全部防护应用')}
+                </SelectItem>
                 {siteNames.map((s) => (
                   <SelectItem key={s} value={s}>
                     {s}
@@ -127,18 +161,26 @@ export function ReportsView({ siteNames }: { siteNames: string[] }) {
               </SelectContent>
             </Select>
             <Select value={windowMins} onValueChange={setWindowMins}>
-              <SelectTrigger className='h-9 w-32 text-xs'>
+              <SelectTrigger className='h-9 w-36 text-xs'>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value='60'>近 1 小时</SelectItem>
-                <SelectItem value='360'>近 6 小时</SelectItem>
-                <SelectItem value='1440'>近 24 小时</SelectItem>
+                <SelectItem value='60'>
+                  {t('Last 1 hour', '近 1 小时')}
+                </SelectItem>
+                <SelectItem value='360'>
+                  {t('Last 6 hours', '近 6 小时')}
+                </SelectItem>
+                <SelectItem value='1440'>
+                  {t('Last 24 hours', '近 24 小时')}
+                </SelectItem>
               </SelectContent>
             </Select>
             <Button type='submit' size='sm' className='h-9' disabled={generating}>
               <Plus className='size-4' />
-              {generating ? '生成中...' : '立即生成'}
+              {generating
+                ? t('Generating...', '生成中...')
+                : t('Generate', '立即生成')}
             </Button>
           </form>
         </CardContent>
@@ -148,11 +190,15 @@ export function ReportsView({ siteNames }: { siteNames: string[] }) {
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead className='ps-5'>报告名称</TableHead>
-              <TableHead>范围与窗口</TableHead>
-              <TableHead>核心指标摘要</TableHead>
-              <TableHead>生成时间</TableHead>
-              <TableHead className='pe-5 text-right'>导出 / 操作</TableHead>
+              <TableHead className='ps-5'>
+                {t('Report Name', '报告名称')}
+              </TableHead>
+              <TableHead>{t('Scope & Window', '范围与窗口')}</TableHead>
+              <TableHead>{t('Summary Metrics', '核心指标摘要')}</TableHead>
+              <TableHead>{t('Generated At', '生成时间')}</TableHead>
+              <TableHead className='pe-5 text-right'>
+                {t('Export / Actions', '导出 / 操作')}
+              </TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -162,7 +208,10 @@ export function ReportsView({ siteNames }: { siteNames: string[] }) {
                   colSpan={5}
                   className='py-14 text-center text-xs text-muted-foreground'
                 >
-                  暂无历史报告，点击上方「立即生成」即可创建可导出打印的安全防护报告
+                  {t(
+                    'No reports yet. Click "Generate" above to create an exportable security report.',
+                    '暂无历史报告，点击上方「立即生成」即可创建可导出打印的安全防护报告'
+                  )}
                 </TableCell>
               </TableRow>
             ) : (
@@ -176,21 +225,26 @@ export function ReportsView({ siteNames }: { siteNames: string[] }) {
                   </TableCell>
                   <TableCell className='text-xs'>
                     <Badge variant='outline'>
-                      {r.site_filter || '全部应用'}
+                      {r.site_filter || t('All Sites', '全部应用')}
                     </Badge>
                     <span className='ms-2 text-muted-foreground'>
-                      近 {r.window_mins >= 60 ? `${Math.round(r.window_mins / 60)}h` : `${r.window_mins}m`}
+                      {t('Last ', '近 ')}
+                      {r.window_mins >= 60
+                        ? `${Math.round(r.window_mins / 60)}h`
+                        : `${r.window_mins}m`}
                     </span>
                   </TableCell>
                   <TableCell className='text-xs tabular-nums'>
-                    <span>请求 {formatNumber(r.total_requests)}</span>
+                    <span>
+                      {t('Requests', '请求')} {formatNumber(r.total_requests)}
+                    </span>
                     <span className='mx-2 text-muted-foreground'>·</span>
                     <span className='text-destructive'>
-                      拦截 {formatNumber(r.blocked_total)}
+                      {t('Blocked', '拦截')} {formatNumber(r.blocked_total)}
                     </span>
                     <span className='mx-2 text-muted-foreground'>·</span>
                     <span className='text-amber-600 dark:text-amber-400'>
-                      欺骗 {formatNumber(r.deceived_total)}
+                      {t('Deceived', '欺骗')} {formatNumber(r.deceived_total)}
                     </span>
                   </TableCell>
                   <TableCell className='font-mono text-xs text-muted-foreground whitespace-nowrap'>
@@ -246,7 +300,7 @@ export function ReportsView({ siteNames }: { siteNames: string[] }) {
                         size='icon'
                         className='size-7 text-muted-foreground hover:text-destructive'
                         onClick={() => setDeleteTarget(r)}
-                        title='删除报告'
+                        title={t('Delete report', '删除报告')}
                       >
                         <Trash2 className='size-3.5' />
                       </Button>
@@ -264,9 +318,14 @@ export function ReportsView({ siteNames }: { siteNames: string[] }) {
         onOpenChange={(o) => {
           if (!o) setDeleteTarget(null)
         }}
-        title='确认删除防护报告'
-        desc={`确定要删除报告「${deleteTarget?.name ?? ''}」吗？`}
-        confirmText={deleting ? '删除中...' : '确认删除'}
+        title={t('Delete Security Report', '确认删除防护报告')}
+        desc={t(
+          `Are you sure you want to delete report "${deleteTarget?.name ?? ''}"?`,
+          `确定要删除报告「${deleteTarget?.name ?? ''}」吗？`
+        )}
+        confirmText={
+          deleting ? t('Deleting...', '删除中...') : t('Delete', '确认删除')
+        }
         destructive
         isLoading={deleting}
         handleConfirm={handleConfirmDelete}

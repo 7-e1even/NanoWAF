@@ -4,10 +4,10 @@ pub mod sni;
 pub mod vip;
 
 use crate::alerts::AlertMessage;
-use crate::config::{verify_password, CcAction, GuardMode, RouteConfig};
+use crate::config::{is_loopback_ip, verify_password, CcAction, GuardMode, RouteConfig};
 use crate::deception::{render_template, CompiledDeceptionPack, DeceptionResponse};
 use crate::normalize::{ip_matches_any_cidr, resolve_client_ip};
-use crate::pipeline::NanoWafCore;
+use crate::pipeline::{ListenerStatus, NanoWafCore};
 use crate::types::{Action, InspectionDecision, RequestContext};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
@@ -102,105 +102,260 @@ struct SiteAuthLoginPayload {
 }
 
 pub async fn run_proxy_server(core: Arc<NanoWafCore>) -> Result<()> {
-    let srv_cfg = core.get_config().server;
-    let listen_addr = srv_cfg.proxy_listen.clone();
-    let listener = TcpListener::bind(&listen_addr).await?;
     let tls_acceptor = build_tls_acceptor(core.cert_resolver.clone())?;
-    let tls_at_start = core.cert_resolver.has_any_cert();
-    if tls_at_start {
-        info!("NanoWAF reverse proxy listening on https://{listen_addr} (TLS + SNI enabled)");
+    let tls_connector = build_tls_connector();
+    let upstream_pool = Arc::new(UpstreamPool::default());
+
+    let mut active_listeners: HashMap<String, (u16, tokio::sync::watch::Sender<bool>)> =
+        HashMap::new();
+
+    // Initial startup bind: fail fast if the primary `server.proxy_listen` port cannot bind.
+    let initial_default = core.get_config().server.proxy_listen.clone();
+    let default_listener = TcpListener::bind(&initial_default).await?;
+    let default_bound_port = default_listener.local_addr()?.port();
+    let (def_tx, def_rx) = tokio::sync::watch::channel(false);
+    spawn_listener_task(
+        default_listener,
+        initial_default.clone(),
+        default_bound_port,
+        Arc::clone(&core),
+        tls_acceptor.clone(),
+        tls_connector.clone(),
+        Arc::clone(&upstream_pool),
+        def_rx,
+    );
+    active_listeners.insert(initial_default.clone(), (default_bound_port, def_tx));
+
+    reconcile_proxy_listeners(
+        &core,
+        &tls_acceptor,
+        &tls_connector,
+        &upstream_pool,
+        &mut active_listeners,
+    )
+    .await;
+
+    // Hot-reload loop: react immediately when sites/listen_ports or `server.proxy_listen` change.
+    loop {
+        core.listeners_notify.notified().await;
+        // Brief coalesce window when multiple rapid edits arrive back-to-back
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        reconcile_proxy_listeners(
+            &core,
+            &tls_acceptor,
+            &tls_connector,
+            &upstream_pool,
+            &mut active_listeners,
+        )
+        .await;
+    }
+}
+
+async fn reconcile_proxy_listeners(
+    core: &Arc<NanoWafCore>,
+    tls_acceptor: &TlsAcceptor,
+    tls_connector: &TlsConnector,
+    upstream_pool: &Arc<UpstreamPool>,
+    active_listeners: &mut HashMap<String, (u16, tokio::sync::watch::Sender<bool>)>,
+) {
+    let desired = core.get_config().desired_proxy_listeners();
+    let desired_addrs: std::collections::HashSet<String> =
+        desired.iter().map(|(addr, _, _, _)| addr.clone()).collect();
+
+    // 1. Gracefully stop listeners no longer configured by any enabled site or default proxy_listen
+    let stale_addrs: Vec<String> = active_listeners
+        .keys()
+        .filter(|addr| !desired_addrs.contains(*addr))
+        .cloned()
+        .collect();
+    for addr in stale_addrs {
+        if let Some((_, tx)) = active_listeners.remove(&addr) {
+            let _ = tx.send(true);
+            info!("Unbinding removed proxy listener on {addr}");
+        }
+    }
+
+    // 2. Bind newly added listeners and record live status for every desired address
+    let mut statuses = Vec::with_capacity(desired.len());
+    for (addr, port, is_default, site_names) in desired {
+        if let Some((bound_port, _)) = active_listeners.get(&addr) {
+            statuses.push(ListenerStatus {
+                listen_addr: addr,
+                port: *bound_port,
+                is_default,
+                active: true,
+                site_names,
+                error: None,
+            });
+            continue;
+        }
+        match TcpListener::bind(&addr).await {
+            Ok(listener) => {
+                let bound_port = listener
+                    .local_addr()
+                    .map(|s| s.port())
+                    .unwrap_or(port);
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                spawn_listener_task(
+                    listener,
+                    addr.clone(),
+                    bound_port,
+                    Arc::clone(core),
+                    tls_acceptor.clone(),
+                    tls_connector.clone(),
+                    Arc::clone(upstream_pool),
+                    rx,
+                );
+                active_listeners.insert(addr.clone(), (bound_port, tx));
+                statuses.push(ListenerStatus {
+                    listen_addr: addr,
+                    port: bound_port,
+                    is_default,
+                    active: true,
+                    site_names,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                warn!("Failed to bind proxy listener on {addr}: {err}");
+                statuses.push(ListenerStatus {
+                    listen_addr: addr,
+                    port,
+                    is_default,
+                    active: false,
+                    site_names,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    core.set_listener_statuses(statuses);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_listener_task(
+    listener: TcpListener,
+    listen_addr: String,
+    local_port: u16,
+    core: Arc<NanoWafCore>,
+    tls_acceptor: TlsAcceptor,
+    tls_connector: TlsConnector,
+    upstream_pool: Arc<UpstreamPool>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    if core.cert_resolver.has_any_cert() {
+        info!("NanoWAF reverse proxy listening on http(s)://{listen_addr} (TLS SNI auto-detect enabled)");
     } else {
         info!("NanoWAF reverse proxy listening on http://{listen_addr}");
     }
 
-    let tls_connector = build_tls_connector();
-    let upstream_pool = Arc::new(UpstreamPool::default());
-
-    loop {
-        let (stream, peer_addr) = listener.accept().await?;
-        let _ = stream.set_nodelay(true);
-        let core = Arc::clone(&core);
-        let tls_connector = tls_connector.clone();
-        let tls_acceptor = tls_acceptor.clone();
-        let upstream_pool = Arc::clone(&upstream_pool);
-
-        tokio::spawn(async move {
-            let use_tls = if tls_at_start {
-                true
-            } else if core.cert_resolver.has_any_cert() {
-                // Dynamically added SNI certs work immediately without breaking plain HTTP on the same port
-                let mut probe = [0u8; 2];
-                matches!(
-                    tokio::time::timeout(Duration::from_millis(50), stream.peek(&mut probe)).await,
-                    Ok(Ok(n)) if n >= 2 && probe[0] == 0x16 && probe[1] == 0x03
-                )
-            } else {
-                false
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        info!("NanoWAF proxy listener stopped on {listen_addr}");
+                        break;
+                    }
+                    continue;
+                }
+                res = listener.accept() => res,
             };
 
-            let result = if use_tls {
-                // Non-destructive Fail-Open TLS ClientHello peek -> canonical FoxIO JA4 fingerprint!
-                let mut peek_buf = [0u8; 2048];
-                let conn_ja4 = match tokio::time::timeout(
-                    Duration::from_millis(50),
-                    stream.peek(&mut peek_buf),
-                )
-                .await
-                {
-                    Ok(Ok(n)) if n >= 43 => {
-                        ja4::parse_client_hello_ja4(&peek_buf[..n]).map(|fp| fp.ja4)
-                    }
-                    _ => None,
+            let (stream, peer_addr) = match accepted {
+                Ok(pair) => pair,
+                Err(e) => {
+                    warn!("Accept error on {listen_addr}: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let _ = stream.set_nodelay(true);
+            let core = Arc::clone(&core);
+            let tls_connector = tls_connector.clone();
+            let tls_acceptor = tls_acceptor.clone();
+            let upstream_pool = Arc::clone(&upstream_pool);
+
+            tokio::spawn(async move {
+                // Auto-detect TLS ClientHello (`0x16 0x03`) whenever any SNI cert is loaded so
+                // plain HTTP (e.g. :80 / :8080) and HTTPS (e.g. :443 / :8443) work seamlessly on every port!
+                let use_tls = if core.cert_resolver.has_any_cert() {
+                    let mut probe = [0u8; 2];
+                    matches!(
+                        tokio::time::timeout(Duration::from_millis(50), stream.peek(&mut probe))
+                            .await,
+                        Ok(Ok(n)) if n >= 2 && probe[0] == 0x16 && probe[1] == 0x03
+                    )
+                } else {
+                    false
                 };
-                let ja4_arc = Arc::new(conn_ja4);
-                let svc = service_fn(move |req| {
-                    handle_request(
-                        req,
-                        peer_addr,
-                        Arc::clone(&core),
-                        tls_connector.clone(),
-                        Arc::clone(&upstream_pool),
-                        (*ja4_arc).clone(),
-                        true,
+
+                let result = if use_tls {
+                    let mut peek_buf = [0u8; 2048];
+                    let conn_ja4 = match tokio::time::timeout(
+                        Duration::from_millis(50),
+                        stream.peek(&mut peek_buf),
                     )
-                });
-                match tls_acceptor.accept(stream).await {
-                    Ok(tls_stream) => {
-                        let io = TokioIo::new(tls_stream);
-                        ServerBuilder::new(TokioExecutor::new())
-                            .serve_connection(io, svc)
-                            .await
-                    }
-                    Err(e) => {
-                        warn!("TLS handshake failed from {peer_addr}: {e}");
-                        return;
-                    }
-                }
-            } else {
-                let svc = service_fn(move |req| {
-                    handle_request(
-                        req,
-                        peer_addr,
-                        Arc::clone(&core),
-                        tls_connector.clone(),
-                        Arc::clone(&upstream_pool),
-                        None,
-                        false,
-                    )
-                });
-                let io = TokioIo::new(stream);
-                ServerBuilder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
                     .await
-            };
-            if let Err(err) = result {
-                let msg = err.to_string();
-                if !msg.contains("connection closed") && !msg.contains("reset by peer") {
-                    warn!("Proxy connection error from {peer_addr}: {msg}");
+                    {
+                        Ok(Ok(n)) if n >= 43 => {
+                            ja4::parse_client_hello_ja4(&peek_buf[..n]).map(|fp| fp.ja4)
+                        }
+                        _ => None,
+                    };
+                    let ja4_arc = Arc::new(conn_ja4);
+                    let svc = service_fn(move |req| {
+                        handle_request(
+                            req,
+                            peer_addr,
+                            local_port,
+                            Arc::clone(&core),
+                            tls_connector.clone(),
+                            Arc::clone(&upstream_pool),
+                            (*ja4_arc).clone(),
+                            true,
+                        )
+                    });
+                    match tls_acceptor.accept(stream).await {
+                        Ok(tls_stream) => {
+                            let io = TokioIo::new(tls_stream);
+                            ServerBuilder::new(TokioExecutor::new())
+                                .serve_connection(io, svc)
+                                .await
+                        }
+                        Err(e) => {
+                            warn!("TLS handshake failed from {peer_addr} on :{local_port}: {e}");
+                            return;
+                        }
+                    }
+                } else {
+                    let svc = service_fn(move |req| {
+                        handle_request(
+                            req,
+                            peer_addr,
+                            local_port,
+                            Arc::clone(&core),
+                            tls_connector.clone(),
+                            Arc::clone(&upstream_pool),
+                            None,
+                            false,
+                        )
+                    });
+                    let io = TokioIo::new(stream);
+                    ServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await
+                };
+                if let Err(err) = result {
+                    let msg = err.to_string();
+                    if !msg.contains("connection closed") && !msg.contains("reset by peer") {
+                        warn!("Proxy connection error from {peer_addr} on :{local_port}: {msg}");
+                    }
                 }
-            }
-        });
-    }
+            });
+        }
+    });
 }
 
 #[allow(deprecated)]
@@ -226,9 +381,11 @@ fn build_tls_connector() -> TlsConnector {
     TlsConnector::from(Arc::new(cfg))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_request(
     req: Request<Incoming>,
     peer_addr: SocketAddr,
+    local_port: u16,
     core: Arc<NanoWafCore>,
     tls_connector: TlsConnector,
     upstream_pool: Arc<UpstreamPool>,
@@ -287,7 +444,9 @@ async fn handle_request(
     };
 
     let host_hdr = header_map.get("host").map(|s| s.as_str());
-    let route = cfg.match_route_with_host(host_hdr, &path).clone();
+    let route = cfg
+        .match_route_with_host_and_port(host_hdr, &path, Some(local_port))
+        .clone();
 
     // Handle internal NanoWAF gate endpoints BEFORE edge gates & upstream forwarding
     if parts.method == Method::GET && path == vip::WAITING_ROOM_STATUS_PATH {
@@ -300,7 +459,9 @@ async fn handle_request(
             })
             .filter(|p| p.starts_with('/'))
             .unwrap_or_else(|| "/".to_string());
-        let target_route = cfg.match_route_with_host(host_hdr, &target_path).clone();
+        let target_route = cfg
+            .match_route_with_host_and_port(host_hdr, &target_path, Some(local_port))
+            .clone();
         let cookie_val = header_map.get("cookie").map(|s| s.as_str());
         match core
             .waiting_room
@@ -359,7 +520,8 @@ async fn handle_request(
                     .filter(|r| r.starts_with('/'))
                     .map(|r| {
                         let rpath = r.split('?').next().unwrap_or("/");
-                        cfg.match_route_with_host(host_hdr, rpath).clone()
+                        cfg.match_route_with_host_and_port(host_hdr, rpath, Some(local_port))
+                            .clone()
                     })
                     .unwrap_or_else(|| route.clone());
                 match gates::verify_challenge_solution(
@@ -413,7 +575,8 @@ async fn handle_request(
                     .filter(|r| r.starts_with('/'))
                     .map(|r| {
                         let rpath = r.split('?').next().unwrap_or("/");
-                        cfg.match_route_with_host(host_hdr, rpath).clone()
+                        cfg.match_route_with_host_and_port(host_hdr, rpath, Some(local_port))
+                            .clone()
                     })
                     .unwrap_or_else(|| route.clone());
                 if target_route.sso_enabled && cfg.sso.enabled {
@@ -812,13 +975,13 @@ async fn handle_request(
                     core.notify_alert(AlertMessage {
                         category: "cc_ban".into(),
                         severity: "high".into(),
-                        title: format!("CC 频率限制拦截 · {}", hit.rule_name),
+                        title: format!("Rate limit blocked · {}", hit.rule_name),
                         site: route.name.clone(),
                         client_ip: ctx.client_ip.clone(),
                         path: ctx.path.clone(),
                         reason: "GATE-CC-BLOCK".into(),
                         details: format!(
-                            "触发频率上限（{}/{} 次 / {}s），已拦截请求",
+                            "Request rate exceeded threshold ({}/{} in {}s); request blocked",
                             hit.count, hit.limit, hit.window_secs
                         ),
                     });
@@ -888,11 +1051,16 @@ async fn handle_request(
                     ));
                 }
                 CcAction::Quarantine => {
-                    core.agent.enter_quarantine(
-                        &ctx.client_ip,
-                        hit.ban_secs.max(60),
-                        hit.rule_name.clone(),
-                    );
+                    let allow_auto_ban = cfg.l2_agent.auto_ban_enabled
+                        && !(cfg.l2_agent.exempt_loopback_auto_ban
+                            && is_loopback_ip(&ctx.client_ip));
+                    if allow_auto_ban {
+                        core.agent.enter_quarantine(
+                            &ctx.client_ip,
+                            hit.ban_secs.max(60),
+                            hit.rule_name.clone(),
+                        );
+                    }
                     core.record_gate_event(
                         &ctx,
                         Action::Block,
@@ -937,6 +1105,8 @@ async fn handle_request(
     let bundle = core.rules.snapshot();
     let token_str = decision.canary_token.as_deref().unwrap_or("");
     let eff_mode = route.mode.unwrap_or(cfg.server.mode);
+    let include_chaos_cookies =
+        !(cfg.l2_agent.exempt_loopback_auto_ban && is_loopback_ip(&ctx.client_ip));
 
     match decision.action {
         Action::Deceive | Action::Tarpit => {
@@ -951,12 +1121,12 @@ async fn handle_request(
                 core.notify_alert(AlertMessage {
                     category: "honeypot".into(),
                     severity: "high".into(),
-                    title: format!("蜜罐陷阱命中 ({})", dresp.trap_id),
+                    title: format!("Honeypot trap triggered ({})", dresp.trap_id),
                     site: route.name.clone(),
                     client_ip: ctx.client_ip.clone(),
                     path: ctx.path.clone(),
                     reason: decision.reason.clone(),
-                    details: format!("客户端触发交互反制陷阱 {}（动作: {}）", dresp.trap_id, dresp.trap_action),
+                    details: format!("Client triggered deception trap {} (action: {})", dresp.trap_id, dresp.trap_action),
                 });
                 core.telemetry.record_http_status(&route.name, dresp.status);
                 return Ok(build_deception_http_response(
@@ -964,6 +1134,8 @@ async fn handle_request(
                     &bundle.deception,
                     token_str,
                     decision.is_scanner_or_suspect,
+                    include_chaos_cookies,
+                    &decision.clear_cookies,
                 ));
             }
             let status =
@@ -981,7 +1153,9 @@ async fn handle_request(
                 decision.is_scanner_or_suspect
                     && eff_mode == GuardMode::Deceive
                     && route.deceive_enabled,
+                include_chaos_cookies,
                 false,
+                &decision.clear_cookies,
             ));
         }
         Action::Challenge => {
@@ -1029,12 +1203,12 @@ async fn handle_request(
                 core.notify_alert(AlertMessage {
                     category: "attack".into(),
                     severity: if decision.total_score >= 90 { "critical" } else { "high" }.into(),
-                    title: "高危 Web 攻击已拦截".into(),
+                    title: "High-severity web attack blocked".into(),
                     site: route.name.clone(),
                     client_ip: ctx.client_ip.clone(),
                     path: ctx.path.clone(),
                     reason: decision.reason.clone(),
-                    details: format!("威胁评分 {}，请求已被硬阻断 (HTTP {})", decision.total_score, status.as_u16()),
+                    details: format!("Risk score {}, request blocked (HTTP {})", decision.total_score, status.as_u16()),
                 });
             }
             core.telemetry
@@ -1050,6 +1224,8 @@ async fn handle_request(
                     token_str,
                     false,
                     false,
+                    false,
+                    &decision.clear_cookies,
                 ));
             }
             if wants_html {
@@ -1361,9 +1537,14 @@ async fn forward_to_upstream(
             dec,
             token_str,
             eff_deceive,
+            !(cfg.l2_agent.exempt_loopback_auto_ban && is_loopback_ip(&ctx.client_ip)),
             false,
+            &decision.clear_cookies,
         ));
     }
+
+    let include_chaos_cookies =
+        !(cfg.l2_agent.exempt_loopback_auto_ban && is_loopback_ip(&ctx.client_ip));
 
     // 2. Scanner/suspect 404 Chaos HTML takeover (poisons Wappalyzer/WhatWeb/EHole/ObserverWard/Nuclei without touching real 200 pages!)
     if eff_deceive
@@ -1381,8 +1562,9 @@ async fn forward_to_upstream(
             .header("content-length", bytes.len().to_string())
             .header("cache-control", "no-store");
         if dec.fingerprint.chaos_mode {
-            b = append_chaos_headers(b, dec, token_str);
+            b = append_chaos_headers(b, dec, token_str, include_chaos_cookies);
         }
+        b = append_clear_cookies(b, &decision.clear_cookies);
         b = append_matching_lure_headers(b, dec, ctx, status, true, is_public_cached, token_str);
         core.telemetry
             .record_http_status(&ctx.route_name, StatusCode::NOT_FOUND.as_u16());
@@ -1500,16 +1682,16 @@ async fn forward_to_upstream(
             core.notify_alert(AlertMessage {
                 category: "tamper".into(),
                 severity: "critical".into(),
-                title: format!("网页防篡改告警 · {}", route.name),
+                title: format!("Web tamper alert · {}", route.name),
                 site: route.name.clone(),
                 client_ip: ctx.client_ip.clone(),
                 path: t_path.clone(),
                 reason: "GATE-TAMPER".into(),
                 details: format!(
-                    "检测到页面 `{t_path}` 内容哈希变更（基线 {}.. != 实际 {}..），处置方式：{}",
+                    "Content hash mismatch on `{t_path}` (expected {}.. != actual {}..); action: {}",
                     &expected_sha256[..expected_sha256.len().min(12)],
                     &actual_sha256[..actual_sha256.len().min(12)],
-                    if alert_only { "仅告警" } else if auto_restore { "已自动回滚安全快照" } else { "已拦截访问" }
+                    if alert_only { "alert only" } else if auto_restore { "restored clean snapshot" } else { "blocked access" }
                 ),
             });
             if !alert_only {
@@ -1589,7 +1771,10 @@ async fn forward_to_upstream(
     }
 
     if should_poison_headers {
-        builder = append_chaos_headers(builder, dec, token_str);
+        builder = append_chaos_headers(builder, dec, token_str, include_chaos_cookies);
+    }
+    if !decision.clear_cookies.is_empty() {
+        builder = append_clear_cookies(builder, &decision.clear_cookies);
     }
 
     if eff_deceive {
@@ -1708,13 +1893,34 @@ fn lure_trigger_matches(
     }
 }
 
+fn append_clear_cookies(
+    mut builder: http::response::Builder,
+    cookie_names: &[String],
+) -> http::response::Builder {
+    for name in cookie_names {
+        let clean = name.trim();
+        if clean.is_empty() || clean.contains([';', '\r', '\n', '=']) {
+            continue;
+        }
+        let val = format!("{clean}=; Path=/; Max-Age=0");
+        if let Ok(hv) = HeaderValue::from_str(&val) {
+            builder = builder.header("set-cookie", hv);
+        }
+    }
+    builder
+}
+
 fn append_chaos_headers(
     mut builder: http::response::Builder,
     dec: &CompiledDeceptionPack,
     token: &str,
+    include_cookies: bool,
 ) -> http::response::Builder {
     let empty_vars = HashMap::new();
     for h in &dec.fingerprint.chaos_headers {
+        if !include_cookies && h.name.eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
         let rendered = render_template(&h.value, &empty_vars, token);
         if let (Ok(hn), Ok(hv)) = (
             HeaderName::from_bytes(h.name.as_bytes()),
@@ -1814,6 +2020,8 @@ fn build_deception_http_response(
     dec: &CompiledDeceptionPack,
     token: &str,
     include_chaos: bool,
+    include_chaos_cookies: bool,
+    clear_cookies: &[String],
 ) -> Response<RespBody> {
     let status = StatusCode::from_u16(dresp.status).unwrap_or(StatusCode::OK);
     let bytes = Bytes::from(dresp.body.clone());
@@ -1825,6 +2033,9 @@ fn build_deception_http_response(
 
     let mut has_server = false;
     for (k, v) in &dresp.headers {
+        if !include_chaos_cookies && k.eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
         if k.eq_ignore_ascii_case("server") {
             has_server = true;
         }
@@ -1837,7 +2048,10 @@ fn build_deception_http_response(
     }
     // Avoid duplicating chaos headers if build_sinkhole_response already embedded them
     if include_chaos && !has_server && dec.fingerprint.enabled && dec.fingerprint.chaos_mode {
-        builder = append_chaos_headers(builder, dec, token);
+        builder = append_chaos_headers(builder, dec, token, include_chaos_cookies);
+    }
+    if !clear_cookies.is_empty() {
+        builder = append_clear_cookies(builder, clear_cookies);
     }
     builder.body(full_body(bytes)).unwrap()
 }
@@ -1893,13 +2107,16 @@ fn json_response_with_cookie(
         .unwrap()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn json_response_with_chaos(
     status: StatusCode,
     payload: serde_json::Value,
     dec: &CompiledDeceptionPack,
     token: &str,
     include_chaos: bool,
+    include_chaos_cookies: bool,
     include_branding: bool,
+    clear_cookies: &[String],
 ) -> Response<RespBody> {
     let bytes = Bytes::from(payload.to_string());
     let mut builder = Response::builder()
@@ -1911,7 +2128,10 @@ fn json_response_with_chaos(
         builder = builder.header("x-protected-by", "NanoWAF");
     }
     if include_chaos && dec.fingerprint.enabled && dec.fingerprint.chaos_mode {
-        builder = append_chaos_headers(builder, dec, token);
+        builder = append_chaos_headers(builder, dec, token, include_chaos_cookies);
+    }
+    if !clear_cookies.is_empty() {
+        builder = append_clear_cookies(builder, clear_cookies);
     }
     builder.body(full_body(bytes)).unwrap()
 }

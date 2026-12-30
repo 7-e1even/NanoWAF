@@ -391,7 +391,7 @@ impl Default for GlobalSsoConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            title: "NanoWAF 统一身份认证中心".to_string(),
+            title: "NanoWAF Single Sign-On".to_string(),
             ttl_secs: 86_400,
             users: Vec::new(),
         }
@@ -874,13 +874,41 @@ impl AppConfig {
 
     /// SafeLine-grade multi-domain Host (exact > wildcard > catch-all) + longest `path_prefix` matching.
     pub fn match_route_with_host(&self, raw_host: Option<&str>, path: &str) -> &RouteConfig {
+        self.match_route_with_host_and_port(raw_host, path, None)
+    }
+
+    /// Multi-port + multi-domain Host (exact > wildcard > catch-all) + longest `path_prefix` matching.
+    /// A site with empty `listen_ports` listens on the default `server.proxy_listen` port.
+    pub fn match_route_with_host_and_port(
+        &self,
+        raw_host: Option<&str>,
+        path: &str,
+        local_port: Option<u16>,
+    ) -> &RouteConfig {
         let norm_host = raw_host.map(strip_host_port);
-        let mut best: Option<(&RouteConfig, u8, usize)> = None;
+        let default_port = parse_listen_host_port(&self.server.proxy_listen).1;
+        let mut best: Option<(&RouteConfig, u8, u8, usize)> = None;
 
         for route in &self.routes {
             if !route.enabled {
                 continue;
             }
+            let port_rank: u8 = match local_port {
+                Some(port) => {
+                    if !route.listen_ports.is_empty() {
+                        if route.listen_ports.contains(&port) {
+                            2 // explicit port match
+                        } else {
+                            continue;
+                        }
+                    } else if port == default_port {
+                        1 // default global listen port match
+                    } else {
+                        continue;
+                    }
+                }
+                None => 1,
+            };
             if !path.starts_with(&route.path_prefix) {
                 continue;
             }
@@ -891,19 +919,124 @@ impl AppConfig {
             let prefix_len = route.path_prefix.len();
             let replace = match best {
                 None => true,
-                Some((_, best_rank, best_len)) => {
-                    host_rank > best_rank || (host_rank == best_rank && prefix_len > best_len)
+                Some((_, best_port_rank, best_host_rank, best_len)) => {
+                    port_rank > best_port_rank
+                        || (port_rank == best_port_rank && host_rank > best_host_rank)
+                        || (port_rank == best_port_rank
+                            && host_rank == best_host_rank
+                            && prefix_len > best_len)
                 }
             };
             if replace {
-                best = Some((route, host_rank, prefix_len));
+                best = Some((route, port_rank, host_rank, prefix_len));
             }
         }
 
-        best.map(|(r, _, _)| r)
-            .or_else(|| self.routes.iter().find(|r| r.enabled))
+        if let Some((r, _, _, _)) = best {
+            return r;
+        }
+        // Fallback: if local_port was specified, prefer any enabled route bound to that port first
+        if let Some(port) = local_port {
+            if let Some(r) = self.routes.iter().find(|r| {
+                r.enabled
+                    && ((!r.listen_ports.is_empty() && r.listen_ports.contains(&port))
+                        || (r.listen_ports.is_empty() && port == default_port))
+            }) {
+                return r;
+            }
+        }
+        self.routes
+            .iter()
+            .find(|r| r.enabled)
             .unwrap_or(&self.routes[0])
     }
+
+    /// Compute the deduplicated list of (bind_addr, port, is_default, site_names) for all active proxy listeners.
+    pub fn desired_proxy_listeners(&self) -> Vec<(String, u16, bool, Vec<String>)> {
+        let (default_host, default_port) = parse_listen_host_port(&self.server.proxy_listen);
+        let mut by_port: std::collections::BTreeMap<u16, (String, bool, Vec<String>)> =
+            std::collections::BTreeMap::new();
+
+        by_port.insert(
+            default_port,
+            (self.server.proxy_listen.clone(), true, Vec::new()),
+        );
+
+        for route in &self.routes {
+            if !route.enabled {
+                continue;
+            }
+            if route.listen_ports.is_empty() {
+                if let Some(entry) = by_port.get_mut(&default_port) {
+                    entry.2.push(route.name.clone());
+                }
+            } else {
+                for &port in &route.listen_ports {
+                    if port == 0 {
+                        continue;
+                    }
+                    let entry = by_port.entry(port).or_insert_with(|| {
+                        let addr = format_host_port(&default_host, port);
+                        (addr, port == default_port, Vec::new())
+                    });
+                    if !entry.2.contains(&route.name) {
+                        entry.2.push(route.name.clone());
+                    }
+                }
+            }
+        }
+
+        by_port
+            .into_iter()
+            .map(|(port, (addr, is_default, sites))| (addr, port, is_default, sites))
+            .collect()
+    }
+}
+
+pub fn parse_listen_host_port(addr: &str) -> (String, u16) {
+    let trimmed = addr.trim();
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return (sock.ip().to_string(), sock.port());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(8080);
+            return (host.to_string(), port);
+        }
+    }
+    if let Some((host, port_s)) = trimmed.rsplit_once(':') {
+        if let Ok(port) = port_s.parse::<u16>() {
+            let h = if host.is_empty() { "0.0.0.0" } else { host };
+            return (h.to_string(), port);
+        }
+    }
+    ("0.0.0.0".to_string(), 8080)
+}
+
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else if clean.is_empty() {
+        format!("0.0.0.0:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
+pub fn is_loopback_ip(raw_ip: &str) -> bool {
+    let trimmed = raw_ip.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let clean = trimmed.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
 }
 
 pub fn strip_host_port(host: &str) -> String {
@@ -1109,6 +1242,8 @@ pub struct RouteConfig {
     pub comment: String,
     /// Domain patterns (e.g. ["example.com", "*.example.com"]); empty or ["*"] matches all hosts
     pub hosts: Vec<String>,
+    /// Optional per-site custom listen ports (e.g. [80, 443] or [8081]); empty inherits global `server.proxy_listen`
+    pub listen_ports: Vec<u16>,
     pub path_prefix: String,
     pub upstream: String,
     /// Optional multiple upstream URLs for round-robin load balancing
@@ -1152,6 +1287,7 @@ impl Default for RouteConfig {
             enabled: true,
             comment: String::new(),
             hosts: Vec::new(),
+            listen_ports: Vec::new(),
             path_prefix: "/".to_string(),
             upstream: "http://127.0.0.1:3000".to_string(),
             upstreams: Vec::new(),
@@ -1258,6 +1394,14 @@ impl Default for L1WebConfig {
 #[serde(default)]
 pub struct L2AgentConfig {
     pub enabled: bool,
+    /// Master toggle for automatic IP quarantine / sinkhole banning (false = inspect/block per request only, never persist IP bans)
+    pub auto_ban_enabled: bool,
+    /// Enable silent Sinkhole isolation when honeypot traps or canary replays are triggered
+    pub sinkhole_enabled: bool,
+    /// Duration in seconds for Sinkhole isolation (default 900s)
+    pub sinkhole_duration_secs: u64,
+    /// Never auto-ban/quarantine/sinkhole loopback IPs (`127.0.0.1` / `::1`) so local testing does not lock out the operator
+    pub exempt_loopback_auto_ban: bool,
     pub window_secs: u64,
     pub mutation_loop_threshold: u32,
     pub break_feedback_loop: bool,
@@ -1283,6 +1427,10 @@ impl Default for L2AgentConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            auto_ban_enabled: true,
+            sinkhole_enabled: true,
+            sinkhole_duration_secs: 900,
+            exempt_loopback_auto_ban: true,
             window_secs: 300,
             mutation_loop_threshold: 3,
             break_feedback_loop: true,

@@ -803,7 +803,7 @@ async fn test_e2e_safeline_parity_gates() {
     .await;
     assert_eq!(st_cap, 403);
     let cap_html = String::from_utf8_lossy(&body_cap);
-    assert!(cap_html.contains("安全人机验证"));
+    assert!(cap_html.contains("Human Verification"));
     let nonce = extract_js_const(&cap_html, "NONCE");
     let ticket = extract_js_const(&cap_html, "TICKET");
 
@@ -1710,4 +1710,284 @@ fn test_bypass_hardening_regression_a1_to_a16_and_b1_to_b3() {
         "Conflicting duplicate Content-Type headers must be blocked"
     );
     assert_eq!(d_dup_ct.status_code, 400);
+}
+
+#[tokio::test]
+async fn test_e2e_multi_port_unified_bans_loopback_exempt_and_canary_unban() {
+    // 1. Two distinct upstream backends
+    let up_a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_a_addr = up_a_listener.local_addr().unwrap();
+    let up_a_app = Router::new().route("/", get(|| async { "UPSTREAM-A-OK" }));
+    tokio::spawn(async move {
+        axum::serve(up_a_listener, up_a_app).await.unwrap();
+    });
+
+    let up_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_b_addr = up_b_listener.local_addr().unwrap();
+    let up_b_app = Router::new().route("/", get(|| async { "UPSTREAM-B-OK" }));
+    tokio::spawn(async move {
+        axum::serve(up_b_listener, up_b_app).await.unwrap();
+    });
+
+    // 2. Pick free ports for default proxy, extra site port, and admin console
+    let p_def = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_default_addr = p_def.local_addr().unwrap().to_string();
+    drop(p_def);
+
+    let p_extra = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let extra_port = p_extra.local_addr().unwrap().port();
+    let extra_addr = format!("127.0.0.1:{extra_port}");
+    drop(p_extra);
+
+    let p_adm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = p_adm.local_addr().unwrap().to_string();
+    drop(p_adm);
+
+    let mut cfg = AppConfig::default();
+    cfg.server.proxy_listen = proxy_default_addr.clone();
+    cfg.server.admin_listen = admin_addr.clone();
+    cfg.server.admin_no_auth = true;
+    cfg.server.mode = GuardMode::Deceive;
+    cfg.routes = vec![RouteConfig {
+        id: "site-a".into(),
+        name: "Site A".into(),
+        path_prefix: "/".into(),
+        upstream: format!("http://{up_a_addr}"),
+        upstreams: vec![format!("http://{up_a_addr}")],
+        cc: SiteCcConfig {
+            enabled: true,
+            window_secs: 60,
+            max_requests: 5,
+            action: CcAction::Block,
+            ban_secs: 120,
+        },
+        ..Default::default()
+    }];
+
+    let core = NanoWafCore::new(cfg);
+    let proxy_core = core.clone();
+    tokio::spawn(async move {
+        let _ = run_proxy_server(proxy_core).await;
+    });
+    let admin_core = core.clone();
+    tokio::spawn(async move {
+        let _ = nanowaf::admin::run_admin_server(admin_core).await;
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // (1) Loopback 127.0.0.1 hits honeypot trap `/swagger-ui.html`:
+    //     receives decoy trap response, gets NO decoy Set-Cookie, and is NOT locked into sinkhole on next `/`!
+    let (st_trap_lo, hdrs_trap_lo, body_trap_lo) =
+        send_http_full(&proxy_default_addr, "GET", "/swagger-ui.html", &[], "").await;
+    assert_eq!(st_trap_lo, 200);
+    assert!(
+        String::from_utf8_lossy(&body_trap_lo).contains("Swagger"),
+        "Loopback should still see trap decoy response when testing"
+    );
+    assert!(
+        !hdrs_trap_lo.iter().any(|(k, _)| k == "set-cookie"),
+        "Loopback-exempt client must not receive poisoned decoy Set-Cookie headers"
+    );
+
+    let (st_home_lo, _, body_home_lo) =
+        send_http_full(&proxy_default_addr, "GET", "/", &[], "").await;
+    assert_eq!(st_home_lo, 200);
+    assert_eq!(
+        String::from_utf8_lossy(&body_home_lo),
+        "UPSTREAM-A-OK",
+        "Loopback client must NOT be locked into sinkhole after hitting a trap"
+    );
+
+    // (2) Remote IP hits `/swagger-ui.html` -> gets sinkholed + decoy cookies -> listed in unified `/api/bans`
+    let attacker_ip = "10.88.1.10";
+    let (st_trap_rem, hdrs_trap_rem, _) = send_http_full(
+        &proxy_default_addr,
+        "GET",
+        "/swagger-ui.html",
+        &[("x-forwarded-for", attacker_ip)],
+        "",
+    )
+    .await;
+    assert_eq!(st_trap_rem, 200);
+    let decoy_cookie = extract_set_cookie_pair(&hdrs_trap_rem, "JSESSIONID");
+    assert!(decoy_cookie.contains("nw_"));
+
+    // Confirm remote IP is sinkholed on `/`
+    let (st_sink, _, body_sink) = send_http_full(
+        &proxy_default_addr,
+        "GET",
+        "/",
+        &[("x-forwarded-for", attacker_ip), ("cookie", &decoy_cookie)],
+        "",
+    )
+    .await;
+    assert_eq!(st_sink, 200);
+    assert!(String::from_utf8_lossy(&body_sink).contains("partial_response"));
+
+    // Also trigger a CC rate-limit ban from a second remote IP
+    let cc_ip = "10.88.1.20";
+    for _ in 0..6 {
+        let _ = send_http_full(
+            &proxy_default_addr,
+            "GET",
+            "/",
+            &[("x-forwarded-for", cc_ip)],
+            "",
+        )
+        .await;
+    }
+
+    // Unified GET /api/bans lists BOTH the sinkhole ban and the CC rate-limit ban!
+    let (st_bans, _, body_bans) = send_http_full(&admin_addr, "GET", "/api/bans", &[], "").await;
+    assert_eq!(st_bans, 200);
+    let bans_json: serde_json::Value = serde_json::from_slice(&body_bans).unwrap();
+    let bans_arr = bans_json["bans"].as_array().unwrap();
+    let sink_entry = bans_arr
+        .iter()
+        .find(|b| b["client_ip"] == attacker_ip && b["source"] == "sinkhole")
+        .expect("Sinkhole ban must appear in unified /api/bans");
+    let cc_entry = bans_arr
+        .iter()
+        .find(|b| b["client_ip"] == cc_ip && b["source"] == "cc_rate_limit")
+        .expect("CC rate-limit ban must appear in unified /api/bans");
+
+    // Unban the sinkholed attacker via DELETE /api/bans/{id}
+    let sink_ban_id = sink_entry["id"].as_str().unwrap().to_string();
+    let cc_ban_id = cc_entry["id"].as_str().unwrap().to_string();
+    let encoded_sink_id = sink_ban_id.replace('#', "%23").replace(':', "%3A");
+    let (st_unban, _, _) = send_http_full(
+        &admin_addr,
+        "DELETE",
+        &format!("/api/bans/{encoded_sink_id}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(st_unban, 200);
+
+    // CRITICAL REGRESSION TEST:
+    // Unbanned client refreshes `/` STILL carrying the old `JSESSIONID=nw_...` canary cookie!
+    // Must NOT be re-banned; must reach real upstream AND receive `Set-Cookie: JSESSIONID=; Path=/; Max-Age=0`!
+    let (st_after_unban, hdrs_after_unban, body_after_unban) = send_http_full(
+        &proxy_default_addr,
+        "GET",
+        "/",
+        &[("x-forwarded-for", attacker_ip), ("cookie", &decoy_cookie)],
+        "",
+    )
+    .await;
+    assert_eq!(st_after_unban, 200);
+    assert_eq!(
+        String::from_utf8_lossy(&body_after_unban),
+        "UPSTREAM-A-OK",
+        "Stale canary cookie after Unban must NOT re-trigger Sinkhole!"
+    );
+    assert!(
+        hdrs_after_unban
+            .iter()
+            .any(|(k, v)| k == "set-cookie" && v.starts_with("JSESSIONID=;") && v.contains("Max-Age=0")),
+        "Proxy must auto-expire stale canary cookie with Max-Age=0, got: {hdrs_after_unban:?}"
+    );
+
+    // Unban CC rate-limit IP via DELETE /api/bans/{cc_id} -> immediately unblocked
+    let encoded_cc_id = cc_ban_id.replace(':', "%3A");
+    let (st_unban_cc, _, _) = send_http_full(
+        &admin_addr,
+        "DELETE",
+        &format!("/api/bans/{encoded_cc_id}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(st_unban_cc, 200);
+    let (st_cc_ok, _, body_cc_ok) = send_http_full(
+        &proxy_default_addr,
+        "GET",
+        "/",
+        &[("x-forwarded-for", cc_ip)],
+        "",
+    )
+    .await;
+    assert_eq!(st_cc_ok, 200);
+    assert_eq!(String::from_utf8_lossy(&body_cc_ok), "UPSTREAM-A-OK");
+
+    // (3) Auto-ban policy toggle via PUT /api/bans/policy:
+    //     disable auto_ban_enabled -> remote IP hitting `/swagger-ui.html` is NOT added to /api/bans
+    let (st_pol, _, _) = send_http_full(
+        &admin_addr,
+        "PUT",
+        "/api/bans/policy",
+        &[("content-type", "application/json")],
+        r#"{"auto_ban_enabled":false}"#,
+    )
+    .await;
+    assert_eq!(st_pol, 200);
+    let no_ban_ip = "10.88.1.30";
+    let _ = send_http_full(
+        &proxy_default_addr,
+        "GET",
+        "/swagger-ui.html",
+        &[("x-forwarded-for", no_ban_ip)],
+        "",
+    )
+    .await;
+    let (st_home_nb, _, body_home_nb) = send_http_full(
+        &proxy_default_addr,
+        "GET",
+        "/",
+        &[("x-forwarded-for", no_ban_ip)],
+        "",
+    )
+    .await;
+    assert_eq!(st_home_nb, 200);
+    assert_eq!(String::from_utf8_lossy(&body_home_nb), "UPSTREAM-A-OK");
+
+    // (4) Dynamic Multi-Port Site Hot-Bind & Hot-Unbind:
+    //     Create Site B with custom `listen_ports: [extra_port]` via POST /api/sites -> immediately bound!
+    let site_b_payload = serde_json::json!({
+        "id": "site-b",
+        "name": "Site B Custom Port",
+        "enabled": true,
+        "hosts": [],
+        "listen_ports": [extra_port],
+        "path_prefix": "/",
+        "upstream": format!("http://{up_b_addr}"),
+        "upstreams": [format!("http://{up_b_addr}")],
+    });
+    let (st_create_b, _, body_create_b) = send_http_full(
+        &admin_addr,
+        "POST",
+        "/api/sites",
+        &[("content-type", "application/json")],
+        &site_b_payload.to_string(),
+    )
+    .await;
+    assert_eq!(st_create_b, 201, "Create Site B failed: {body_create_b:?}");
+    let create_b_json: serde_json::Value = serde_json::from_slice(&body_create_b).unwrap();
+    let listeners_arr = create_b_json["listeners"].as_array().unwrap();
+    assert!(
+        listeners_arr
+            .iter()
+            .any(|l| l["port"] == extra_port && l["active"] == true),
+        "Extra port {extra_port} must be actively listening right after site creation: {listeners_arr:?}"
+    );
+
+    // Traffic on `extra_port` routes to UPSTREAM-B-OK while default port still routes to UPSTREAM-A-OK!
+    let (st_b, _, body_b) = send_http_full(&extra_addr, "GET", "/", &[], "").await;
+    assert_eq!(st_b, 200);
+    assert_eq!(String::from_utf8_lossy(&body_b), "UPSTREAM-B-OK");
+
+    let (st_a_still, _, body_a_still) =
+        send_http_full(&proxy_default_addr, "GET", "/", &[], "").await;
+    assert_eq!(st_a_still, 200);
+    assert_eq!(String::from_utf8_lossy(&body_a_still), "UPSTREAM-A-OK");
+
+    // Delete Site B -> `extra_port` unbinds cleanly!
+    let (st_del_b, _, _) = send_http_full(&admin_addr, "DELETE", "/api/sites/site-b", &[], "").await;
+    assert_eq!(st_del_b, 200);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        TcpStream::connect(&extra_addr).await.is_err(),
+        "Deleted site's custom port {extra_port} should be unbound"
+    );
 }

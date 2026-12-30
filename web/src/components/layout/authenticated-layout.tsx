@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import { Outlet } from '@tanstack/react-router'
 import { setUnauthorizedListener } from '@/lib/api'
 import { getCookie } from '@/lib/cookies'
+import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 import { LayoutProvider } from '@/context/layout-provider'
 import { SearchProvider } from '@/context/search-provider'
@@ -17,6 +18,7 @@ type AuthenticatedLayoutProps = {
 }
 
 export function AuthenticatedLayout({ children }: AuthenticatedLayoutProps) {
+  const { t } = useI18n()
   const defaultOpen = getCookie('sidebar_state') !== 'false'
   const auth = useWafStore((s) => s.auth)
   const authChecked = useWafStore((s) => s.authChecked)
@@ -46,7 +48,9 @@ export function AuthenticatedLayout({ children }: AuthenticatedLayoutProps) {
     return (
       <div className='flex min-h-svh flex-col items-center justify-center gap-3 bg-background'>
         <NanoWafLogo className='size-9 text-foreground' />
-        <p className='text-sm text-muted-foreground'>正在连接 NanoWAF 控制台...</p>
+        <p className='text-sm text-muted-foreground'>
+          {t('Connecting to NanoWAF Console...', '正在连接 NanoWAF 控制台...')}
+        </p>
       </div>
     )
   }

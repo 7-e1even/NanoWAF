@@ -1,5 +1,5 @@
 # NanoWAF Configuration Example
-# 100% Open-Source Pure Rust AST Semantic & Anti-AI-Agent WAF
+# Reverse-proxy WAF with AST inspection, OpenAPI validation, and honeypot deception
 
 [server]
 # Public reverse-proxy listen address
@@ -33,10 +33,12 @@ max_headers = 100
 max_header_bytes = 16384
 max_json_depth = 32
 
-# Routes matched by longest path_prefix
+# Routes matched by port (if listen_ports is set), domain host, and longest path_prefix
 [[routes]]
 name = "default"
 path_prefix = "/"
+# Optional per-site custom listen ports (e.g. [80, 443] or [8081]); empty uses server.proxy_listen
+# listen_ports = [8080]
 upstream = "http://127.0.0.1:3000"
 
 [l1_web]
@@ -54,6 +56,13 @@ graphql_block_introspection = false
 
 [l2_agent]
 enabled = true
+# Master toggle for automatic IP banning (quarantine & sinkhole)
+auto_ban_enabled = true
+# Enable silent Sinkhole isolation on honeypot/canary hits
+sinkhole_enabled = true
+sinkhole_duration_secs = 900
+# Never auto-ban loopback IPs (127.0.0.1 / ::1) so local testing does not lock out the operator
+exempt_loopback_auto_ban = true
 # Sliding window in seconds for behavioral & mutation tracking
 window_secs = 300
 # Number of mutated attack retries on the same target before classifying as autonomous AI Agent

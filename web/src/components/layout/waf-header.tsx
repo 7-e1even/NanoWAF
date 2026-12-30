@@ -4,6 +4,7 @@ import { ChevronRight, LogOut, RefreshCw, Search as SearchIcon } from 'lucide-re
 import { toast } from 'sonner'
 import type { GuardMode } from '@/types/api'
 import { api } from '@/lib/api'
+import { useI18n } from '@/lib/i18n'
 import { useSearch } from '@/context/search-provider'
 import { useWafStore } from '@/stores/waf-store'
 import { Button } from '@/components/ui/button'
@@ -14,42 +15,47 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { LanguageSwitch } from '@/components/language-switch'
 import { Header } from '@/components/layout/header'
 import { ThemeSwitch } from '@/components/theme-switch'
-
-const MODE_LABELS: Record<GuardMode, string> = {
-  deceive: '反AI欺骗',
-  block: '硬阻断',
-  monitor: '观察模式',
-}
 
 export interface BreadcrumbItem {
   label: string
   to?: string
 }
 
-function deriveBreadcrumbs(pathname: string): BreadcrumbItem[] {
+function deriveBreadcrumbs(
+  pathname: string,
+  t: (en: string, zh: string) => string
+): BreadcrumbItem[] {
   const p = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname
-  if (p === '/') return [{ label: '统计报表' }]
-  if (p === '/sites') return [{ label: '防护应用' }]
-  if (p === '/attack') return [{ label: '攻击防护' }]
+  if (p === '/') return [{ label: t('Dashboard', '统计报表') }]
+  if (p === '/sites') return [{ label: t('Sites', '防护应用') }]
+  if (p === '/attack') return [{ label: t('Attack Protection', '攻击防护') }]
   if (p === '/attack/modules')
-    return [{ label: '攻击防护', to: '/attack' }, { label: '语义分析模块' }]
+    return [
+      { label: t('Attack Protection', '攻击防护'), to: '/attack' },
+      { label: t('Detection Modules', '语义分析模块') },
+    ]
   if (p === '/attack/quarantine')
-    return [{ label: '蜜罐反制', to: '/deception' }, { label: '黑洞隔离' }]
-  if (p === '/patches') return [{ label: '漏洞补丁' }]
-  if (p === '/acl') return [{ label: '黑白名单' }]
-  if (p === '/acl/rules') return [{ label: '黑白名单' }]
-  if (p === '/cc') return [{ label: 'CC 防护' }]
-  if (p === '/captcha') return [{ label: '人机验证' }]
-  if (p === '/auth-guard') return [{ label: '身份认证' }]
-  if (p === '/deception') return [{ label: '蜜罐反制' }]
-  if (p === '/settings') return [{ label: '通用设置' }]
-  return [{ label: '控制台' }]
+    return [
+      { label: t('Deception', '蜜罐反制'), to: '/deception' },
+      { label: t('Quarantine', '黑洞隔离') },
+    ]
+  if (p === '/patches') return [{ label: t('Virtual Patches', '漏洞补丁') }]
+  if (p === '/acl') return [{ label: t('Access & Bans', '封禁与黑白名单') }]
+  if (p === '/acl/rules') return [{ label: t('Access & Bans', '封禁与黑白名单') }]
+  if (p === '/cc') return [{ label: t('Rate Limiting', 'CC 防护') }]
+  if (p === '/captcha') return [{ label: t('CAPTCHA', '人机验证') }]
+  if (p === '/auth-guard') return [{ label: t('Authentication', '身份认证') }]
+  if (p === '/deception') return [{ label: t('Deception', '蜜罐反制') }]
+  if (p === '/settings') return [{ label: t('Settings', '通用设置') }]
+  return [{ label: t('Console', '控制台') }]
 }
 
 export function WafHeader({ breadcrumbs }: { breadcrumbs?: BreadcrumbItem[] }) {
   const pathname = useLocation({ select: (loc) => loc.pathname })
+  const { t } = useI18n()
   const { setOpen: setSearchOpen } = useSearch()
   const auth = useWafStore((s) => s.auth)
   const mode = useWafStore((s) => s.mode)
@@ -60,7 +66,13 @@ export function WafHeader({ breadcrumbs }: { breadcrumbs?: BreadcrumbItem[] }) {
   const [switching, setSwitching] = useState(false)
   const [reloading, setReloading] = useState(false)
 
-  const crumbs = breadcrumbs ?? deriveBreadcrumbs(pathname)
+  const modeLabels: Record<GuardMode, string> = {
+    deceive: t('Deceive', '反AI欺骗'),
+    block: t('Block', '硬阻断'),
+    monitor: t('Monitor', '观察模式'),
+  }
+
+  const crumbs = breadcrumbs ?? deriveBreadcrumbs(pathname, t)
 
   const handleModeChange = async (val: string) => {
     const next = val as GuardMode
@@ -69,9 +81,16 @@ export function WafHeader({ breadcrumbs }: { breadcrumbs?: BreadcrumbItem[] }) {
     try {
       await api.setMode(next)
       setMode(next)
-      toast.success(`全局防护模式已切换为「${MODE_LABELS[next]}」`)
+      toast.success(
+        t(
+          `Global guard mode switched to "${modeLabels[next]}"`,
+          `全局防护模式已切换为「${modeLabels[next]}」`
+        )
+      )
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '模式切换失败')
+      toast.error(
+        err instanceof Error ? err.message : t('Failed to switch mode', '模式切换失败')
+      )
     } finally {
       setSwitching(false)
     }
@@ -84,12 +103,19 @@ export function WafHeader({ breadcrumbs }: { breadcrumbs?: BreadcrumbItem[] }) {
       const res = await api.reloadRules()
       if (res.summary) {
         setRuleBundle(res.summary)
-        toast.success('规则包热重载成功', {
-          description: `${res.summary.web_rules_count} 条规则 · ${res.summary.honeypot_traps_count} 个陷阱`,
+        toast.success(t('Rule bundle hot-reloaded', '规则包热重载成功'), {
+          description: t(
+            `${res.summary.web_rules_count} rules · ${res.summary.honeypot_traps_count} traps`,
+            `${res.summary.web_rules_count} 条规则 · ${res.summary.honeypot_traps_count} 个陷阱`
+          ),
         })
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '规则包重载失败')
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to reload rule bundle', '规则包重载失败')
+      )
     } finally {
       setReloading(false)
     }
@@ -97,7 +123,7 @@ export function WafHeader({ breadcrumbs }: { breadcrumbs?: BreadcrumbItem[] }) {
 
   const handleLogout = async () => {
     await logout()
-    toast.info('已退出登录')
+    toast.info(t('Signed out', '已退出登录'))
   }
 
   const showLogout = Boolean(auth && !auth.auth_disabled)
@@ -106,7 +132,7 @@ export function WafHeader({ breadcrumbs }: { breadcrumbs?: BreadcrumbItem[] }) {
     <Header fixed>
       {/* Left: Calm SafeLine-style Breadcrumb */}
       <nav
-        aria-label='面包屑导航'
+        aria-label={t('Breadcrumb', '面包屑导航')}
         className='flex min-w-0 items-center gap-1.5 text-sm'
       >
         <Link
@@ -147,10 +173,10 @@ export function WafHeader({ breadcrumbs }: { breadcrumbs?: BreadcrumbItem[] }) {
           size='sm'
           onClick={() => setSearchOpen(true)}
           className='h-8 gap-2 border-border/70 bg-muted/30 px-2.5 text-xs font-normal text-muted-foreground hover:bg-muted/60 hover:text-foreground'
-          title='打开命令面板 (⌘K)'
+          title={t('Open command palette (⌘K)', '打开命令面板 (⌘K)')}
         >
           <SearchIcon className='size-3.5' />
-          <span className='hidden md:inline'>快速跳转</span>
+          <span className='hidden md:inline'>{t('Quick Jump', '快速跳转')}</span>
           <kbd className='pointer-events-none hidden rounded border bg-background px-1 font-mono text-[10px] font-medium text-muted-foreground sm:inline-block'>
             ⌘K
           </kbd>
@@ -164,7 +190,7 @@ export function WafHeader({ breadcrumbs }: { breadcrumbs?: BreadcrumbItem[] }) {
           <SelectTrigger
             size='sm'
             className='hidden h-8 w-[120px] border-border/70 text-xs sm:flex'
-            aria-label='全局防护模式'
+            aria-label={t('Global guard mode', '全局防护模式')}
           >
             <SelectValue />
           </SelectTrigger>
@@ -172,19 +198,19 @@ export function WafHeader({ breadcrumbs }: { breadcrumbs?: BreadcrumbItem[] }) {
             <SelectItem value='deceive'>
               <span className='inline-flex items-center gap-2'>
                 <span className='size-2 rounded-full bg-amber-500' />
-                反AI欺骗
+                {t('Deceive', '反AI欺骗')}
               </span>
             </SelectItem>
             <SelectItem value='block'>
               <span className='inline-flex items-center gap-2'>
                 <span className='size-2 rounded-full bg-destructive' />
-                硬阻断
+                {t('Block', '硬阻断')}
               </span>
             </SelectItem>
             <SelectItem value='monitor'>
               <span className='inline-flex items-center gap-2'>
                 <span className='size-2 rounded-full bg-muted-foreground' />
-                观察模式
+                {t('Monitor', '观察模式')}
               </span>
             </SelectItem>
           </SelectContent>
@@ -195,12 +221,14 @@ export function WafHeader({ breadcrumbs }: { breadcrumbs?: BreadcrumbItem[] }) {
           size='sm'
           onClick={handleReloadRules}
           disabled={reloading}
-          title='热重载外部规则包与蜜罐'
+          title={t('Hot reload rule bundle and honeypots', '热重载外部规则包与蜜罐')}
           className='hidden h-8 gap-1.5 border-border/70 text-xs lg:inline-flex'
         >
           <RefreshCw className={`size-3.5 ${reloading ? 'animate-spin' : ''}`} />
-          <span>重载规则</span>
+          <span>{t('Reload Rules', '重载规则')}</span>
         </Button>
+
+        <LanguageSwitch />
 
         <ThemeSwitch />
 
@@ -209,8 +237,8 @@ export function WafHeader({ breadcrumbs }: { breadcrumbs?: BreadcrumbItem[] }) {
             variant='ghost'
             size='icon'
             onClick={handleLogout}
-            title='退出登录'
-            aria-label='退出登录'
+            title={t('Sign out', '退出登录')}
+            aria-label={t('Sign out', '退出登录')}
             className='size-8'
           >
             <LogOut className='size-4' />

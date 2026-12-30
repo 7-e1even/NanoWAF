@@ -207,12 +207,22 @@ export interface RoutePolicy {
   disabled_rules: string[];
 }
 
+export interface ListenerStatus {
+  listen_addr: string;
+  port: number;
+  is_default: boolean;
+  active: boolean;
+  site_names: string[];
+  error?: string | null;
+}
+
 export interface RouteConfig {
   id: string;
   name: string;
   enabled: boolean;
   comment: string;
   hosts: string[];
+  listen_ports?: number[];
   path_prefix: string;
   upstream: string;
   upstreams: string[];
@@ -236,6 +246,7 @@ export interface RouteConfig {
 export interface SitesListResponse {
   sites: RouteConfig[];
   site_stats: Record<string, SiteTrafficCounter>;
+  listeners?: ListenerStatus[];
 }
 
 export interface SslCertConfig {
@@ -327,10 +338,39 @@ export interface PagedEventGroupsResponse {
 
 export interface QuarantinedClientInfo {
   client_id: string;
+  client_ip?: string;
+  ban_kind?: 'sinkhole' | 'ai_quarantine' | string;
   remaining_secs: number;
   agent_risk_score: number;
   mutation_events: number;
   reason: string;
+}
+
+export interface UnifiedBanEntry {
+  id: string;
+  source: 'sinkhole' | 'ai_quarantine' | 'cc_rate_limit' | string;
+  client_id: string;
+  client_ip: string;
+  reason: string;
+  remaining_secs: number;
+  agent_risk_score: number;
+  mutation_events: number;
+}
+
+export interface AutoBanPolicySnapshot {
+  auto_ban_enabled: boolean;
+  sinkhole_enabled: boolean;
+  sinkhole_duration_secs: number;
+  quarantine_secs: number;
+  exempt_loopback_auto_ban: boolean;
+  l2_enabled: boolean;
+  anti_ai_scanner_mode: ModuleMode;
+}
+
+export interface UnifiedBansResponse {
+  policy: AutoBanPolicySnapshot;
+  total: number;
+  bans: UnifiedBanEntry[];
 }
 
 // --- Protections ---
@@ -568,6 +608,10 @@ export interface L1WebConfig {
 
 export interface L2AgentConfig {
   enabled: boolean;
+  auto_ban_enabled?: boolean;
+  sinkhole_enabled?: boolean;
+  sinkhole_duration_secs?: number;
+  exempt_loopback_auto_ban?: boolean;
   window_secs: number;
   mutation_loop_threshold: number;
   break_feedback_loop: boolean;
@@ -588,6 +632,7 @@ export interface L2AgentConfig {
 
 export interface SystemSettingsResponse {
   server: ServerSettings;
+  listeners?: ListenerStatus[];
   schema: SchemaConfig;
   nanoscore: NanoScoreConfig;
   response_guard: ResponseGuardConfig;

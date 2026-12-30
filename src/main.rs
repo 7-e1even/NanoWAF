@@ -14,7 +14,7 @@ use tracing::info;
 #[command(
     name = "nanowaf",
     version,
-    about = "NanoWAF — 100% Open-Source Pure Rust AST Semantic & Anti-AI-Agent WAF"
+    about = "Single-binary Rust reverse-proxy WAF with AST inspection, OpenAPI validation, and honeypot deception"
 )]
 struct Cli {
     #[command(subcommand)]
