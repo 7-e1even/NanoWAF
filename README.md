@@ -33,7 +33,7 @@ Port `8080` serves the reverse proxy and `9090` serves the admin console. Config
 
 ### Prebuilt Binaries or Source
 
-Archives for Linux (x86_64, ARM64), macOS (Apple Silicon, Intel), and Windows (x86_64) are published on [GitHub Releases](https://github.com/7-e1even/NanoWAF/releases).
+Archives for Linux (x86_64, ARM64), macOS (Apple Silicon), and Windows (x86_64) are published on [GitHub Releases](https://github.com/7-e1even/NanoWAF/releases).
 
 To build from source:
 
@@ -130,7 +130,7 @@ cd web && pnpm install && pnpm build
 cd .. && cargo build --release
 ```
 
-Pushing a `v*` tag triggers the release workflow, which builds binaries for all five targets and publishes a `linux/amd64` + `linux/arm64` image to GHCR.
+Pushing a `v*` tag triggers the release workflow, which builds binaries for all four targets and publishes a `linux/amd64` + `linux/arm64` image to GHCR.
 
 ## Further Reading
 

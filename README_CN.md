@@ -33,7 +33,7 @@ docker compose up -d
 
 ### 预编译二进制或源码编译
 
-Linux（x86_64、ARM64）、macOS（Apple Silicon、Intel）和 Windows（x86_64）的预编译包发布在 [GitHub Releases](https://github.com/7-e1even/NanoWAF/releases)。
+Linux（x86_64、ARM64）、macOS（Apple Silicon）和 Windows（x86_64）的预编译包发布在 [GitHub Releases](https://github.com/7-e1even/NanoWAF/releases)。
 
 本地从源码编译：
 
@@ -130,7 +130,7 @@ cd web && pnpm install && pnpm build
 cd .. && cargo build --release
 ```
 
-推送 `v*` 标签会自动触发发版流水线，构建 5 个平台的二进制包，并将 `linux/amd64` + `linux/arm64` 多架构镜像推到 GHCR。
+推送 `v*` 标签会自动触发发版流水线，构建 4 个平台的二进制包，并将 `linux/amd64` + `linux/arm64` 多架构镜像推到 GHCR。
 
 ## 相关文档
 
