@@ -2003,7 +2003,7 @@ async fn test_dynamic_js_and_html_ast_protection_e2e() {
     use flate2::read::MultiGzDecoder;
     use flate2::write::GzEncoder;
     use flate2::Compression;
-    use nanowaf::config::DynamicStrength;
+    use nanowaf::config::{DynamicStrength, HtmlProtectMode};
     use std::io::{Read, Write};
 
     // Upstream serving:
@@ -2284,6 +2284,78 @@ console.log(runDemo(10));
     assert!(!html_obf.contains("INLINE_SECRET_TOKEN"));
     assert!(!html_obf.contains("sha384-localhash"), "Same-origin SRI must be stripped");
     assert!(html_obf.contains("sha384-cdnhash"), "Third-party CDN SRI must be preserved");
+
+    // 5. Hardcore Extreme + Full-Page Encrypted HTML Shell Mode via live proxy route
+    {
+        let mut cfg_w = core.config.write();
+        cfg_w.routes[0].dynamic_protect.strength = DynamicStrength::Extreme;
+        cfg_w.routes[0].dynamic_protect.html_mode = HtmlProtectMode::Shell;
+        cfg_w.routes[0].dynamic_protect.anti_debug = false;
+    }
+
+    let (st_sh1, _, body_sh1) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/portal",
+        &[
+            ("host", "dyn.example.com"),
+            ("x-forwarded-for", "10.12.0.5"),
+        ],
+        "",
+    )
+    .await;
+    let (st_sh2, _, body_sh2) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/portal",
+        &[
+            ("host", "dyn.example.com"),
+            ("x-forwarded-for", "10.12.0.5"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_sh1, 200);
+    assert_eq!(st_sh2, 200);
+    let sh1 = String::from_utf8(body_sh1).unwrap();
+    let sh2 = String::from_utf8(body_sh2).unwrap();
+    assert_ne!(sh1, sh2, "Encrypted HTML shell must be polymorphic per request");
+    assert!(!sh1.contains("<form"), "Original HTML tags must not appear in shell wire response");
+    assert!(!sh1.contains("Confidential Revenue Report"));
+    assert!(!sh1.contains("/admin/transfer"));
+    assert!(!sh1.contains("document.write"), "Shell bootloader must hide document.write");
+    assert!(!sh1.contains("eval("), "Shell bootloader must be zero-eval");
+
+    // Verify Extreme JS mode via live proxy executes identically in Node V8!
+    let (st_ext, _, body_ext) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/assets/app.js",
+        &[
+            ("host", "dyn.example.com"),
+            ("x-forwarded-for", "10.12.0.6"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_ext, 200);
+    let js_ext = String::from_utf8(body_ext).unwrap();
+    assert!(!js_ext.contains("eval("));
+    assert!(!js_ext.contains("/api/v1/secret-checkout"));
+    let ext_out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&js_ext)
+        .output()
+        .unwrap();
+    assert!(
+        ext_out.status.success(),
+        "Extreme obfuscated JS failed in Node: {}",
+        String::from_utf8_lossy(&ext_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ext_out.stdout).trim(),
+        r#"{"total":165,"endpoint":"/api/v1/secret-checkout"}"#
+    );
 }
 
 #[tokio::test]

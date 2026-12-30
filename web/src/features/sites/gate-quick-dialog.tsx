@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { AlertTriangle, Plus, Trash2 } from 'lucide-react'
-import type { CcAction, DynamicStrength, RouteConfig } from '@/types/api'
+import type { CcAction, DynamicStrength, HtmlProtectMode, RouteConfig } from '@/types/api'
 import { useI18n } from '@/lib/i18n'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -160,6 +160,9 @@ export function GateQuickDialog({
       next.dynamic_protect.exclude_paths = parsePaths(excludePathsText)
       if (!next.dynamic_protect.strength) {
         next.dynamic_protect.strength = 'standard'
+      }
+      if (!next.dynamic_protect.html_mode) {
+        next.dynamic_protect.html_mode = 'entity'
       }
     }
 
@@ -475,23 +478,28 @@ export function GateQuickDialog({
 
               <div className='grid gap-2'>
                 <Label>{t('Obfuscation Strength', '混淆强度')}</Label>
-                <div className='grid grid-cols-3 gap-2'>
+                <div className='grid grid-cols-2 gap-2 sm:grid-cols-4'>
                   {(
                     [
                       {
                         val: 'light' as DynamicStrength,
                         label: t('Light', '轻量'),
-                        hint: t('Vault + MBA + Entities', '加密池 + 表达式'),
+                        hint: t('Dual-Cipher Vault + MBA', '双层密池 + 表达式'),
                       },
                       {
                         val: 'standard' as DynamicStrength,
-                        label: t('Standard', '标准 (推荐)'),
-                        hint: t('+ Mangling + Opaque', '+ 语义重命名 + 谓词'),
+                        label: t('Standard', '标准'),
+                        hint: t('+ Mangling + Proxies', '+ 语义混淆 + 算子代理'),
                       },
                       {
                         val: 'aggressive' as DynamicStrength,
-                        label: t('Aggressive', '高强 (CFF)'),
-                        hint: t('+ Control-Flow Flattening', '+ 控制流平坦化'),
+                        label: t('Aggressive', '高强'),
+                        hint: t('+ Branching CFF + Seeds', '+ 动态状态机 + 种子MBA'),
+                      },
+                      {
+                        val: 'extreme' as DynamicStrength,
+                        label: t('Extreme', '极限 (最强)'),
+                        hint: t('Full CFG Web + Bitwise MBA', '全分支平坦化 + 变量MBA'),
                       },
                     ] as const
                   ).map((opt) => {
@@ -525,6 +533,62 @@ export function GateQuickDialog({
                   })}
                 </div>
               </div>
+
+              {draft.dynamic_protect.protect_html && (
+                <div className='grid gap-2'>
+                  <Label>{t('HTML Protection Mode', 'HTML 保护模式')}</Label>
+                  <div className='grid grid-cols-2 gap-2'>
+                    {(
+                      [
+                        {
+                          val: 'entity' as HtmlProtectMode,
+                          label: t('Entity & Inline AST', '实体随机化 (兼容 SSR/SEO)'),
+                          hint: t(
+                            'Zero flicker, strict CSP & SSR hydration safe',
+                            '零闪烁，兼容严格 CSP 与 React/Vue SSR'
+                          ),
+                        },
+                        {
+                          val: 'shell' as HtmlProtectMode,
+                          label: t('Encrypted Vault Shell', '全页密文壳 (抗静态爬)'),
+                          hint: t(
+                            'Zero plaintext HTML on wire, scattered shards + AST bootloader',
+                            '源码全加密分片 + AST 混淆引导器 + 防 Hook 解密'
+                          ),
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active =
+                        (draft.dynamic_protect.html_mode ?? 'entity') === opt.val
+                      return (
+                        <button
+                          key={opt.val}
+                          type='button'
+                          onClick={() =>
+                            setDraft({
+                              ...draft,
+                              dynamic_protect: {
+                                ...draft.dynamic_protect,
+                                html_mode: opt.val,
+                              },
+                            })
+                          }
+                          className={`rounded-md border p-2.5 text-left transition-colors ${
+                            active
+                              ? 'border-primary bg-muted font-medium'
+                              : 'border-border hover:bg-muted/40'
+                          }`}
+                        >
+                          <div className='text-xs font-medium'>{opt.label}</div>
+                          <div className='text-[11px] text-muted-foreground'>
+                            {opt.hint}
+                          </div>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
 
               <div className='space-y-2'>
                 <div className='flex items-center justify-between rounded-lg border p-3'>
@@ -580,12 +644,12 @@ export function GateQuickDialog({
                 <div className='flex items-center justify-between rounded-lg border p-3'>
                   <div>
                     <div className='text-sm'>
-                      {t('Anti-Debug & Anti-Beautify', '反调试与防格式化')}
+                      {t('Anti-Debug & Key-Bound Anti-Beautify', '反调试与密钥绑定防格式化')}
                     </div>
                     <div className='text-[11px] text-muted-foreground'>
                       {t(
-                        'CSP-safe DevTools timing guard & beautifier detection (opt-in)',
-                        '无 eval 的 DevTools 调试检测与反代码格式化保护（可选开启）'
+                        'Cryptographic FNV-1a key binding + anti-DevTools & anti-webdriver/hook guards',
+                        '代码格式化直接导致密钥静默失真 + 无 eval 反调试与反 WebDriver/Hook'
                       )}
                     </div>
                   </div>

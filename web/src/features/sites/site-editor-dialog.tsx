@@ -131,6 +131,7 @@ function createEmptySite(): RouteConfig {
       enabled: false,
       protect_html: true,
       protect_js: false,
+      html_mode: 'entity',
       strength: 'standard',
       anti_debug: false,
       paths: [],

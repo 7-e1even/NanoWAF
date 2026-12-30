@@ -577,11 +577,23 @@ impl Default for SiteAuthConfig {
 pub enum DynamicStrength {
     /// Fast AST string encryption, member property obfuscation, numeric MBA, and HTML entity/inline-JS protection
     Light,
-    /// (Default) Adds semantic scope-safe identifier mangling, multi-wrapper rotating RC4 string vault, and opaque predicates
+    /// (Default) Adds semantic scope-safe identifier mangling, multi-wrapper rotating dual-cipher string vault, string sharding, operator proxies, and opaque predicates
     #[default]
     Standard,
-    /// Adds switch-based control-flow flattening, double-indirection decoders, and heavier dead-code chaff
+    /// Adds dynamic branching state-machine control-flow flattening, runtime-seeded MBA, double-indirection decoders, and self-obfuscated runtime
     Aggressive,
+    /// Maximum anti-reverse-engineering: full dynamic branching CFF, heavy operator/call proxies, variable-dependent bitwise MBA, multi-shard strings, runtime self-obfuscation, and decoy CFG webs
+    Extreme,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HtmlProtectMode {
+    /// SSR-hydration & strict-CSP safe: randomized HTML entities, attribute/tag polymorphism, and inline `<script>` AST obfuscation
+    #[default]
+    Entity,
+    /// Hardcore full-page encrypted shell (surpasses SafeLine Chaos): scatters dual-cipher encrypted HTML shards across decoy DOM nodes and decrypts via an AST-obfuscated bootloader
+    Shell,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -590,9 +602,11 @@ pub struct SiteDynamicConfig {
     pub enabled: bool,
     pub protect_html: bool,
     pub protect_js: bool,
-    /// Polymorphic AST obfuscation depth ("light" | "standard" | "aggressive")
+    /// HTML protection mode ("entity" = SSR/CSP safe | "shell" = full-page encrypted vault shell)
+    pub html_mode: HtmlProtectMode,
+    /// Polymorphic AST obfuscation depth ("light" | "standard" | "aggressive" | "extreme")
     pub strength: DynamicStrength,
-    /// Inject CSP-safe anti-DevTools & anti-beautify runtime guard into obfuscated JS
+    /// Inject cryptographic anti-beautify key binding + CSP-safe anti-DevTools & anti-hook runtime guard
     pub anti_debug: bool,
     /// Inject a subtle dynamic SVG text watermark overlay into HTML responses
     pub watermark_enabled: bool,
@@ -622,6 +636,7 @@ impl Default for SiteDynamicConfig {
             enabled: false,
             protect_html: true,
             protect_js: false,
+            html_mode: HtmlProtectMode::Entity,
             strength: DynamicStrength::Standard,
             anti_debug: false,
             watermark_enabled: false,

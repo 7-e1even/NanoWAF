@@ -163,12 +163,14 @@ export interface SiteAuthConfig {
   exclude_paths: string[];
 }
 
-export type DynamicStrength = 'light' | 'standard' | 'aggressive';
+export type DynamicStrength = 'light' | 'standard' | 'aggressive' | 'extreme';
+export type HtmlProtectMode = 'entity' | 'shell';
 
 export interface SiteDynamicConfig {
   enabled: boolean;
   protect_html: boolean;
   protect_js: boolean;
+  html_mode?: HtmlProtectMode;
   strength?: DynamicStrength;
   anti_debug?: boolean;
   watermark_enabled?: boolean;
