@@ -8,7 +8,7 @@ NanoWAF is a reverse-proxy WAF written in Rust. It compiles to a single ~11 MB b
 
 Instead of relying solely on regex rule sets, requests pass through a normalization and anti-smuggling stage, lexical/AST analyzers for SQL, HTML5/JS, and shell payloads, optional OpenAPI 3.x schema validation, a small in-process GBDT scorer (`NanoScore`), and a hot-reloadable honeypot/tarpit layer.
 
-License: [AGPL-3.0](LICENSE) · Rust 2024 · English | [简体中文](README_CN.md)
+License: [AGPL-3.0](LICENSE) · English | [简体中文](README_CN.md)
 
 ## Quick Start
 

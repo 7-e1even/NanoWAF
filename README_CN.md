@@ -8,7 +8,7 @@ NanoWAF 是一个用 Rust 编写的反向代理 WAF。编译后是约 11 MB 的�
 
 请求经过协议归一化与反走私检查后，会由 SQL、HTML5/JS、Shell 词法/AST 引擎检测，并可选结合 OpenAPI 3.x 契约校验、进程内白盒 GBDT 评分（`NanoScore`）以及可热重载的蜜罐与拖延层。
 
-开源协议：[AGPL-3.0](LICENSE) · Rust 2024 · [English](README.md) | 简体中文
+开源协议：[AGPL-3.0](LICENSE) · [English](README.md) | 简体中文
 
 ## 快速开始
 
