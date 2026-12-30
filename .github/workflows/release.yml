@@ -35,11 +35,11 @@ jobs:
             target: aarch64-unknown-linux-gnu
             ext: ""
             archive: tar.gz
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             ext: ""
             archive: tar.gz
-          - os: macos-14
+          - os: macos-15
             target: x86_64-apple-darwin
             ext: ""
             archive: tar.gz
@@ -68,7 +68,7 @@ jobs:
           STAGE="dist/${NAME}"
           mkdir -p "${STAGE}"
           cp "target/${{ matrix.target }}/release/nanowaf" "${STAGE}/"
-          cp nanowaf.example.toml LICENSE README.md "${STAGE}/"
+          cp nanowaf.example.toml LICENSE README.md README_CN.md "${STAGE}/"
           cp -r rules "${STAGE}/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
           rm -rf "${STAGE}"
@@ -82,7 +82,7 @@ jobs:
           $stage = "dist/$name"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/nanowaf.exe" "$stage/"
-          Copy-Item nanowaf.example.toml, LICENSE, README.md "$stage/"
+          Copy-Item nanowaf.example.toml, LICENSE, README.md, README_CN.md "$stage/"
           Copy-Item -Recurse rules "$stage/"
           Compress-Archive -Path $stage -DestinationPath "dist/$name.zip"
           Remove-Item -Recurse -Force $stage

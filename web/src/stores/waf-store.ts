@@ -40,7 +40,7 @@ export const useWafStore = create<WafState>((set) => ({
         authenticated: false,
         auth_disabled: false,
         username: 'admin',
-        version: '0.1.0',
+        version: '0.2.0',
       }
       set({ auth: fallback, authChecked: true })
       return fallback
