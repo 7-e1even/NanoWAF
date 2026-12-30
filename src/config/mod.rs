@@ -2300,6 +2300,12 @@ pub struct L2AgentConfig {
     pub enabled: bool,
     /// Master toggle for automatic IP quarantine / sinkhole banning (false = inspect/block per request only, never persist IP bans)
     pub auto_ban_enabled: bool,
+    /// Isolation scope for quarantine & silent sinkhole:
+    /// - "ip_and_session" (default): correlate IP aliases + session/token/fingerprint (prevents same-IP header rotation)
+    /// - "session_only" (NAT-safe / never ban by IP): isolate strictly by Authorization/session Cookie,
+    ///   canary token, or exact client fingerprint without ever binding IP-wide aliases; also lets
+    ///   session/canary sinkhole keep running even when `auto_ban_enabled = false`.
+    pub ban_scope: String,
     /// Enable silent Sinkhole isolation when honeypot traps or canary replays are triggered
     pub sinkhole_enabled: bool,
     /// Duration in seconds for Sinkhole isolation (default 900s)
@@ -2341,6 +2347,7 @@ impl Default for L2AgentConfig {
         Self {
             enabled: true,
             auto_ban_enabled: true,
+            ban_scope: "ip_and_session".to_string(),
             sinkhole_enabled: true,
             sinkhole_duration_secs: 900,
             exempt_loopback_auto_ban: true,
@@ -2372,6 +2379,21 @@ impl Default for L2AgentConfig {
                 "/wp-login.php".to_string(),
                 "/actuator/env".to_string(),
             ],
+        }
+    }
+}
+
+impl L2AgentConfig {
+    /// Returns true when configured for NAT-safe IP-free isolation (`ban_scope = "session_only"`).
+    pub fn is_session_only_ban(&self) -> bool {
+        self.ban_scope.trim().eq_ignore_ascii_case("session_only")
+    }
+
+    pub fn normalized_ban_scope(&self) -> &'static str {
+        if self.is_session_only_ban() {
+            "session_only"
+        } else {
+            "ip_and_session"
         }
     }
 }

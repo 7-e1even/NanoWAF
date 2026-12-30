@@ -58,6 +58,8 @@ Each trap selects an `action`:
 
 Once an entity enters the sinkhole, subsequent requests from that entity (including rotated IPs carrying its tracking token) never touch the upstream. When `realistic_sinkhole = true` (default), NanoWAF synthesizes delayed JSON/HTML dead-end responses tailored to the requested method and route semantics (async write jobs, GraphQL, auth/users, orders/billing, or generic paginated resources) with follow-up cursors to drain AI agent reasoning steps and context budgets.
 
+For shared NAT/corporate/campus egress environments, set `[l2_agent].ban_scope = "session_only"` (or toggle **Never Ban by IP · Session & Token Only** in the Console ban policy dialog): NanoWAF never writes IP-wide alias bans, isolating strictly by `Authorization`, real session `Cookie`, canary token, or exact client fingerprint so legitimate users behind the same IP remain completely unaffected — and session/canary sinkhole remains operational even if `auto_ban_enabled = false`.
+
 ### 6. AI Crawler Policy & Behavioral Scraper Defense
 
 - `rules/agent_signatures.toml` includes a hot-reloadable `[[ai_crawlers]]` section covering major AI training/RAG/search crawlers (`GPTBot`, `ClaudeBot`, `PerplexityBot`, `Bytespider`, `Firecrawl`, `Crawl4AI`, etc.), governed by `[l2_agent].ai_crawler_action` (`deceive` | `block` | `challenge` | `monitor` | `allow`).

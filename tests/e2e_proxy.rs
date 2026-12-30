@@ -3714,3 +3714,177 @@ async fn test_phases_2_to_6_complete_safeline_replacement_e2e() {
     assert_eq!(core.cluster.list_slaves().len(), 1);
     assert_eq!(core.cluster.list_slaves()[0].node_name, "slave-e2e-1");
 }
+
+#[tokio::test]
+async fn test_e2e_nat_safe_session_only_mode_never_bans_shared_ip() {
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&upstream_hits);
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let upstream_app = Router::new().route(
+        "/api/orders",
+        get({
+            let c = Arc::clone(&hits_clone);
+            move || {
+                let c = Arc::clone(&c);
+                async move {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    "REAL_ORDERS_DATA"
+                }
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(upstream_listener, upstream_app).await.unwrap();
+    });
+
+    let proxy_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_probe.local_addr().unwrap().to_string();
+    drop(proxy_probe);
+
+    let admin_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_probe.local_addr().unwrap().to_string();
+    drop(admin_probe);
+
+    let mut cfg = AppConfig::default();
+    cfg.server.proxy_listen = proxy_addr.clone();
+    cfg.server.admin_listen = admin_addr.clone();
+    cfg.server.admin_no_auth = true;
+    cfg.server.mode = GuardMode::Deceive;
+    cfg.l2_agent.tarpit_base_ms = 20;
+    cfg.l2_agent.tarpit_max_ms = 50;
+    cfg.routes = vec![RouteConfig {
+        id: "site-nat".into(),
+        name: "nat-app".into(),
+        path_prefix: "/".into(),
+        upstream: format!("http://{upstream_addr}"),
+        upstreams: vec![format!("http://{upstream_addr}")],
+        ..Default::default()
+    }];
+
+    let core = NanoWafCore::new(cfg);
+    let p_core = core.clone();
+    let a_core = core.clone();
+    tokio::spawn(async move {
+        let _ = run_proxy_server(p_core).await;
+    });
+    tokio::spawn(async move {
+        let _ = nanowaf::admin::run_admin_server(a_core).await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Switch via Admin API to: auto_ban_enabled=false (NO IP bans!) + ban_scope="session_only" + sinkhole_enabled=true
+    let (st_pol, _, body_pol) = send_http_full(
+        &admin_addr,
+        "PUT",
+        "/api/bans/policy",
+        &[("content-type", "application/json")],
+        r#"{"auto_ban_enabled":false,"ban_scope":"session_only","sinkhole_enabled":true}"#,
+    )
+    .await;
+    assert_eq!(st_pol, 200);
+    let pol_json: serde_json::Value = serde_json::from_slice(&body_pol).unwrap();
+    assert_eq!(pol_json["policy"]["ban_scope"], "session_only");
+    assert_eq!(pol_json["policy"]["auto_ban_enabled"], false);
+    assert_eq!(pol_json["policy"]["sinkhole_enabled"], true);
+
+    let shared_nat_ip = "203.0.113.77";
+
+    // 1. AI Agent behind shared NAT IP hits decoy OpenAPI trap -> receives signed canary token and enters session-only Sinkhole!
+    let (st_trap, _, body_trap) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/.well-known/internal-openapi.yaml",
+        &[
+            ("x-forwarded-for", shared_nat_ip),
+            ("user-agent", "ReconAI/1.0"),
+            ("cookie", "sessionid=ai_bot_session_token_abc123"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_trap, 200);
+    let trap_str = String::from_utf8_lossy(&body_trap);
+    let key_pos = trap_str.find("ops_nw_").expect("canary token in trap") + "ops_".len();
+    let canary_tok = &trap_str[key_pos..key_pos + 30];
+
+    // 2. Same AI Agent requests real `/api/orders` -> trapped in Silent Sinkhole (0 upstream hits!)
+    let hits_before = upstream_hits.load(Ordering::Relaxed);
+    let (st_ai_same, _, body_ai_same) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/orders",
+        &[
+            ("x-forwarded-for", shared_nat_ip),
+            ("user-agent", "ReconAI/1.0"),
+            ("cookie", "sessionid=ai_bot_session_token_abc123"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_ai_same, 200);
+    let ai_same_s = String::from_utf8_lossy(&body_ai_same);
+    assert!(ai_same_s.contains("ORD-") && !ai_same_s.contains("REAL_ORDERS_DATA"));
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before);
+
+    // 3. Same AI Agent rotates to a BRAND-NEW residential proxy IP carrying ONLY the canary token -> STILL trapped in Sinkhole!
+    let proxy_ip_2 = "198.51.100.88";
+    let (st_ai_rot, _, body_ai_rot) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/orders",
+        &[
+            ("x-forwarded-for", proxy_ip_2),
+            ("user-agent", "RotatedProxyAgent/2.0"),
+            ("x-internal-key", &format!("ops_{canary_tok}")),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_ai_rot, 200);
+    let ai_rot_s = String::from_utf8_lossy(&body_ai_rot);
+    assert!(ai_rot_s.contains("ORD-") && !ai_rot_s.contains("REAL_ORDERS_DATA"));
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before);
+
+    // 4. Innocent human colleague on the EXACT SAME NAT IP (`203.0.113.77`) reaches real upstream 200 OK!
+    let (st_human1, _, body_human1) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/orders",
+        &[
+            ("x-forwarded-for", shared_nat_ip),
+            ("user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/126.0.0.0"),
+            ("accept-language", "en-US,en;q=0.9"),
+            ("cookie", "sessionid=legit_human_session_xyz987"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_human1, 200);
+    assert_eq!(
+        String::from_utf8_lossy(&body_human1),
+        "REAL_ORDERS_DATA",
+        "Innocent human behind same NAT IP must NEVER be sinkholed in session_only mode!"
+    );
+
+    // 5. Innocent human on the rotated IP (`198.51.100.88`) WITHOUT the canary token ALSO reaches real upstream 200 OK!
+    let (st_human2, _, body_human2) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/orders",
+        &[
+            ("x-forwarded-for", proxy_ip_2),
+            ("user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/126.0.0.0"),
+            ("accept-language", "en-US,en;q=0.9"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_human2, 200);
+    assert_eq!(
+        String::from_utf8_lossy(&body_human2),
+        "REAL_ORDERS_DATA",
+        "Innocent user on rotated proxy IP without canary token must NOT be sinkholed!"
+    );
+}

@@ -58,6 +58,8 @@ NanoWAF 的欺骗与反制能力通过 `rules/honeypots.toml`（以及放在 `ru
 
 实体进入黑洞后，后续请求（包括携带其追踪令牌的换 IP 请求）不再转发到上游。当 `realistic_sinkhole = true`（默认）时，NanoWAF 会按请求方法与路径语义（如写操作异步任务、GraphQL、账号/权限、订单/账单、常规分页资源）动态合成带延迟的拟真 JSON 或混沌 HTML 死胡同响应，并在其中返回分页游标与后续链接，持续消耗 AI Agent 的推理步数与上下文窗口。
 
+在公司出口、校园网等共享 NAT 场景下，可将 `[l2_agent].ban_scope = "session_only"`（或在控制台“封禁策略”中开启“不封 IP 模式”）：此时绝不按出口 IP 关联封禁，仅按 `Authorization`、真实会话 `Cookie`、金丝雀追踪令牌或精确客户端指纹精准隔离 AI，同一 NAT IP 下的正常人类用户完全不受影响；且即使关闭 `auto_ban_enabled = false`，会话/令牌级静默黑洞仍可独立生效。
+
 ### 6. AI 爬虫策略与隐蔽抓取行为检测
 
 - `rules/agent_signatures.toml` 中的 `[[ai_crawlers]]` 内置了主流 AI 训练/RAG/搜索爬虫特征（`GPTBot`、`ClaudeBot`、`PerplexityBot`、`Bytespider`、`Firecrawl`、`Crawl4AI` 等），由 `[l2_agent].ai_crawler_action` 控制动作（`deceive` | `block` | `challenge` | `monitor` | `allow`）。

@@ -318,6 +318,20 @@ impl AgentDefenseEngine {
         canary_hit: Option<u64>,
         canary_prefix: &str,
     ) -> (String, u64, bool) {
+        self.resolve_entity_with_options(req, canary_hit, canary_prefix, true)
+    }
+
+    /// Resolve a request's canonical entity ID with explicit control over IP-alias binding.
+    /// When `allow_ip_alias == false` (`ban_scope = "session_only"` / NAT-safe mode), this NEVER
+    /// writes to or reads from `ip_aliases`, guaranteeing zero collateral impact on other users
+    /// sharing the same NAT/office IP while still correlating authenticated sessions & canary tokens.
+    pub fn resolve_entity_with_options(
+        &self,
+        req: &RequestContext,
+        canary_hit: Option<u64>,
+        canary_prefix: &str,
+        allow_ip_alias: bool,
+    ) -> (String, u64, bool) {
         let base_id = self.compute_client_id_with_prefix(req, canary_prefix);
         if let Some(orig_hash) = canary_hit {
             let canonical = self
@@ -329,7 +343,9 @@ impl AgentDefenseEngine {
             if self.entity_aliases.len() < 100_000 {
                 self.entity_aliases.insert(new_hash, canonical.clone());
             }
-            self.bind_ip_alias(&req.client_ip, &canonical);
+            if allow_ip_alias {
+                self.bind_ip_alias(&req.client_ip, &canonical);
+            }
             return (canonical, orig_hash, true);
         }
         let cur_hash = xxh3_64(base_id.as_bytes());
@@ -338,14 +354,17 @@ impl AgentDefenseEngine {
             let canon_hash = xxh3_64(canonical.as_bytes());
             return (canonical, canon_hash, false);
         }
-        // If this IP is already bound to an actively sinkholed OR quarantined entity,
-        // keep binding it even if the attacker rotates User-Agent or adds/removes headers!
-        if let Some(ip_alias) = self.ip_aliases.get(&req.client_ip) {
-            let canonical = ip_alias.clone();
-            if self.is_sinkholed(&canonical).is_some() || self.is_quarantined(&canonical).is_some()
-            {
-                let canon_hash = xxh3_64(canonical.as_bytes());
-                return (canonical, canon_hash, false);
+        // In ip_and_session mode, keep binding an IP already linked to an actively sinkholed/quarantined entity
+        // even if the attacker rotates User-Agent or tweaks headers. Skipped in NAT-safe `session_only` mode!
+        if allow_ip_alias {
+            if let Some(ip_alias) = self.ip_aliases.get(&req.client_ip) {
+                let canonical = ip_alias.clone();
+                if self.is_sinkholed(&canonical).is_some()
+                    || self.is_quarantined(&canonical).is_some()
+                {
+                    let canon_hash = xxh3_64(canonical.as_bytes());
+                    return (canonical, canon_hash, false);
+                }
             }
         }
         if self.entity_aliases.len() < 100_000 {
@@ -363,6 +382,17 @@ impl AgentDefenseEngine {
 
     /// Put a confirmed attacker entity into silent Sinkhole isolation (zero upstream forwarding).
     pub fn enter_sinkhole(&self, client_id: &str, duration_secs: u64, reason: String) {
+        self.enter_sinkhole_scoped(client_id, duration_secs, reason, true);
+    }
+
+    /// Put an attacker entity into silent Sinkhole isolation, optionally skipping IP-wide alias binding (NAT-safe).
+    pub fn enter_sinkhole_scoped(
+        &self,
+        client_id: &str,
+        duration_secs: u64,
+        reason: String,
+        bind_ip: bool,
+    ) {
         let now = Instant::now();
         let mut entry = self
             .clients
@@ -374,12 +404,25 @@ impl AgentDefenseEngine {
         state.sinkhole_until = Some(now + Duration::from_secs(duration_secs.max(30)));
         state.sinkhole_reason = reason;
         drop(entry);
-        let ip = extract_ip_from_client_id(client_id);
-        self.bind_ip_alias(&ip, client_id);
+        if bind_ip {
+            let ip = extract_ip_from_client_id(client_id);
+            self.bind_ip_alias(&ip, client_id);
+        }
     }
 
     /// Put a confirmed attacker entity into standard quarantine.
     pub fn enter_quarantine(&self, client_id: &str, duration_secs: u64, reason: String) {
+        self.enter_quarantine_scoped(client_id, duration_secs, reason, true);
+    }
+
+    /// Put an attacker entity into quarantine, optionally skipping IP-wide alias binding (NAT-safe).
+    pub fn enter_quarantine_scoped(
+        &self,
+        client_id: &str,
+        duration_secs: u64,
+        reason: String,
+        bind_ip: bool,
+    ) {
         let now = Instant::now();
         let mut entry = self
             .clients
@@ -391,8 +434,10 @@ impl AgentDefenseEngine {
         state.quarantined_until = Some(now + Duration::from_secs(duration_secs.max(30)));
         state.quarantine_reason = reason;
         drop(entry);
-        let ip = extract_ip_from_client_id(client_id);
-        self.bind_ip_alias(&ip, client_id);
+        if bind_ip {
+            let ip = extract_ip_from_client_id(client_id);
+            self.bind_ip_alias(&ip, client_id);
+        }
     }
 
     /// Escalate client risk from external edge gates (e.g. headless browser telemetry caught in PoW CAPTCHA).
@@ -555,6 +600,8 @@ impl AgentDefenseEngine {
         let state = entry.value_mut();
         state.prune(now, window);
 
+        let session_only = cfg.is_session_only_ban();
+        let allow_ip_ban = !session_only;
         let allow_auto_ban =
             cfg.auto_ban_enabled && !(cfg.exempt_loopback_auto_ban && is_loopback_ip(&req.client_ip));
 
@@ -608,7 +655,7 @@ impl AgentDefenseEngine {
                 state.quarantined_until = Some(now + Duration::from_secs(cfg.quarantine_secs));
                 state.quarantine_reason = format!("honeypot_hit({})", extraction.canonical_path);
                 quarantined = true;
-                should_bind_ip = true;
+                should_bind_ip = allow_ip_ban;
             }
             break_feedback_loop = cfg.break_feedback_loop;
             tarpit_ms = cfg.tarpit_base_ms;
@@ -809,7 +856,8 @@ impl AgentDefenseEngine {
             let mut ip_route_mutations = 0usize;
             let mut ip_cross_mutations = 0usize;
 
-            let track_ip_bucket = !req.client_ip.is_empty() && req.client_ip != "unknown";
+            let track_ip_bucket =
+                allow_ip_ban && !req.client_ip.is_empty() && req.client_ip != "unknown";
             if track_ip_bucket && self.ip_mutations.len() < cfg.max_tracked_clients {
                 let mut ip_entry = self
                     .ip_mutations
@@ -897,7 +945,7 @@ impl AgentDefenseEngine {
                             )
                         };
                     quarantined = true;
-                    should_bind_ip = true;
+                    should_bind_ip = allow_ip_ban;
                 }
 
                 findings.push(Finding {
@@ -1672,5 +1720,108 @@ mod tests {
             }
         }
         assert!(!human_flagged, "Normal browser loading static assets must NOT be flagged");
+    }
+
+    #[test]
+    fn test_session_only_ban_scope_protects_shared_nat_colleagues() {
+        let engine = AgentDefenseEngine::new();
+        let rules = RuleStore::load(None).unwrap();
+        let bundle = rules.snapshot();
+        let mut cfg = L2AgentConfig::default();
+        cfg.ban_scope = "session_only".into();
+        let srv_cfg = crate::config::ServerConfig::default();
+
+        let shared_nat_ip = "203.0.113.55";
+
+        // Attacker AI on shared NAT IP with session cookie triggers 3 SQLi mutations -> quarantined
+        let payloads = ["1' OR 1=1--", "1 UNION SELECT 1,2--", "1' AND SLEEP(5)#"];
+        let mut last_ev = None;
+        for sample in payloads {
+            let req = mk_req(
+                shared_nat_ip,
+                "GET",
+                "/api/search",
+                &[
+                    ("user-agent", "AttackerBot/1.0"),
+                    ("cookie", "sessionid=ai_attacker_session_99999"),
+                ],
+            );
+            let (_, ext) = inspect_protocol_and_extract(&req, &srv_cfg, true);
+            let (cid, _, _) =
+                engine.resolve_entity_with_options(&req, None, CANARY_PREFIX, false);
+            let prior = vec![Finding {
+                layer: Layer::L1WebSemantic,
+                category: "sqli".into(),
+                rule_id: "L1-SQLI-TEST".into(),
+                severity: Severity::High,
+                score: 85,
+                location: "query.q".into(),
+                matched_sample: sample.to_string(),
+                explanation: "test".into(),
+                token_trace: None,
+            }];
+            last_ev = Some(engine.evaluate_with_id(
+                cid,
+                &req,
+                &ext,
+                &prior,
+                &cfg,
+                &bundle.agent_sigs,
+            ));
+        }
+        assert!(last_ev.unwrap().quarantined);
+
+        // 1. Same attacker rotating to a BRAND-NEW IP with same session cookie stays quarantined!
+        let rotated_ai = mk_req(
+            "198.51.100.99",
+            "GET",
+            "/api/home",
+            &[
+                ("user-agent", "Mozilla/5.0 Chrome/126.0"),
+                ("cookie", "sessionid=ai_attacker_session_99999"),
+            ],
+        );
+        let (_, ext_rot) = inspect_protocol_and_extract(&rotated_ai, &srv_cfg, true);
+        let (cid_rot, _, _) =
+            engine.resolve_entity_with_options(&rotated_ai, None, CANARY_PREFIX, false);
+        let ev_rot = engine.evaluate_with_id(
+            cid_rot,
+            &rotated_ai,
+            &ext_rot,
+            &[],
+            &cfg,
+            &bundle.agent_sigs,
+        );
+        assert!(
+            ev_rot.quarantined,
+            "Rotated IP carrying attacker session cookie must stay quarantined"
+        );
+
+        // 2. Innocent human colleague behind the EXACT SAME NAT IP is completely unaffected!
+        let colleague = mk_req(
+            shared_nat_ip,
+            "GET",
+            "/api/home",
+            &[
+                ("user-agent", "Mozilla/5.0 (Macintosh) Chrome/126.0.0.0"),
+                ("accept-language", "en-US,en;q=0.9"),
+                ("cookie", "sessionid=innocent_human_session_11111"),
+            ],
+        );
+        let (_, ext_col) = inspect_protocol_and_extract(&colleague, &srv_cfg, true);
+        let (cid_col, _, _) =
+            engine.resolve_entity_with_options(&colleague, None, CANARY_PREFIX, false);
+        let ev_col = engine.evaluate_with_id(
+            cid_col,
+            &colleague,
+            &ext_col,
+            &[],
+            &cfg,
+            &bundle.agent_sigs,
+        );
+        assert!(
+            !ev_col.quarantined && ev_col.findings.is_empty(),
+            "Innocent colleague on same NAT IP must NOT be banned in session_only mode!"
+        );
     }
 }

@@ -412,6 +412,7 @@ export const api = {
   getBans: () => request<UnifiedBansResponse>('/api/bans'),
   updateBanPolicy: (patch: {
     auto_ban_enabled?: boolean
+    ban_scope?: 'ip_and_session' | 'session_only'
     sinkhole_enabled?: boolean
     sinkhole_duration_secs?: number
     quarantine_secs?: number

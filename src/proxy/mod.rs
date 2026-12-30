@@ -1544,12 +1544,23 @@ async fn handle_request(
                     let allow_auto_ban = cfg.l2_agent.auto_ban_enabled
                         && !(cfg.l2_agent.exempt_loopback_auto_ban
                             && is_loopback_ip(&ctx.client_ip));
+                    let session_only = cfg.l2_agent.is_session_only_ban();
                     if allow_auto_ban {
-                        core.agent.enter_quarantine(
-                            &ctx.client_ip,
-                            hit.ban_secs.max(60),
-                            hit.rule_name.clone(),
-                        );
+                        if session_only {
+                            let entity_id = core.agent.compute_client_id(&ctx);
+                            core.agent.enter_quarantine_scoped(
+                                &entity_id,
+                                hit.ban_secs.max(60),
+                                hit.rule_name.clone(),
+                                false,
+                            );
+                        } else {
+                            core.agent.enter_quarantine(
+                                &ctx.client_ip,
+                                hit.ban_secs.max(60),
+                                hit.rule_name.clone(),
+                            );
+                        }
                     }
                     core.record_gate_event(
                         &ctx,

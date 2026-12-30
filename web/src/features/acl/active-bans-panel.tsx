@@ -284,9 +284,11 @@ export function ActiveBansPanel({
                   }`}
                 />
                 <span>
-                  {policy.auto_ban_enabled
-                    ? t('Auto-Ban On', '自动封 IP 已开启')
-                    : t('Auto-Ban Off', '自动封 IP 已关闭')}
+                  {policy.ban_scope === 'session_only'
+                    ? t('IP-Free · Session/Token Only', '不封 IP · 仅隔离会话/令牌')
+                    : policy.auto_ban_enabled
+                      ? t('Auto-Ban On', '自动封 IP 已开启')
+                      : t('Auto-Ban Off', '自动封 IP 已关闭')}
                 </span>
                 {policy.exempt_loopback_auto_ban && (
                   <>
@@ -567,17 +569,76 @@ export function ActiveBansPanel({
                 )}
               </div>
 
+              {/* Strategy Row 1.5: NAT-Safe IP-Free Mode (Session / Canary Token Only) */}
+              <div className='rounded-xl border border-border/70 bg-card p-4 shadow-2xs'>
+                <div className='flex items-center justify-between gap-4'>
+                  <div className='flex items-center gap-3.5'>
+                    <Switch
+                      checked={policy.ban_scope === 'session_only'}
+                      disabled={savingPolicy}
+                      onCheckedChange={(v) =>
+                        patchPolicy(
+                          { ban_scope: v ? 'session_only' : 'ip_and_session' },
+                          v
+                            ? t(
+                                'NAT-safe mode enabled: never ban by IP (isolate by session/token only)',
+                                '已开启不封 IP 模式：仅按会话/追踪令牌隔离，不误杀同 IP 正常用户'
+                              )
+                            : t(
+                                'Switched to IP + Session correlation mode',
+                                '已切回 IP + 会话联合隔离模式'
+                              )
+                        )
+                      }
+                    />
+                    <div className='space-y-0.5'>
+                      <div className='text-sm font-medium text-foreground'>
+                        {t(
+                          'Never Ban by IP · Session & Token Only (NAT-Safe)',
+                          '不封 IP 模式（仅按会话 / 追踪令牌隔离 · 防 NAT 误杀）'
+                        )}
+                      </div>
+                      <p className='text-xs text-muted-foreground'>
+                        {isZh ? (
+                          <>
+                            开启后绝不按出口 IP 封禁，仅针对异常 AI 的{' '}
+                            <span className='font-mono text-foreground/80'>
+                              Authorization / Session Cookie / 追踪令牌
+                            </span>{' '}
+                            或精确指纹实施隔离与静默黑洞；即使关闭上方“自动封 IP”，蜜罐黑洞仍可独立运行
+                          </>
+                        ) : (
+                          <>
+                            Never bind IP-wide bans across shared NAT/office IPs — isolate strictly by{' '}
+                            <span className='font-mono text-foreground/80'>
+                              Authorization / Session Cookie / Canary Token
+                            </span>{' '}
+                            or exact fingerprint; keeps session/canary sinkhole active even when Auto IP Ban is off
+                          </>
+                        )}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               {/* Strategy Row 2: Honeypot Sinkhole */}
               <div
                 className={`rounded-xl border border-border/70 bg-card p-4 shadow-2xs ${
-                  !policy.auto_ban_enabled ? 'opacity-55' : ''
+                  !policy.auto_ban_enabled && policy.ban_scope !== 'session_only'
+                    ? 'opacity-55'
+                    : ''
                 }`}
               >
                 <div className='flex items-center justify-between gap-4'>
                   <div className='flex items-center gap-3.5'>
                     <Switch
                       checked={policy.sinkhole_enabled}
-                      disabled={savingPolicy || !policy.auto_ban_enabled}
+                      disabled={
+                        savingPolicy ||
+                        (!policy.auto_ban_enabled &&
+                          policy.ban_scope !== 'session_only')
+                      }
                       onCheckedChange={(v) =>
                         patchPolicy(
                           { sinkhole_enabled: v },
@@ -594,7 +655,11 @@ export function ActiveBansPanel({
                       <p className='text-xs text-muted-foreground'>
                         {isZh ? (
                           <>
-                            当某 IP 探测{' '}
+                            当某{' '}
+                            {policy.ban_scope === 'session_only'
+                              ? '会话/令牌'
+                              : 'IP'}{' '}
+                            探测{' '}
                             <span className='font-mono text-foreground/80'>
                               /swagger-ui.html
                             </span>
@@ -612,7 +677,11 @@ export function ActiveBansPanel({
                           </>
                         ) : (
                           <>
-                            When an IP hits decoy traps like{' '}
+                            When{' '}
+                            {policy.ban_scope === 'session_only'
+                              ? 'a session/token'
+                              : 'an IP'}{' '}
+                            hits decoy traps like{' '}
                             <span className='font-mono text-foreground/80'>
                               /swagger-ui.html
                             </span>{' '}
@@ -636,7 +705,10 @@ export function ActiveBansPanel({
                     type='button'
                     variant='ghost'
                     size='sm'
-                    disabled={!policy.auto_ban_enabled}
+                    disabled={
+                      !policy.auto_ban_enabled &&
+                      policy.ban_scope !== 'session_only'
+                    }
                     className='h-7 shrink-0 text-xs text-teal-600 hover:text-teal-700 dark:text-teal-400'
                     onClick={() =>
                       setEditingRow(

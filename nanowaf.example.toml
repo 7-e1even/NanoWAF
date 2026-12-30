@@ -58,6 +58,11 @@ graphql_block_introspection = false
 enabled = true
 # Master toggle for automatic IP banning (quarantine & sinkhole)
 auto_ban_enabled = true
+# Isolation scope:
+# - "ip_and_session" (default): correlate IP aliases + session/token/fingerprint
+# - "session_only" (NAT-safe / never ban by IP): isolate strictly by session Cookie, Authorization,
+#   canary token, or exact fingerprint without banning shared NAT IPs (sinkhole stays active even if auto_ban_enabled = false)
+ban_scope = "ip_and_session"
 # Enable silent Sinkhole isolation on honeypot/canary hits
 sinkhole_enabled = true
 sinkhole_duration_secs = 900

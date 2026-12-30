@@ -495,6 +495,7 @@ export interface UnifiedBanEntry {
 
 export interface AutoBanPolicySnapshot {
   auto_ban_enabled: boolean;
+  ban_scope?: 'ip_and_session' | 'session_only' | string;
   sinkhole_enabled: boolean;
   sinkhole_duration_secs: number;
   quarantine_secs: number;
@@ -767,6 +768,7 @@ export interface L1WebConfig {
 export interface L2AgentConfig {
   enabled: boolean;
   auto_ban_enabled?: boolean;
+  ban_scope?: 'ip_and_session' | 'session_only' | string;
   sinkhole_enabled?: boolean;
   sinkhole_duration_secs?: number;
   exempt_loopback_auto_ban?: boolean;

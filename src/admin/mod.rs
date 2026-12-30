@@ -2563,6 +2563,7 @@ struct UnifiedBanEntry {
 #[derive(Serialize)]
 struct AutoBanPolicySnapshot {
     auto_ban_enabled: bool,
+    ban_scope: String,
     sinkhole_enabled: bool,
     sinkhole_duration_secs: u64,
     quarantine_secs: u64,
@@ -2616,6 +2617,7 @@ async fn list_bans_handler(State(state): State<AdminState>) -> Json<UnifiedBansR
     Json(UnifiedBansResponse {
         policy: AutoBanPolicySnapshot {
             auto_ban_enabled: cfg.l2_agent.auto_ban_enabled,
+            ban_scope: cfg.l2_agent.normalized_ban_scope().to_string(),
             sinkhole_enabled: cfg.l2_agent.sinkhole_enabled,
             sinkhole_duration_secs: cfg.l2_agent.sinkhole_duration_secs,
             quarantine_secs: cfg.l2_agent.quarantine_secs,
@@ -2631,6 +2633,7 @@ async fn list_bans_handler(State(state): State<AdminState>) -> Json<UnifiedBansR
 #[derive(Deserialize)]
 struct UpdateBanPolicyRequest {
     auto_ban_enabled: Option<bool>,
+    ban_scope: Option<String>,
     sinkhole_enabled: Option<bool>,
     sinkhole_duration_secs: Option<u64>,
     quarantine_secs: Option<u64>,
@@ -2644,6 +2647,13 @@ async fn update_ban_policy_handler(
     state.core.update_config(|cfg| {
         if let Some(v) = body.auto_ban_enabled {
             cfg.l2_agent.auto_ban_enabled = v;
+        }
+        if let Some(ref scope) = body.ban_scope {
+            cfg.l2_agent.ban_scope = if scope.trim().eq_ignore_ascii_case("session_only") {
+                "session_only".to_string()
+            } else {
+                "ip_and_session".to_string()
+            };
         }
         if let Some(v) = body.sinkhole_enabled {
             cfg.l2_agent.sinkhole_enabled = v;
@@ -2663,6 +2673,7 @@ async fn update_ban_policy_handler(
         "ok": true,
         "policy": AutoBanPolicySnapshot {
             auto_ban_enabled: cfg.l2_agent.auto_ban_enabled,
+            ban_scope: cfg.l2_agent.normalized_ban_scope().to_string(),
             sinkhole_enabled: cfg.l2_agent.sinkhole_enabled,
             sinkhole_duration_secs: cfg.l2_agent.sinkhole_duration_secs,
             quarantine_secs: cfg.l2_agent.quarantine_secs,

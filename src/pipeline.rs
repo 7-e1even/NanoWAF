@@ -1594,11 +1594,16 @@ impl NanoWafCore {
         let cfg = self.config.read().clone();
         let bundle = self.rules.snapshot();
         let signer = CanarySigner::global();
+        let session_only = cfg.l2_agent.is_session_only_ban();
         let is_loopback_exempt =
             cfg.l2_agent.exempt_loopback_auto_ban && is_loopback_ip(&req.client_ip);
         let allow_auto_ban = cfg.l2_agent.auto_ban_enabled && !is_loopback_exempt;
-        let effective_sinkhole_enabled =
-            allow_auto_ban && cfg.l2_agent.sinkhole_enabled && bundle.deception.sinkhole.enabled;
+        // In NAT-safe `session_only` mode, Sinkhole never bans an IP (only isolates the session/token/fingerprint),
+        // so it can stay active even when `auto_ban_enabled = false`!
+        let effective_sinkhole_enabled = (allow_auto_ban || (session_only && !is_loopback_exempt))
+            && cfg.l2_agent.sinkhole_enabled
+            && bundle.deception.sinkhole.enabled;
+        let allow_canary_tracking = allow_auto_ban || effective_sinkhole_enabled;
         let effective_sinkhole_secs = cfg
             .l2_agent
             .sinkhole_duration_secs
@@ -1606,17 +1611,17 @@ impl NanoWafCore {
 
         let canary_prefix = bundle.deception.sinkhole.effective_canary_prefix();
         let raw_canary = signer.extract_from_request_with_ts_and_prefix(req, &canary_prefix);
-        // Any canary token issued before an explicit Unban/Clear — or carried by a loopback-exempt/auto-ban-disabled client —
+        // Any canary token issued before an explicit Unban/Clear — or carried when tracking is disabled/loopback-exempt —
         // must NEVER trigger re-banning; instead mark those cookie names for automatic browser cleanup (`Max-Age=0`).
         let canary_is_stale_or_ignored = match raw_canary {
             Some((eh, ts, _)) => {
-                !allow_auto_ban || self.agent.is_canary_revoked(eh, &req.client_ip, ts)
+                !allow_canary_tracking || self.agent.is_canary_revoked(eh, &req.client_ip, ts)
             }
             None => false,
         };
         let clear_cookies: Vec<String> = if canary_is_stale_or_ignored {
             signer.find_stale_canary_cookie_names_with_prefix(req, &canary_prefix, |eh, ts| {
-                !allow_auto_ban || self.agent.is_canary_revoked(eh, &req.client_ip, ts)
+                !allow_canary_tracking || self.agent.is_canary_revoked(eh, &req.client_ip, ts)
             })
         } else {
             Vec::new()
@@ -1629,10 +1634,11 @@ impl NanoWafCore {
 
         let (client_id, entity_hash, canary_correlated) = self
             .agent
-            .resolve_entity_with_canary_and_prefix(
+            .resolve_entity_with_options(
                 req,
                 canary_extract.as_ref().map(|(h, _)| *h),
                 &canary_prefix,
+                !session_only,
             );
         let fresh_token = signer.issue_with_prefix(entity_hash, &canary_prefix);
 
@@ -1814,12 +1820,15 @@ impl NanoWafCore {
                 .as_ref()
                 .map(|(_, t)| t.clone())
                 .unwrap_or_default();
-            self.agent.enter_sinkhole(
+            self.agent.enter_sinkhole_scoped(
                 &client_id,
                 effective_sinkhole_secs,
                 format!("canary_token_replay({})", req.client_ip),
+                !session_only,
             );
-            self.agent.bind_ip_alias(&req.client_ip, &client_id);
+            if !session_only {
+                self.agent.bind_ip_alias(&req.client_ip, &client_id);
+            }
             findings.push(Finding {
                 layer: Layer::L2AntiAgent,
                 category: "canary_correlation".into(),
@@ -1853,19 +1862,25 @@ impl NanoWafCore {
                 let trap_id = trap_resp.trap_id.clone();
                 let trap_act = trap_resp.trap_action.to_ascii_lowercase();
                 if trap_act == "sinkhole" && effective_sinkhole_enabled {
-                    self.agent.enter_sinkhole(
+                    self.agent.enter_sinkhole_scoped(
                         &client_id,
                         effective_sinkhole_secs,
                         format!("trap_hit({trap_id})"),
+                        !session_only,
                     );
-                    self.agent.bind_ip_alias(&req.client_ip, &client_id);
+                    if !session_only {
+                        self.agent.bind_ip_alias(&req.client_ip, &client_id);
+                    }
                 } else if trap_act == "quarantine" && allow_auto_ban {
-                    self.agent.enter_quarantine(
+                    self.agent.enter_quarantine_scoped(
                         &client_id,
                         cfg.l2_agent.quarantine_secs,
                         format!("trap_hit({trap_id})"),
+                        !session_only,
                     );
-                    self.agent.bind_ip_alias(&req.client_ip, &client_id);
+                    if !session_only {
+                        self.agent.bind_ip_alias(&req.client_ip, &client_id);
+                    }
                 }
 
                 let rule_id = if cfg
