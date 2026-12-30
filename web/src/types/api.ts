@@ -153,11 +153,17 @@ export interface SiteAuthConfig {
   exclude_paths: string[];
 }
 
+export type DynamicStrength = 'light' | 'standard' | 'aggressive';
+
 export interface SiteDynamicConfig {
   enabled: boolean;
   protect_html: boolean;
   protect_js: boolean;
+  strength?: DynamicStrength;
+  anti_debug?: boolean;
   paths: string[];
+  exclude_paths?: string[];
+  max_body_bytes?: number;
 }
 
 export interface SiteCcConfig {

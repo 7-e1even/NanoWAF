@@ -48,6 +48,15 @@ rust-embed = "8"
 mime_guess = "2"
 sha2 = "0.10"
 rcgen = "0.13"
+oxc_allocator = "0.165.1"
+oxc_ast = "0.165.1"
+oxc_ast_visit = "0.165.1"
+oxc_codegen = "0.165.1"
+oxc_parser = "0.165.1"
+oxc_semantic = "0.165.1"
+oxc_span = "0.165.1"
+oxc_str = "0.165.1"
+oxc_syntax = "0.165.1"
 
 [profile.release]
 opt-level = 3

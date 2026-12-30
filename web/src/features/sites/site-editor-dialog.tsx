@@ -86,7 +86,11 @@ function createEmptySite(): RouteConfig {
       enabled: false,
       protect_html: true,
       protect_js: false,
+      strength: 'standard',
+      anti_debug: false,
       paths: [],
+      exclude_paths: [],
+      max_body_bytes: 2 * 1024 * 1024,
     },
     cc: {
       enabled: false,

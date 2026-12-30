@@ -1,3 +1,4 @@
+pub mod dynamic;
 pub mod gates;
 pub mod ja4;
 pub mod sni;
@@ -1359,6 +1360,7 @@ async fn forward_to_upstream(
 
     let orig_client_host = ctx.header("host").filter(|h| !h.is_empty());
     let preserve_host = route.preserve_host && orig_client_host.is_some();
+    let dynamic_path_active = dynamic::dynamic_path_matches(&route.dynamic_protect, &ctx.path);
 
     let build_upstream_req = |body_clone: Bytes| -> Result<Request<Full<Bytes>>> {
         let mut req_builder = Request::builder().method(method).uri(path_and_query);
@@ -1373,6 +1375,13 @@ async fn forward_to_upstream(
                     | "transfer-encoding"
                     | "content-length"
             ) {
+                continue;
+            }
+            // Strip conditional cache validators on dynamically protected paths so upstream
+            // serves full 200 bodies instead of 304 and every visit gets freshly polymorphic code.
+            if dynamic_path_active
+                && matches!(kl.as_str(), "if-none-match" | "if-modified-since")
+            {
                 continue;
             }
             if preserve_host
@@ -1575,7 +1584,15 @@ async fn forward_to_upstream(
         .as_deref()
         .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
         .unwrap_or(false);
-    let is_encoded_resp = resp_parts.headers.contains_key("content-encoding");
+    let resp_encoding = resp_parts
+        .headers
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let is_encoded_resp = resp_encoding.is_some();
+    let dynamic_eligible = dynamic_path_active
+        && status.is_success()
+        && dynamic::content_type_is_dynamic_target(&route.dynamic_protect, resp_ct.as_deref());
     let is_text_ct = resp_ct
         .as_deref()
         .map(|ct| {
@@ -1588,25 +1605,27 @@ async fn forward_to_upstream(
                 || l.contains("ecmascript")
         })
         .unwrap_or(true);
-    let should_buffer_text = (cfg.response_guard.enabled
-        || route.dynamic_protect.enabled
-        || route.tamper.enabled)
-        && !is_sse
-        && is_text_ct;
-    let buffer_limit = if route.tamper.enabled {
-        512 * 1024
-    } else if route.dynamic_protect.enabled {
-        256 * 1024
-    } else {
-        32_768
-    };
+    let should_buffer_text =
+        (cfg.response_guard.enabled || dynamic_eligible || route.tamper.enabled)
+            && !is_sse
+            && is_text_ct;
+    let mut buffer_limit = 0usize;
+    if cfg.response_guard.enabled {
+        buffer_limit = buffer_limit.max(32_768);
+    }
+    if route.tamper.enabled {
+        buffer_limit = buffer_limit.max(512 * 1024);
+    }
+    if dynamic_eligible {
+        buffer_limit = buffer_limit.max(route.dynamic_protect.effective_max_body_bytes());
+    }
 
     // Peek first chunk(s) on textual responses for L3 DLP, Error-Oracle Guard & Dynamic Protection!
     let mut prefetched: Vec<Frame<Bytes>> = Vec::new();
     let mut inspect_buf = Vec::new();
     let mut stream_exhausted = false;
     if should_buffer_text {
-        while inspect_buf.len() < buffer_limit {
+        while inspect_buf.len() <= buffer_limit {
             match resp_body.frame().await {
                 Some(Ok(frame)) => {
                     if let Some(data) = frame.data_ref() {
@@ -1730,20 +1749,40 @@ async fn forward_to_upstream(
         }
     }
 
-    // SafeLine-parity HTML/JS Dynamic Protection (randomized runtime boot loader)
-    if route.dynamic_protect.enabled
-        && stream_exhausted
-        && !is_public_cached
-        && !is_encoded_resp
-        && mutated_body.is_none()
-        && let Some(new_body) = gates::apply_dynamic_protection(
-            &route.dynamic_protect,
-            &ctx.path,
-            resp_ct.as_deref(),
-            &inspect_buf,
-        )
-    {
-        mutated_body = Some(new_body);
+    // Polymorphic AST-level HTML/JS Dynamic Protection:
+    // - Transparently decodes gzip/deflate/br/zstd upstream responses
+    // - Protects static JS/HTML even when upstream sets `Cache-Control: public`
+    // - Re-compresses with fast gzip if client advertised `Accept-Encoding: gzip`
+    let mut dynamic_protected = false;
+    let mut mutated_encoding: Option<&'static str> = None;
+    if dynamic_eligible && stream_exhausted && mutated_body.is_none() {
+        let max_bytes = route.dynamic_protect.effective_max_body_bytes();
+        let plain_opt: Option<std::borrow::Cow<'_, [u8]>> = match resp_encoding.as_deref() {
+            Some(enc) => dynamic::decompress_response_body(enc, &inspect_buf, max_bytes)
+                .map(std::borrow::Cow::Owned),
+            None => Some(std::borrow::Cow::Borrowed(&inspect_buf)),
+        };
+        if let Some(plain_bytes) = plain_opt {
+            if let Some(obfuscated) = dynamic::apply_dynamic_protection(
+                &route.dynamic_protect,
+                &ctx.path,
+                resp_ct.as_deref(),
+                &plain_bytes,
+            ) {
+                dynamic_protected = true;
+                let client_wants_gzip = dynamic::client_accepts_gzip(ctx.header("accept-encoding"));
+                if client_wants_gzip && obfuscated.len() >= 256 {
+                    if let Some(gz) = dynamic::gzip_compress_fast(&obfuscated) {
+                        mutated_body = Some(gz);
+                        mutated_encoding = Some("gzip");
+                    } else {
+                        mutated_body = Some(obfuscated);
+                    }
+                } else {
+                    mutated_body = Some(obfuscated);
+                }
+            }
+        }
     }
 
     // Determine whether active Fingerprint Chaos headers should be emitted on this response
@@ -1757,6 +1796,7 @@ async fn forward_to_upstream(
         };
 
     let mut builder = Response::builder().status(status);
+    let mut has_vary_accept_encoding = false;
     for (k, v) in &resp_parts.headers {
         let kl = k.as_str().to_ascii_lowercase();
         // Always strip configured real backend tech headers (zero business impact)
@@ -1767,7 +1807,38 @@ async fn forward_to_upstream(
         if mutated_body.is_some() && matches!(kl.as_str(), "content-length" | "transfer-encoding") {
             continue;
         }
+        // When dynamic protection rewrote the response, strip stale compression & caching headers
+        if dynamic_protected
+            && matches!(
+                kl.as_str(),
+                "content-encoding"
+                    | "etag"
+                    | "last-modified"
+                    | "cache-control"
+                    | "expires"
+                    | "pragma"
+            )
+        {
+            continue;
+        }
+        if kl == "vary"
+            && v.to_str()
+                .map(|s| s.to_ascii_lowercase().contains("accept-encoding"))
+                .unwrap_or(false)
+        {
+            has_vary_accept_encoding = true;
+        }
         builder = builder.header(k, v);
+    }
+
+    if dynamic_protected {
+        builder = builder.header("cache-control", "no-store, no-cache, must-revalidate, private");
+        if let Some(enc) = mutated_encoding {
+            builder = builder.header("content-encoding", enc);
+            if !has_vary_accept_encoding {
+                builder = builder.header("vary", "Accept-Encoding");
+            }
+        }
     }
 
     if should_poison_headers {

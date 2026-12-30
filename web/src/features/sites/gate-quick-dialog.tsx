@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { AlertTriangle, Plus, Trash2 } from 'lucide-react'
-import type { CcAction, RouteConfig } from '@/types/api'
+import type { CcAction, DynamicStrength, RouteConfig } from '@/types/api'
 import { useI18n } from '@/lib/i18n'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -54,8 +54,8 @@ const GATE_META: Record<
     titleEn: 'Dynamic Protection',
     titleZh: '动态防护混淆',
     descEn:
-      'Dynamically obfuscate HTML and JS responses with per-request nonces to deter scraping',
-    descZh: '对返回的 HTML / JS 响应动态随机封装，对抗自动化抓取与分析',
+      'Polymorphic AST-level JS & HTML obfuscation (zero-eval, CSP & ESM safe, gzip/br supported)',
+    descZh: '纯 Rust Oxc AST 级多态混淆（无 eval 兼容严格 CSP 与 ESM，自动解压重压）',
   },
   cc: {
     titleEn: 'Rate Limiting',
@@ -81,6 +81,7 @@ export function GateQuickDialog({
   const { t } = useI18n()
   const [draft, setDraft] = useState<RouteConfig | null>(null)
   const [pathsText, setPathsText] = useState('')
+  const [excludePathsText, setExcludePathsText] = useState('')
   const [newUser, setNewUser] = useState('')
   const [newPass, setNewPass] = useState('')
   const [saving, setSaving] = useState(false)
@@ -99,8 +100,10 @@ export function GateQuickDialog({
       setPathsText((cloned.auth.exclude_paths || []).join(', '))
     } else if (gate === 'dynamic') {
       setPathsText((cloned.dynamic_protect.paths || []).join(', '))
+      setExcludePathsText((cloned.dynamic_protect.exclude_paths || []).join(', '))
     } else {
       setPathsText('')
+      setExcludePathsText('')
     }
   }, [site, gate])
 
@@ -154,6 +157,10 @@ export function GateQuickDialog({
       }
     } else if (gate === 'dynamic') {
       next.dynamic_protect.paths = parsePaths(pathsText)
+      next.dynamic_protect.exclude_paths = parsePaths(excludePathsText)
+      if (!next.dynamic_protect.strength) {
+        next.dynamic_protect.strength = 'standard'
+      }
     }
 
     setSaving(true)
@@ -447,8 +454,8 @@ export function GateQuickDialog({
                   </div>
                   <div className='text-xs text-muted-foreground'>
                     {t(
-                      'Wrap page responses with a fresh random nonce on every request',
-                      '每次响应自动使用随机 Nonce 封装页面结构'
+                      'AST-level per-request polymorphic obfuscation with rotating RC4 string vault',
+                      '每次请求触发独立随机密钥与 Oxc AST 多态变形，彻底破坏静态指纹与逆向'
                     )}
                   </div>
                 </div>
@@ -466,11 +473,72 @@ export function GateQuickDialog({
                 />
               </div>
 
-              <div className='space-y-2.5'>
+              <div className='grid gap-2'>
+                <Label>{t('Obfuscation Strength', '混淆强度')}</Label>
+                <div className='grid grid-cols-3 gap-2'>
+                  {(
+                    [
+                      {
+                        val: 'light' as DynamicStrength,
+                        label: t('Light', '轻量'),
+                        hint: t('Vault + MBA + Entities', '加密池 + 表达式'),
+                      },
+                      {
+                        val: 'standard' as DynamicStrength,
+                        label: t('Standard', '标准 (推荐)'),
+                        hint: t('+ Mangling + Opaque', '+ 语义重命名 + 谓词'),
+                      },
+                      {
+                        val: 'aggressive' as DynamicStrength,
+                        label: t('Aggressive', '高强 (CFF)'),
+                        hint: t('+ Control-Flow Flattening', '+ 控制流平坦化'),
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const active =
+                      (draft.dynamic_protect.strength ?? 'standard') === opt.val
+                    return (
+                      <button
+                        key={opt.val}
+                        type='button'
+                        onClick={() =>
+                          setDraft({
+                            ...draft,
+                            dynamic_protect: {
+                              ...draft.dynamic_protect,
+                              strength: opt.val,
+                            },
+                          })
+                        }
+                        className={`rounded-md border p-2.5 text-left transition-colors ${
+                          active
+                            ? 'border-primary bg-muted font-medium'
+                            : 'border-border hover:bg-muted/40'
+                        }`}
+                      >
+                        <div className='text-xs font-medium'>{opt.label}</div>
+                        <div className='text-[11px] text-muted-foreground'>
+                          {opt.hint}
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className='space-y-2'>
                 <div className='flex items-center justify-between rounded-lg border p-3'>
-                  <span className='text-sm'>
-                    {t('HTML Obfuscation', 'HTML 动态混淆')}
-                  </span>
+                  <div>
+                    <div className='text-sm'>
+                      {t('HTML Obfuscation', 'HTML 动态混淆')}
+                    </div>
+                    <div className='text-[11px] text-muted-foreground'>
+                      {t(
+                        'Inline <script> AST obfuscation + entity randomization (SSR & CSP safe)',
+                        '内联脚本 AST 混淆 + 文本/属性实体随机化（兼容 React/Vue SSR 与 CSP）'
+                      )}
+                    </div>
+                  </div>
                   <Switch
                     checked={draft.dynamic_protect.protect_html}
                     onCheckedChange={(v) =>
@@ -485,9 +553,17 @@ export function GateQuickDialog({
                   />
                 </div>
                 <div className='flex items-center justify-between rounded-lg border p-3'>
-                  <span className='text-sm'>
-                    {t('JS Obfuscation', 'JS 动态混淆')}
-                  </span>
+                  <div>
+                    <div className='text-sm'>
+                      {t('JS Obfuscation', 'JS 动态混淆')}
+                    </div>
+                    <div className='text-[11px] text-muted-foreground'>
+                      {t(
+                        'Full ES2024 & ESM AST obfuscation with zero eval() and gzip/br support',
+                        '完整 ES2024 / ESM AST 混淆，零 eval 兼容严格 CSP 与 gzip/br 压缩'
+                      )}
+                    </div>
+                  </div>
                   <Switch
                     checked={draft.dynamic_protect.protect_js}
                     onCheckedChange={(v) =>
@@ -501,21 +577,59 @@ export function GateQuickDialog({
                     }
                   />
                 </div>
+                <div className='flex items-center justify-between rounded-lg border p-3'>
+                  <div>
+                    <div className='text-sm'>
+                      {t('Anti-Debug & Anti-Beautify', '反调试与防格式化')}
+                    </div>
+                    <div className='text-[11px] text-muted-foreground'>
+                      {t(
+                        'CSP-safe DevTools timing guard & beautifier detection (opt-in)',
+                        '无 eval 的 DevTools 调试检测与反代码格式化保护（可选开启）'
+                      )}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={Boolean(draft.dynamic_protect.anti_debug)}
+                    onCheckedChange={(v) =>
+                      setDraft({
+                        ...draft,
+                        dynamic_protect: {
+                          ...draft.dynamic_protect,
+                          anti_debug: v,
+                        },
+                      })
+                    }
+                  />
+                </div>
               </div>
 
-              <div className='grid gap-1.5'>
-                <Label className='text-xs'>
-                  {t(
-                    'Target Paths (blank for entire site)',
-                    '生效路径（留空全站）'
-                  )}
-                </Label>
-                <Input
-                  value={pathsText}
-                  onChange={(e) => setPathsText(e.target.value)}
-                  placeholder='/, /app'
-                  className='font-mono text-xs'
-                />
+              <div className='grid gap-3 sm:grid-cols-2'>
+                <div className='grid gap-1.5'>
+                  <Label className='text-xs'>
+                    {t(
+                      'Target Paths (blank for entire site)',
+                      '生效路径（留空全站）'
+                    )}
+                  </Label>
+                  <Input
+                    value={pathsText}
+                    onChange={(e) => setPathsText(e.target.value)}
+                    placeholder='/, /app, /assets/'
+                    className='font-mono text-xs'
+                  />
+                </div>
+                <div className='grid gap-1.5'>
+                  <Label className='text-xs'>
+                    {t('Excluded Paths', '排除路径（白名单）')}
+                  </Label>
+                  <Input
+                    value={excludePathsText}
+                    onChange={(e) => setExcludePathsText(e.target.value)}
+                    placeholder='/vendor/, /healthz'
+                    className='font-mono text-xs'
+                  />
+                </div>
               </div>
             </>
           )}

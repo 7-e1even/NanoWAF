@@ -705,6 +705,7 @@ async fn test_e2e_safeline_parity_gates() {
                 protect_html: true,
                 protect_js: false,
                 paths: vec!["/page".into()],
+                ..Default::default()
             },
             ..Default::default()
         },
@@ -997,11 +998,11 @@ async fn test_e2e_safeline_parity_gates() {
     let dyn1 = String::from_utf8_lossy(&body_dyn1);
     let dyn2 = String::from_utf8_lossy(&body_dyn2);
     assert!(dyn1.contains(r#"<meta name="nw-dyn" content=""#));
-    assert!(dyn1.contains("document.write(d)"));
+    assert!(!dyn1.contains("document.write"), "Modern HTML dynamic protection must not rely on document.write");
     assert!(!dyn1.contains("Secret Product Page"));
     assert_ne!(
         dyn1, dyn2,
-        "Dynamic protection must randomize nonce & boot wrapper per request"
+        "Dynamic protection must randomize nonce & HTML entities per request"
     );
 
     // (e) CC Rate Limiter triggers 429 after exceeding max_requests (3)
@@ -1990,4 +1991,291 @@ async fn test_e2e_multi_port_unified_bans_loopback_exempt_and_canary_unban() {
         TcpStream::connect(&extra_addr).await.is_err(),
         "Deleted site's custom port {extra_port} should be unbound"
     );
+}
+
+#[tokio::test]
+async fn test_dynamic_js_and_html_ast_protection_e2e() {
+    use flate2::read::MultiGzDecoder;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use nanowaf::config::DynamicStrength;
+    use std::io::{Read, Write};
+
+    // Upstream serving:
+    // 1. Classic JS with `Cache-Control: public, max-age=86400` & `ETag` (plus 304 if If-None-Match leaks!)
+    // 2. Gzip-compressed ES Module JS with `Cache-Control: public`
+    // 3. Excluded vendor JS (`/vendor/lib.js`)
+    // 4. HTML page with inline `<script>`, sensitive `<form action>`, and same-origin vs CDN SRI
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+
+    let classic_js = r#"
+const API_ENDPOINT = "/api/v1/secret-checkout";
+function calcOrder(price, qty) {
+  const tax = 1.1;
+  return { total: Math.round(price * qty * tax), endpoint: API_ENDPOINT };
+}
+console.log(JSON.stringify(calcOrder(50, 3)));
+"#;
+    let esm_js = r#"
+const secretTag = "ESM_GZIP_PROTECTED_99";
+export function runDemo(x) {
+  return `${secretTag}:${x * 4 + 2}`;
+}
+console.log(runDemo(10));
+"#;
+
+    let mut gz_enc = GzEncoder::new(Vec::new(), Compression::default());
+    gz_enc.write_all(esm_js.as_bytes()).unwrap();
+    let esm_js_gz = gz_enc.finish().unwrap();
+
+    let up_app = Router::new()
+        .route(
+            "/assets/app.js",
+            get(move |headers: axum::http::HeaderMap| {
+                let body = classic_js.to_string();
+                async move {
+                    // If NanoWAF failed to strip If-None-Match, upstream would return 304!
+                    if headers.contains_key("if-none-match") {
+                        return axum::response::Response::builder()
+                            .status(304)
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                    }
+                    axum::response::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/javascript; charset=utf-8")
+                        .header("cache-control", "public, max-age=86400")
+                        .header("etag", "\"v1-static\"")
+                        .body(axum::body::Body::from(body))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/assets/mod.mjs",
+            get(move || {
+                let gz = esm_js_gz.clone();
+                async move {
+                    axum::response::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/javascript; charset=utf-8")
+                        .header("content-encoding", "gzip")
+                        .header("cache-control", "public, max-age=31536000")
+                        .header("etag", "\"mod-v1\"")
+                        .body(axum::body::Body::from(gz))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/vendor/lib.js",
+            get(|| async {
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/javascript")
+                    .body(axum::body::Body::from("var VENDOR_RAW_MARKER = 12345;"))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/portal",
+            get(|| async {
+                let html = r#"<!doctype html>
+<html>
+<head>
+  <title>Internal Admin</title>
+  <script src="/assets/app.js" integrity="sha384-localhash"></script>
+  <script src="https://cdn.example.net/sdk.js" integrity="sha384-cdnhash"></script>
+</head>
+<body>
+  <h1>Confidential Revenue Report</h1>
+  <form action="/admin/transfer"><button>Submit</button></form>
+  <script>
+    function runInline() { return "INLINE_SECRET_TOKEN"; }
+  </script>
+</body>
+</html>"#;
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/html; charset=utf-8")
+                    .header("cache-control", "public, max-age=600")
+                    .body(axum::body::Body::from(html))
+                    .unwrap()
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(up_listener, up_app).await.unwrap();
+    });
+
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+
+    let mut cfg = AppConfig::default();
+    cfg.server.proxy_listen = proxy_addr.clone();
+    cfg.server.mode = GuardMode::Block;
+    cfg.routes = vec![RouteConfig {
+        id: "site-dyn".into(),
+        name: "Dynamic AST Site".into(),
+        hosts: vec!["dyn.example.com".into()],
+        path_prefix: "/".into(),
+        upstream: format!("http://{up_addr}"),
+        upstreams: vec![format!("http://{up_addr}")],
+        dynamic_protect: SiteDynamicConfig {
+            enabled: true,
+            protect_html: true,
+            protect_js: true,
+            strength: DynamicStrength::Aggressive,
+            anti_debug: false,
+            paths: Vec::new(),
+            exclude_paths: vec!["/vendor/".into()],
+            max_body_bytes: 2 * 1024 * 1024,
+        },
+        ..Default::default()
+    }];
+
+    let core = NanoWafCore::new(cfg);
+    let proxy_core = core.clone();
+    tokio::spawn(async move {
+        let _ = run_proxy_server(proxy_core).await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1. Classic JS with `Cache-Control: public`, `ETag`, AND `If-None-Match` header:
+    //    Must NOT return 304, must strip ETag, must set no-store, must obfuscate with zero eval()!
+    let (st1, hdrs1, body1) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/assets/app.js",
+        &[
+            ("host", "dyn.example.com"),
+            ("if-none-match", "\"v1-static\""),
+            ("x-forwarded-for", "10.12.0.1"),
+        ],
+        "",
+    )
+    .await;
+    let (st2, _, body2) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/assets/app.js",
+        &[
+            ("host", "dyn.example.com"),
+            ("x-forwarded-for", "10.12.0.1"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st1, 200);
+    assert_eq!(st2, 200);
+    assert!(
+        !hdrs1.iter().any(|(k, _)| k == "etag"),
+        "ETag must be stripped on dynamically obfuscated JS"
+    );
+    assert!(
+        hdrs1
+            .iter()
+            .any(|(k, v)| k == "cache-control" && v.contains("no-store")),
+        "Cache-Control must be rewritten to no-store"
+    );
+    let js1 = String::from_utf8(body1).unwrap();
+    let js2 = String::from_utf8(body2).unwrap();
+    assert_ne!(js1, js2, "Every request must return freshly polymorphic JS");
+    assert!(!js1.contains("eval("), "Must be zero-eval CSP safe");
+    assert!(!js1.contains("/api/v1/secret-checkout"), "Secret API path must be encrypted");
+    assert!(!js1.contains("stringify"), "Property names must be obfuscated");
+    // Execute obfuscated JS from live proxy in Node V8!
+    let node_out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&js1)
+        .output()
+        .unwrap();
+    assert!(
+        node_out.status.success(),
+        "Obfuscated classic JS failed in Node: {}",
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&node_out.stdout).trim(),
+        r#"{"total":165,"endpoint":"/api/v1/secret-checkout"}"#
+    );
+
+    // 2. Gzip-compressed upstream ES Module JS + browser `Accept-Encoding: gzip`:
+    //    Must decompress -> AST obfuscate ESM -> re-compress gzip -> execute identically in Node ESM!
+    let (st_gz, hdrs_gz, body_gz) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/assets/mod.mjs",
+        &[
+            ("host", "dyn.example.com"),
+            ("accept-encoding", "gzip, deflate, br"),
+            ("x-forwarded-for", "10.12.0.2"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_gz, 200);
+    assert!(
+        hdrs_gz
+            .iter()
+            .any(|(k, v)| k == "content-encoding" && v == "gzip"),
+        "Must re-compress dynamically obfuscated JS with gzip when client accepts gzip"
+    );
+    let mut dec = MultiGzDecoder::new(body_gz.as_slice());
+    let mut esm_obf = String::new();
+    dec.read_to_string(&mut esm_obf).unwrap();
+    assert!(!esm_obf.contains("ESM_GZIP_PROTECTED_99"));
+    assert!(esm_obf.contains("export function runDemo"));
+    let esm_out = std::process::Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(&esm_obf)
+        .output()
+        .unwrap();
+    assert!(
+        esm_out.status.success(),
+        "Obfuscated gzip ESM failed in Node: {}",
+        String::from_utf8_lossy(&esm_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&esm_out.stdout).trim(),
+        "ESM_GZIP_PROTECTED_99:42"
+    );
+
+    // 3. Excluded path `/vendor/lib.js` must pass through untouched
+    let (st_v, _, body_v) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/vendor/lib.js",
+        &[
+            ("host", "dyn.example.com"),
+            ("x-forwarded-for", "10.12.0.3"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_v, 200);
+    assert_eq!(String::from_utf8_lossy(&body_v), "var VENDOR_RAW_MARKER = 12345;");
+
+    // 4. HTML Dynamic Protection: entity randomization + inline `<script>` AST + SRI stripping
+    let (st_h, _, body_h) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/portal",
+        &[
+            ("host", "dyn.example.com"),
+            ("x-forwarded-for", "10.12.0.4"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_h, 200);
+    let html_obf = String::from_utf8(body_h).unwrap();
+    assert!(!html_obf.contains("document.write"));
+    assert!(!html_obf.contains("Confidential Revenue Report"));
+    assert!(!html_obf.contains("/admin/transfer"));
+    assert!(!html_obf.contains("INLINE_SECRET_TOKEN"));
+    assert!(!html_obf.contains("sha384-localhash"), "Same-origin SRI must be stripped");
+    assert!(html_obf.contains("sha384-cdnhash"), "Third-party CDN SRI must be preserved");
 }

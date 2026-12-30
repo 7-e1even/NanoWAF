@@ -81,10 +81,18 @@ export function getActiveSiteControls(
     })
   }
   if (site.dynamic_protect.enabled) {
+    const dynDetail =
+      site.dynamic_protect.protect_html && site.dynamic_protect.protect_js
+        ? 'H+J'
+        : site.dynamic_protect.protect_js
+          ? 'JS'
+          : site.dynamic_protect.protect_html
+            ? 'HTML'
+            : 'ON'
     chips.push({
       key: 'dynamic',
       label: t('Dynamic', '动态防护'),
-      detail: site.dynamic_protect.protect_js ? 'H+J' : 'HTML',
+      detail: dynDetail,
       dotClass: 'bg-emerald-500',
       onClick: () => handlers.onOpenGate('dynamic'),
     })
@@ -265,9 +273,11 @@ export function SiteControlsInline({
       label: t('Dynamic', '动态防护'),
       active: site.dynamic_protect.enabled,
       detail: site.dynamic_protect.enabled
-        ? site.dynamic_protect.protect_js
+        ? site.dynamic_protect.protect_html && site.dynamic_protect.protect_js
           ? 'H+J'
-          : 'HTML'
+          : site.dynamic_protect.protect_js
+            ? 'JS'
+            : 'HTML'
         : undefined,
       dotClass: 'bg-emerald-500',
       activeClass:
@@ -445,9 +455,11 @@ export function SiteControlsPopover({
       label: t('Dynamic Protection', 'HTML/JS 动态防护'),
       active: site.dynamic_protect.enabled,
       detail: site.dynamic_protect.enabled
-        ? site.dynamic_protect.protect_js
+        ? site.dynamic_protect.protect_html && site.dynamic_protect.protect_js
           ? 'H+J'
-          : 'HTML'
+          : site.dynamic_protect.protect_js
+            ? 'JS'
+            : 'HTML'
         : undefined,
       dotClass: 'bg-emerald-500',
       onClick: () => {

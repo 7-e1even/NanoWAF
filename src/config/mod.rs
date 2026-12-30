@@ -247,13 +247,44 @@ impl Default for SiteAuthConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DynamicStrength {
+    /// Fast AST string encryption, member property obfuscation, numeric MBA, and HTML entity/inline-JS protection
+    Light,
+    /// (Default) Adds semantic scope-safe identifier mangling, multi-wrapper rotating RC4 string vault, and opaque predicates
+    #[default]
+    Standard,
+    /// Adds switch-based control-flow flattening, double-indirection decoders, and heavier dead-code chaff
+    Aggressive,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SiteDynamicConfig {
     pub enabled: bool,
     pub protect_html: bool,
     pub protect_js: bool,
+    /// Polymorphic AST obfuscation depth ("light" | "standard" | "aggressive")
+    pub strength: DynamicStrength,
+    /// Inject CSP-safe anti-DevTools & anti-beautify runtime guard into obfuscated JS
+    pub anti_debug: bool,
+    /// Target path prefixes (empty = entire site)
     pub paths: Vec<String>,
+    /// Excluded path prefixes that bypass dynamic obfuscation (e.g. ["/static/vendor/"])
+    pub exclude_paths: Vec<String>,
+    /// Maximum uncompressed response body size to obfuscate (default 2 MiB)
+    pub max_body_bytes: usize,
+}
+
+impl SiteDynamicConfig {
+    pub fn effective_max_body_bytes(&self) -> usize {
+        if self.max_body_bytes == 0 {
+            2 * 1024 * 1024
+        } else {
+            self.max_body_bytes.clamp(16 * 1024, 8 * 1024 * 1024)
+        }
+    }
 }
 
 impl Default for SiteDynamicConfig {
@@ -262,7 +293,11 @@ impl Default for SiteDynamicConfig {
             enabled: false,
             protect_html: true,
             protect_js: false,
+            strength: DynamicStrength::Standard,
+            anti_debug: false,
             paths: Vec::new(),
+            exclude_paths: Vec::new(),
+            max_body_bytes: 2 * 1024 * 1024,
         }
     }
 }

@@ -485,7 +485,7 @@ async function submitAuth(e) {{
 }
 
 // ---------------------------------------------------------------------------
-// 3. HTML / JS Dynamic Protection
+// 3. HTML / JS Dynamic Protection (delegated to pure-Rust Oxc AST engine in `proxy::dynamic`)
 // ---------------------------------------------------------------------------
 
 pub fn apply_dynamic_protection(
@@ -494,46 +494,7 @@ pub fn apply_dynamic_protection(
     content_type: Option<&str>,
     orig_body: &[u8],
 ) -> Option<Vec<u8>> {
-    if !cfg.enabled || orig_body.is_empty() || orig_body.len() > 256 * 1024 {
-        return None;
-    }
-    if !cfg.paths.is_empty() && !cfg.paths.iter().any(|p| !p.is_empty() && path.starts_with(p)) {
-        return None;
-    }
-    let ct = content_type?.to_ascii_lowercase();
-    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..12];
-    let key_byte: u8 = ((now_unix_secs() ^ (nonce.as_bytes()[0] as u64)) & 0x7f) as u8 | 0x21;
-
-    if cfg.protect_html && ct.contains("text/html") {
-        let html = String::from_utf8_lossy(orig_body);
-        // XOR + Base64 dynamic boot wrapper preserves 100% visual rendering while randomizing DOM HTML per request
-        let xored: Vec<u8> = html.as_bytes().iter().map(|b| b ^ key_byte).collect();
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&xored);
-        let var_p = format!("_nw_{}", &nonce[..6]);
-        let var_k = format!("_nk_{}", &nonce[6..]);
-        let wrapped = format!(
-            r#"<!doctype html><html><head><meta charset="utf-8"><meta name="nw-dyn" content="{nonce}"></head><body><script>(function(){{var {var_p}="{b64}",{var_k}={key_byte};var r=atob({var_p}),o=new Uint8Array(r.length);for(var i=0;i<r.length;i++)o[i]=r.charCodeAt(i)^{var_k};var d=new TextDecoder("utf-8").decode(o);document.open();document.write(d);document.close();}})();</script><noscript>JavaScript is required to view this protected page.</noscript></body></html>"#
-        );
-        return Some(wrapped.into_bytes());
-    }
-
-    if cfg.protect_js && (ct.contains("javascript") || ct.contains("ecmascript")) {
-        let js = String::from_utf8_lossy(orig_body);
-        // Skip ES module syntax to avoid breaking `import`/`export` statements
-        if js.contains("export ") || js.contains("import ") {
-            return None;
-        }
-        let xored: Vec<u8> = js.as_bytes().iter().map(|b| b ^ key_byte).collect();
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&xored);
-        let var_p = format!("_nj_{}", &nonce[..6]);
-        let var_k = format!("_mk_{}", &nonce[6..]);
-        let wrapped = format!(
-            r#"/* NanoWAF Dynamic JS {nonce} */(function(){{var {var_p}="{b64}",{var_k}={key_byte};var r=atob({var_p}),o=new Uint8Array(r.length);for(var i=0;i<r.length;i++)o[i]=r.charCodeAt(i)^{var_k};(0,eval)(new TextDecoder("utf-8").decode(o));}})();"#
-        );
-        return Some(wrapped.into_bytes());
-    }
-
-    None
+    crate::proxy::dynamic::apply_dynamic_protection(cfg, path, content_type, orig_body)
 }
 
 // ---------------------------------------------------------------------------
