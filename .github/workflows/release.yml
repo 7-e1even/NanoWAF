@@ -35,14 +35,6 @@ jobs:
             target: aarch64-unknown-linux-gnu
             ext: ""
             archive: tar.gz
-          - os: macos-15
-            target: aarch64-apple-darwin
-            ext: ""
-            archive: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            ext: ".exe"
-            archive: zip
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -68,20 +60,6 @@ jobs:
           cp -r rules "${STAGE}/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
           rm -rf "${STAGE}"
-
-      - name: Package archive (Windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
-          $name = "nanowaf-$tag-${{ matrix.target }}"
-          $stage = "dist/$name"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/nanowaf.exe" "$stage/"
-          Copy-Item nanowaf.example.toml, LICENSE, README.md, README_CN.md "$stage/"
-          Copy-Item -Recurse rules "$stage/"
-          Compress-Archive -Path $stage -DestinationPath "dist/$name.zip"
-          Remove-Item -Recurse -Force $stage
 
       - uses: actions/upload-artifact@v4
         with:
