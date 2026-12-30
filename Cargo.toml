@@ -1,6 +1,6 @@
 [package]
 name = "nanowaf"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 description = "Single-binary Rust reverse-proxy WAF with AST inspection, OpenAPI validation, and honeypot deception"
 license = "AGPL-3.0-only"
