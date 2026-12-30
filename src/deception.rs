@@ -395,7 +395,9 @@ impl CompiledDeceptionPack {
             });
         }
 
-        // Specificity sort (inspired by Yarx): traps with body/header/query constraints first, then exact paths, then regex/prefix
+        // Specificity sort (inspired by Yarx): traps with body/header/query constraints first,
+        // then exact paths, then regex/prefix; break ties by longer matcher pattern so exact
+        // Yarx rules always beat broader generic catch-all traps.
         traps.sort_by_key(|t| {
             let mut rank = 100u8;
             if t.body_regex.is_some() {
@@ -413,7 +415,12 @@ impl CompiledDeceptionPack {
             if t.path_regex.is_some() {
                 rank -= 10;
             }
-            rank
+            let matcher_len = t.raw.body_regex.as_deref().map_or(0, str::len)
+                + t.raw.query_regex.as_deref().map_or(0, str::len)
+                + t.raw.header_regex.as_deref().map_or(0, str::len)
+                + t.raw.path_regex.as_deref().map_or(0, str::len)
+                + t.raw.path.as_deref().map_or(0, str::len);
+            (rank, std::cmp::Reverse(matcher_len))
         });
 
         Ok(Self {
@@ -447,7 +454,41 @@ impl CompiledDeceptionPack {
         is_classic_scanner: bool,
     ) -> Option<DeceptionResponse> {
         let path_lower = canonical_path.to_ascii_lowercase();
+        let raw_path = req
+            .raw_uri
+            .split_once('?')
+            .map(|(p, _)| p)
+            .filter(|p| !p.is_empty())
+            .unwrap_or(&req.path);
+        let raw_path_lower = raw_path.to_ascii_lowercase();
+        let decoded_raw_path = if raw_path.contains('%') {
+            Some(percent_decode_loose(raw_path, false))
+        } else {
+            None
+        };
+        let decoded_raw_path_lower = decoded_raw_path.as_deref().map(str::to_ascii_lowercase);
+
         let body_cow = req.body_str();
+        let decoded_query_pct = if req.query.contains('%') {
+            Some(percent_decode_loose(&req.query, false))
+        } else {
+            None
+        };
+        let decoded_query_form = if req.query.contains('%') || req.query.contains('+') {
+            Some(percent_decode_loose(&req.query, true))
+        } else {
+            None
+        };
+        let decoded_body_pct = if body_cow.contains('%') {
+            Some(percent_decode_loose(body_cow.as_ref(), false))
+        } else {
+            None
+        };
+        let decoded_body_form = if body_cow.contains('%') || body_cow.contains('+') {
+            Some(percent_decode_loose(body_cow.as_ref(), true))
+        } else {
+            None
+        };
 
         'trap_loop: for trap in &self.traps {
             if stealth_scanners_only && !is_classic_scanner && trap.raw.scanner_only {
@@ -461,30 +502,51 @@ impl CompiledDeceptionPack {
             let mut vars: HashMap<String, String> = HashMap::new();
 
             if let Some(ref exact) = trap.path_lower {
-                if &path_lower != exact {
+                let matched = &path_lower == exact
+                    || &raw_path_lower == exact
+                    || decoded_raw_path_lower.as_deref() == Some(exact.as_str());
+                if !matched {
                     continue;
                 }
             }
             if let Some(ref pref) = trap.path_prefix_lower {
-                if !path_lower.starts_with(pref) {
+                let matched = path_lower.starts_with(pref)
+                    || raw_path_lower.starts_with(pref)
+                    || decoded_raw_path_lower
+                        .as_deref()
+                        .map(|p| p.starts_with(pref))
+                        .unwrap_or(false);
+                if !matched {
                     continue;
                 }
             }
             if let Some(ref re) = trap.path_regex {
-                match re.captures(canonical_path) {
-                    Some(caps) => collect_named_captures(re, &caps, &mut vars),
+                let caps = re
+                    .captures(canonical_path)
+                    .or_else(|| re.captures(raw_path))
+                    .or_else(|| decoded_raw_path.as_deref().and_then(|p| re.captures(p)));
+                match caps {
+                    Some(c) => collect_named_captures(re, &c, &mut vars),
                     None => continue,
                 }
             }
             if let Some(ref re) = trap.query_regex {
-                match re.captures(&req.query) {
-                    Some(caps) => collect_named_captures(re, &caps, &mut vars),
+                let caps = re
+                    .captures(&req.query)
+                    .or_else(|| decoded_query_pct.as_deref().and_then(|q| re.captures(q)))
+                    .or_else(|| decoded_query_form.as_deref().and_then(|q| re.captures(q)));
+                match caps {
+                    Some(c) => collect_named_captures(re, &c, &mut vars),
                     None => continue,
                 }
             }
             if let Some(ref re) = trap.body_regex {
-                match re.captures(body_cow.as_ref()) {
-                    Some(caps) => collect_named_captures(re, &caps, &mut vars),
+                let caps = re
+                    .captures(body_cow.as_ref())
+                    .or_else(|| decoded_body_pct.as_deref().and_then(|b| re.captures(b)))
+                    .or_else(|| decoded_body_form.as_deref().and_then(|b| re.captures(b)));
+                match caps {
+                    Some(c) => collect_named_captures(re, &c, &mut vars),
                     None => continue,
                 }
             }
@@ -1379,6 +1441,187 @@ fn resolve_arg(arg: &str, vars: &HashMap<String, String>, token: &str) -> String
     a.to_string()
 }
 
+/// Detect default web-server or framework HTML error banners (Apache, Nginx/OpenResty/Tengine,
+/// IIS/ASP.NET, Tomcat/Jetty/WebLogic, Spring Whitelabel, ThinkPHP, Django/Werkzeug) on 4xx/5xx
+/// responses and replace them with a minimal, neutral UTF-8 HTML error page so neither normal
+/// probes nor passive Stealth Mirror templates ever leak backend versions or internal hostnames.
+pub fn sanitize_default_error_page_html(
+    status: u16,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    if !(400..600).contains(&status) || body.is_empty() {
+        return None;
+    }
+    let is_html = content_type
+        .map(|ct| ct.to_ascii_lowercase().contains("text/html"))
+        .unwrap_or(false);
+    if !is_html {
+        return None;
+    }
+    let scan = &body[..body.len().min(8192)];
+    let lower = String::from_utf8_lossy(scan).to_ascii_lowercase();
+
+    let is_default_banner = lower.contains("<address>apache/")
+        || (lower.contains("<!doctype html public \"-//ietf//dtd html 2.0//en\">")
+            && lower.contains("server at ")
+            && lower.contains(" port "))
+        || lower.contains("<hr><center>nginx")
+        || lower.contains("<hr><center>openresty")
+        || lower.contains("<hr><center>tengine")
+        || lower.contains("microsoft-iis/")
+        || lower.contains("iis detailed error")
+        || lower.contains("server error in '/' application")
+        || lower.contains("apache tomcat/")
+        || lower.contains("powered by jetty://")
+        || lower.contains("error 404--not found")
+        || lower.contains("whitelabel error page")
+        || lower.contains("think_exception")
+        || (lower.contains("thinkphp") && (lower.contains("exception") || lower.contains("system error") || lower.contains("trace")))
+        || lower.contains("werkzeug debugger")
+        || lower.contains("you're seeing this error because you have <code>debug = true</code>");
+
+    if !is_default_banner {
+        return None;
+    }
+
+    let reason = match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Error",
+    };
+    let html = format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{status} {reason}</title></head><body><h1>{status} {reason}</h1></body></html>"
+    );
+    Some(html.into_bytes())
+}
+
+/// Detect server-generated static-file `ETag` formats that fingerprint Apache (`"<size_hex>-<mtime_hex>"`
+/// or `"<inode>-<size>-<mtime>"`) or Nginx (`"<8hex_epoch>-<size_hex>"`).
+pub fn is_server_signature_etag(val: &str) -> bool {
+    let s = val.trim();
+    let s = s.strip_prefix("W/").or_else(|| s.strip_prefix("w/")).unwrap_or(s);
+    let inner = s.trim_matches('"');
+    let inner = inner
+        .strip_suffix("-gzip")
+        .or_else(|| inner.strip_suffix("-br"))
+        .unwrap_or(inner);
+    let parts: Vec<&str> = inner.split('-').collect();
+    let is_hex = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_hexdigit());
+    match parts.as_slice() {
+        [a, b] if is_hex(a) && is_hex(b) => {
+            // Apache 2.4 `FileETag MTime Size`: `<1..12 hex>-<10..16 hex microsecond mtime>`
+            let is_apache = a.len() <= 12 && (10..=16).contains(&b.len());
+            // Nginx default static ETag: `<8 lowercase hex unix-sec 2012..2038>-<1..8 hex size>`
+            let is_nginx = a.len() == 8
+                && matches!(a.as_bytes()[0], b'5' | b'6' | b'7')
+                && a.bytes().all(|c| !c.is_ascii_uppercase())
+                && b.len() <= 8
+                && b.bytes().all(|c| !c.is_ascii_uppercase());
+            is_apache || is_nginx
+        }
+        [a, b, c] if is_hex(a) && is_hex(b) && is_hex(c) => {
+            // Apache `FileETag INode MTime Size`: `<inode>-<size>-<10..16 hex mtime>`
+            a.len() <= 16 && b.len() <= 12 && (10..=16).contains(&c.len())
+        }
+        _ => false,
+    }
+}
+
+/// Transparently perturb valid favicon binary bytes (ICO, PNG, or SVG) so browsers render the
+/// exact same real website icon pixel-for-pixel while public `icon_hash` databases (FOFA, Shodan,
+/// EHole, ObserverWard) can never match the upstream framework icon.
+/// Returns `None` for unrecognized/non-image payloads so non-binary responses are left untouched.
+pub fn perturb_favicon_bytes(body: &[u8], rotate: bool, site_key: &str) -> Option<Vec<u8>> {
+    let salt_bytes: [u8; 8] = if rotate {
+        let u = uuid::Uuid::new_v4();
+        u.as_bytes()[0..8].try_into().ok()?
+    } else {
+        let h = xxh3_64_with_secret(
+            format!("fav:{site_key}").as_bytes(),
+            &CanarySigner::global().secret,
+        );
+        h.to_le_bytes()
+    };
+
+    // 1. Valid ICO (`ICONDIR`: reserved=0, type=1, count>=1, followed by count * 16B entries)
+    if body.len() >= 22 && &body[0..4] == b"\x00\x00\x01\x00" {
+        let count = u16::from_le_bytes([body[4], body[5]]) as usize;
+        if count >= 1 && body.len() >= 6 + count.saturating_mul(16) {
+            let mut out = Vec::with_capacity(body.len() + 8);
+            out.extend_from_slice(body);
+            out.extend_from_slice(&salt_bytes);
+            return Some(out);
+        }
+    }
+
+    // 2. Valid PNG (`\x89PNG\r\n\x1a\n` ending with 12-byte IEND chunk): insert spec-compliant `tEXt` chunk
+    const PNG_IEND: &[u8; 12] = b"\x00\x00\x00\x00IEND\xae\x42\x60\x82";
+    if body.len() >= 33
+        && &body[0..8] == b"\x89PNG\r\n\x1a\n"
+        && &body[body.len() - 12..] == PNG_IEND
+    {
+        let mut data = Vec::with_capacity(24);
+        data.extend_from_slice(b"Comment\0");
+        for b in &salt_bytes {
+            data.extend_from_slice(format!("{b:02x}").as_bytes());
+        }
+        let chunk_type = *b"tEXt";
+        let crc = png_crc32(&chunk_type, &data);
+        let mut out = Vec::with_capacity(body.len() + 12 + data.len());
+        out.extend_from_slice(&body[..body.len() - 12]);
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&chunk_type);
+        out.extend_from_slice(&data);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(PNG_IEND);
+        return Some(out);
+    }
+
+    // 3. Valid SVG favicon
+    if let Ok(text) = std::str::from_utf8(body) {
+        let head = &text[..text.len().min(256)].to_ascii_lowercase();
+        if head.contains("<svg") {
+            let mut hex = String::with_capacity(16);
+            for b in &salt_bytes {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            let mut out = String::with_capacity(text.len() + 24);
+            out.push_str(text);
+            out.push_str(&format!("<!--{hex}-->"));
+            return Some(out.into_bytes());
+        }
+    }
+
+    None
+}
+
+fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in chunk_type.iter().chain(data.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
 /// Detect strictly classic fingerprint / vulnerability scanners (EHole, ObserverWard, WhatWeb,
 /// Wappalyzer, Nuclei, Xray, Fscan, Nikto, FFUF, Gobuster, etc.) — distinct from headless/AI browsers
 /// and LLM pentest agents using normal UAs or `curl`/`python`.
@@ -1652,6 +1895,13 @@ pub fn import_yarx_pocs_to_toml(pocs_dir: &Path) -> Result<(String, YarxImportSt
         files_skipped: 0,
     };
     let mut traps: Vec<TrapDef> = Vec::new();
+    let mut seen_matchers: std::collections::HashSet<(
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = std::collections::HashSet::new();
     let mut entries: Vec<_> = std::fs::read_dir(pocs_dir)?
         .flatten()
         .map(|e| e.path())
@@ -1700,9 +1950,44 @@ pub fn import_yarx_pocs_to_toml(pocs_dir: &Path) -> Result<(String, YarxImportSt
                 Some((p, q)) => (p.to_string(), Some(q.to_string())),
                 None => (rule.path.clone(), None),
             };
-            // Safety guardrail: skip generic "/" GET probes with no query and no body so we never hijack real homepages
+            // Safety guardrail: skip generic business paths when a rule has no query/body signature
+            // so imported traps never hijack legitimate homepages, logins, health checks, or admin panels.
             let clean_path = raw_path.trim();
-            if (clean_path == "/" || clean_path.is_empty() || clean_path.starts_with("{{"))
+            let clean_path_lower = clean_path.to_ascii_lowercase();
+            let is_generic_business_path = matches!(
+                clean_path_lower.as_str(),
+                "" | "/"
+                    | "/index.php"
+                    | "/index.html"
+                    | "/admin"
+                    | "/admin/"
+                    | "/login"
+                    | "/login/"
+                    | "/api/v1/user/login"
+                    | "/page/login/login.html"
+                    | "/info"
+                    | "/health"
+                    | "/status"
+                    | "/metrics"
+                    // Already covered by richer hand-crafted decoys in `rules/honeypots.toml`
+                    | "/actuator/env"
+                    | "/env"
+                    | "/actuator/mappings"
+                    | "/druid/index.html"
+                    | "/druid/basic.json"
+                    | "/nacos/v1/auth/users"
+                    | "/solr/admin/cores"
+                    | "/_cat/indices"
+                    | "/v2/_catalog"
+                    | "/v1/agent/self"
+                    | "/api/v1/namespaces/default/pods"
+                    | "/pma/"
+                    | "/phpmyadmin/"
+                    | "/wp-login.php"
+                    | "/phpinfo.php"
+                    | "/server-status"
+            );
+            if (is_generic_business_path || clean_path.starts_with("{{"))
                 && raw_query.is_none()
                 && rule.body.is_none()
             {
@@ -1815,6 +2100,30 @@ pub fn import_yarx_pocs_to_toml(pocs_dir: &Path) -> Result<(String, YarxImportSt
                 }
             }
 
+            // Deduplicate identical matchers across multi-step POCs
+            let matcher_key = (
+                rule.method.clone(),
+                exact_path.as_ref().map(|p| p.to_ascii_lowercase()),
+                path_regex.clone(),
+                query_regex.clone(),
+                body_regex.clone(),
+            );
+            if !seen_matchers.insert(matcher_key) {
+                continue;
+            }
+
+            // Pure clean path-only cross-stack probes stay `scanner_only = true` so Stealth Anti-AI mode
+            // never leaks 200 decoys on generic path checks; traps with specific query/body signatures
+            // or traversal/exploit path markers fire for ALL clients (`scanner_only = false`).
+            let has_path_exploit_marker = clean_path_lower.contains("..")
+                || clean_path_lower.contains("%2f")
+                || clean_path_lower.contains("%2e")
+                || clean_path_lower.contains(';')
+                || clean_path_lower.contains("win.ini")
+                || clean_path_lower.contains("passwd");
+            let is_path_only_probe =
+                query_regex.is_none() && body_regex.is_none() && !has_path_exploit_marker;
+
             traps.push(TrapDef {
                 id: trap_id,
                 enabled: true,
@@ -1832,7 +2141,7 @@ pub fn import_yarx_pocs_to_toml(pocs_dir: &Path) -> Result<(String, YarxImportSt
                 headers: Vec::new(),
                 tarpit_ms: 800,
                 action: "sinkhole".into(),
-                scanner_only: false,
+                scanner_only: is_path_only_probe,
                 body,
             });
             converted_any = true;
@@ -1949,7 +2258,11 @@ fn parse_simple_xray_poc(raw: &str) -> Option<SimpleXrayPoc> {
                 }
             }
             Section::Rules => {
-                if indent <= 4 && trimmed.ends_with(':') && !trimmed.starts_with("request:") {
+                let is_sub_key = matches!(
+                    trimmed,
+                    "request:" | "headers:" | "output:" | "search:" | "detail:"
+                );
+                if indent <= 4 && trimmed.ends_with(':') && !is_sub_key {
                     if let Some(r) = cur_rule.take() {
                         if !r.path.is_empty() && !r.expression.is_empty() {
                             rules.push(r);
@@ -2034,7 +2347,41 @@ fn template_to_capture_regex(
     if anchor {
         out.push('$');
     }
-    out
+    // Tolerate CRLF vs LF line endings in multi-line HTTP request bodies
+    out.replace("\\\n", r"\r?\n").replace('\n', r"\r?\n")
+}
+
+/// Loose percent-decoder for Yarx query/body/path regex fallback matching (zero extra dependencies).
+fn percent_decode_loose(input: &str, plus_as_space: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        } else if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn unescape_poc_literal(s: &str) -> String {
@@ -2213,5 +2560,202 @@ mod tests {
         };
         let extracted = signer.extract_from_request_with_stealth(&req, CANARY_PREFIX, true);
         assert_eq!(extracted.map(|(h, _, _)| h), Some(expected_48));
+    }
+
+    #[test]
+    fn test_fingerprint_sanitization_helpers() {
+        // 1. Apache / Nginx / Spring / ThinkPHP default HTML error pages are sanitized
+        let apache_404 = br#"<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">
+<html><head><title>404 Not Found</title></head><body>
+<h1>Not Found</h1>
+<hr><address>Apache/2.4.38 (Debian) Server at host.docker.internal Port 3000</address>
+</body></html>"#;
+        let clean = sanitize_default_error_page_html(
+            404,
+            Some("text/html; charset=iso-8859-1"),
+            apache_404,
+        )
+        .expect("Apache default 404 must be sanitized");
+        let clean_s = String::from_utf8(clean).unwrap();
+        assert!(clean_s.contains("404 Not Found"));
+        assert!(!clean_s.contains("Apache") && !clean_s.contains("host.docker.internal"));
+
+        let nginx_404 = b"<html><head><title>404 Not Found</title></head><body><center><h1>404 Not Found</h1></center><hr><center>nginx/1.24.0</center></body></html>";
+        assert!(sanitize_default_error_page_html(404, Some("text/html"), nginx_404).is_some());
+
+        // JSON API 404 and custom app HTML 404 must remain untouched
+        assert!(sanitize_default_error_page_html(
+            404,
+            Some("application/json"),
+            br#"{"code":404,"msg":"Apache not found"}"#
+        )
+        .is_none());
+        assert!(sanitize_default_error_page_html(
+            404,
+            Some("text/html; charset=utf-8"),
+            b"<!doctype html><html><body><h1>Page not found in MyApp</h1></body></html>"
+        )
+        .is_none());
+        assert!(sanitize_default_error_page_html(200, Some("text/html"), apache_404).is_none());
+
+        // 2. Server-signature static ETag detection (Apache + Nginx)
+        assert!(is_server_signature_etag("\"47e-56be9b0b8b400\""));
+        assert!(is_server_signature_etag("\"18-56be9b0b8b400-gzip\""));
+        assert!(is_server_signature_etag("W/\"1a2b-47e-56be9b0b8b400\""));
+        assert!(is_server_signature_etag("\"65a1b2c3-1a4\""));
+        assert!(!is_server_signature_etag("\"v1-static\""));
+        assert!(!is_server_signature_etag("\"mod-v1\""));
+        assert!(!is_server_signature_etag("\"dd4cc69ad1854cc29693a7ef155cd0dd\""));
+
+        // 3. Transparent favicon perturbation for ICO, PNG, SVG (leaves non-image mock bytes untouched)
+        let real_ico = build_synthetic_ico(0);
+        let p_ico1 = perturb_favicon_bytes(&real_ico, true, "site-a").expect("ICO perturbed");
+        let p_ico2 = perturb_favicon_bytes(&real_ico, true, "site-a").expect("ICO perturbed #2");
+        assert_eq!(&p_ico1[..real_ico.len()], real_ico.as_slice());
+        assert_eq!(p_ico1.len(), real_ico.len() + 8);
+        assert_ne!(p_ico1, p_ico2, "Rotating ICO perturbation must vary per request");
+
+        let p_det1 = perturb_favicon_bytes(&real_ico, false, "site-a").unwrap();
+        let p_det2 = perturb_favicon_bytes(&real_ico, false, "site-a").unwrap();
+        assert_eq!(p_det1, p_det2, "Non-rotating ICO perturbation must be deterministic per site");
+        assert_ne!(p_det1, real_ico);
+
+        // Minimal valid 1x1 PNG (header + IHDR + IDAT + IEND)
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        png.extend_from_slice(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82");
+        let p_png = perturb_favicon_bytes(&png, true, "site-a").expect("PNG perturbed");
+        assert!(p_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(p_png.ends_with(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"));
+        assert!(p_png.windows(4).any(|w| w == b"tEXt"));
+
+        assert!(perturb_favicon_bytes(b"REAL_ICO_BYTES", true, "site-a").is_none());
+    }
+
+    #[test]
+    fn test_yarx_raw_path_and_url_encoded_query_body_matching() {
+        let mut pack = HoneypotPackFile::default();
+        pack.traps = vec![
+            TrapDef {
+                id: "YARX-RAW-TRAVERSAL".into(),
+                enabled: true,
+                name: "raw-traversal".into(),
+                method: Some("GET".into()),
+                path: Some("/vpn/../vpns/cfg/smb.conf".into()),
+                path_prefix: None,
+                path_regex: None,
+                query_regex: None,
+                body_regex: None,
+                header_name: None,
+                header_regex: None,
+                status: 200,
+                content_type: "text/plain".into(),
+                tarpit_ms: 0,
+                action: "sinkhole".into(),
+                scanner_only: false,
+                body: "[global]".into(),
+                headers: Vec::new(),
+            },
+            TrapDef {
+                id: "YARX-ENCODED-FORM".into(),
+                enabled: true,
+                name: "encoded-form".into(),
+                method: Some("POST".into()),
+                path: Some("/index.php".into()),
+                path_prefix: None,
+                path_regex: None,
+                query_regex: Some(r"(?i)s=captcha".into()),
+                body_regex: Some(r"server\[REQUEST_METHOD\]=(?P<echo>[A-Za-z0-9._-]{4,64})".into()),
+                header_name: None,
+                header_regex: None,
+                status: 200,
+                content_type: "text/html".into(),
+                tarpit_ms: 0,
+                action: "sinkhole".into(),
+                scanner_only: false,
+                body: "{{echo}}1".into(),
+                headers: Vec::new(),
+            },
+            TrapDef {
+                id: "YARX-ENCODED-FORM-SPECIFIC".into(),
+                enabled: true,
+                name: "encoded-form-specific".into(),
+                method: Some("POST".into()),
+                path: Some("/index.php".into()),
+                path_prefix: None,
+                path_regex: None,
+                query_regex: Some(r"(?i)s=captcha".into()),
+                body_regex: Some(
+                    r"_method=__construct&filter\[\]=printf&server\[REQUEST_METHOD\]=ExactSpecProbe"
+                        .into(),
+                ),
+                header_name: None,
+                header_regex: None,
+                status: 200,
+                content_type: "text/html".into(),
+                tarpit_ms: 0,
+                action: "sinkhole".into(),
+                scanner_only: false,
+                body: "EXACT_SPEC_OK".into(),
+                headers: Vec::new(),
+            },
+        ];
+        let compiled = CompiledDeceptionPack::compile(pack, None).unwrap();
+
+        // 1. Traversal path matches raw_uri even after canonical_path collapses `..`
+        let req_trav = RequestContext {
+            request_id: "r1".into(),
+            client_ip: "10.0.0.1".into(),
+            method: "GET".into(),
+            raw_uri: "/vpn/../vpns/cfg/smb.conf".into(),
+            path: "/vpn/../vpns/cfg/smb.conf".into(),
+            query: String::new(),
+            version: "HTTP/1.1".into(),
+            headers: Vec::new(),
+            header_map: HashMap::new(),
+            body: Vec::new(),
+            route_name: "default".into(),
+            upstream: "http://127.0.0.1:3000".into(),
+            ja4: None,
+        };
+        let hit1 = compiled
+            .match_trap(&req_trav, "/vpns/cfg/smb.conf", "tok")
+            .expect("Must match raw traversal path even when canonical_path collapsed `..`");
+        assert_eq!(hit1.trap_id, "YARX-RAW-TRAVERSAL");
+
+        // 2. Percent-encoded form body matches body_regex written with literal brackets
+        let req_enc = RequestContext {
+            request_id: "r2".into(),
+            client_ip: "10.0.0.1".into(),
+            method: "POST".into(),
+            raw_uri: "/index.php?s=captcha".into(),
+            path: "/index.php".into(),
+            query: "s=captcha".into(),
+            version: "HTTP/1.1".into(),
+            headers: Vec::new(),
+            header_map: HashMap::new(),
+            body: b"server%5BREQUEST_METHOD%5D=NanoEcho42".to_vec(),
+            route_name: "default".into(),
+            upstream: "http://127.0.0.1:3000".into(),
+            ja4: None,
+        };
+        let hit2 = compiled
+            .match_trap(&req_enc, "/index.php", "tok")
+            .expect("Must match URL-encoded form body");
+        assert_eq!(hit2.trap_id, "YARX-ENCODED-FORM");
+        assert_eq!(String::from_utf8_lossy(&hit2.body), "NanoEcho421");
+
+        // 3. Specificity tie-breaker: longer exact Yarx rule beats shorter generic rule
+        let req_spec = RequestContext {
+            body: b"_method=__construct&filter%5B%5D=printf&server%5BREQUEST_METHOD%5D=ExactSpecProbe"
+                .to_vec(),
+            ..req_enc
+        };
+        let hit3 = compiled
+            .match_trap(&req_spec, "/index.php", "tok")
+            .expect("Must match specific Yarx rule");
+        assert_eq!(hit3.trap_id, "YARX-ENCODED-FORM-SPECIFIC");
+        assert_eq!(String::from_utf8_lossy(&hit3.body), "EXACT_SPEC_OK");
     }
 }

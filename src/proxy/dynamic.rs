@@ -4128,10 +4128,7 @@ pub fn obfuscate_html_entity(html: &str, cfg: &SiteDynamicConfig) -> Option<Stri
                 foreign_ns_depth = foreign_ns_depth.saturating_sub(1);
             }
             if close_name == "head" && !injected_meta {
-                out.push_str(&format!(r#"<meta name="nw-dyn" content="{nonce}">"#));
-                if cfg.strength != DynamicStrength::Light {
-                    out.push_str(&format!("<!--{}-->", rng.gen_nonce_hex(6)));
-                }
+                out.push_str(&format!("<!--{nonce}-->"));
                 injected_meta = true;
             }
             out.push_str(tag_slice);
@@ -4152,10 +4149,7 @@ pub fn obfuscate_html_entity(html: &str, cfg: &SiteDynamicConfig) -> Option<Stri
         let self_closing = tag_end > pos + 1 && bytes[tag_end - 1] == b'/';
 
         if tag_name_lower == "body" && !injected_meta {
-            out.push_str(&format!(r#"<meta name="nw-dyn" content="{nonce}">"#));
-            if cfg.strength != DynamicStrength::Light {
-                out.push_str(&format!("<!--{}-->", rng.gen_nonce_hex(6)));
-            }
+            out.push_str(&format!("<!--{nonce}-->"));
             injected_meta = true;
         }
 
@@ -4172,10 +4166,7 @@ pub fn obfuscate_html_entity(html: &str, cfg: &SiteDynamicConfig) -> Option<Stri
         pos = tag_end + 1;
 
         if tag_name_lower == "head" && !self_closing && !injected_meta {
-            out.push_str(&format!(r#"<meta name="nw-dyn" content="{nonce}">"#));
-            if cfg.strength != DynamicStrength::Light {
-                out.push_str(&format!("<!--{}-->", rng.gen_nonce_hex(6)));
-            }
+            out.push_str(&format!("<!--{nonce}-->"));
             injected_meta = true;
         }
 
@@ -4229,7 +4220,7 @@ pub fn obfuscate_html_entity(html: &str, cfg: &SiteDynamicConfig) -> Option<Stri
     }
 
     if !injected_meta {
-        out.push_str(&format!(r#"<!--nw:{nonce}-->"#));
+        out.push_str(&format!("<!--{nonce}-->"));
     }
 
     Some(out)
@@ -5025,7 +5016,8 @@ console.log(new Sub().greet("NanoHardcore"));
         let out2 = obfuscate_html(html, &cfg).unwrap();
 
         assert_ne!(out1, out2, "HTML dynamic output must be polymorphic per request");
-        assert!(out1.contains(r#"<meta name="nw-dyn" content=""#));
+        assert!(!out1.contains("nw-dyn"), "HTML dynamic output must not expose nw-dyn WAF marker");
+        assert!(!out1.contains("<!--nw:"), "HTML dynamic output must not expose <!--nw: WAF marker");
         assert!(!out1.contains("document.write"));
         assert!(!out1.contains("Secret Product Page"));
         assert!(!out1.contains("secret developer comment"));

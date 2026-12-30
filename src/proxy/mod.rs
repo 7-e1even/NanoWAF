@@ -14,7 +14,10 @@ use crate::config::{
     is_loopback_ip, strip_host_port, verify_password, AppConfig, CcAction, GuardMode, RouteConfig,
     SiteType,
 };
-use crate::deception::{render_template, CompiledDeceptionPack, DeceptionResponse};
+use crate::deception::{
+    is_server_signature_etag, perturb_favicon_bytes, render_template,
+    sanitize_default_error_page_html, CompiledDeceptionPack, DeceptionResponse,
+};
 use crate::normalize::{ip_matches_any_cidr, resolve_client_ip};
 use crate::pipeline::{ListenerStatus, NanoWafCore};
 use crate::types::{Action, InspectionDecision, RequestContext};
@@ -2040,6 +2043,16 @@ async fn forward_to_upstream(
     let orig_client_host = ctx.header("host").filter(|h| !h.is_empty());
     let preserve_host = route.preserve_host && orig_client_host.is_some();
     let dynamic_path_active = dynamic::dynamic_path_matches(&route.dynamic_protect, &ctx.path);
+    let favicon_path_active = dec.fingerprint.enabled
+        && dec.fingerprint.fake_favicon_enabled
+        && dec.fingerprint.rotate_favicon
+        && {
+            let pl = ctx.path.to_ascii_lowercase();
+            pl == "/favicon.ico"
+                || pl.ends_with("/favicon.ico")
+                || pl.ends_with("/favicon.png")
+                || pl.ends_with("/favicon.svg")
+        };
     let timeout_dur = Duration::from_secs(cfg.server.upstream_timeout_secs.max(1));
     let is_idempotent = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
 
@@ -2091,7 +2104,7 @@ async fn forward_to_upstream(
                 ) {
                     continue;
                 }
-                if dynamic_path_active
+                if (dynamic_path_active || favicon_path_active)
                     && matches!(kl.as_str(), "if-none-match" | "if-modified-since")
                 {
                     continue;
@@ -2474,20 +2487,53 @@ async fn forward_to_upstream(
     let wants_compression =
         (route.gzip_enabled || route.brotli_enabled) && !is_encoded_resp && !is_sse && is_text_ct;
     let wants_mirror_sample = route.deceive_enabled && is_text_ct && !is_sse;
+    let wants_error_sanitize = dec.fingerprint.enabled
+        && (status.is_client_error() || status.is_server_error())
+        && !is_encoded_resp
+        && !is_sse
+        && resp_ct
+            .as_deref()
+            .map(|ct| ct.to_ascii_lowercase().contains("text/html"))
+            .unwrap_or(false);
+    let is_favicon_resp = {
+        let pl = ctx.path.to_ascii_lowercase();
+        pl == "/favicon.ico"
+            || pl.ends_with("/favicon.ico")
+            || pl.ends_with("/favicon.png")
+            || pl.ends_with("/favicon.svg")
+            || resp_ct
+                .as_deref()
+                .map(|ct| {
+                    let l = ct.to_ascii_lowercase();
+                    l.contains("image/x-icon") || l.contains("image/vnd.microsoft.icon")
+                })
+                .unwrap_or(false)
+    };
+    let wants_favicon_perturb = dec.fingerprint.enabled
+        && dec.fingerprint.fake_favicon_enabled
+        && status == StatusCode::OK
+        && !is_encoded_resp
+        && !is_sse
+        && is_favicon_resp;
     let should_buffer_text = (cfg.response_guard.enabled
         || dynamic_eligible
         || route.tamper.enabled
         || wants_compression
         || has_response_custom_rules
-        || wants_mirror_sample)
+        || wants_mirror_sample
+        || wants_error_sanitize)
         && !is_sse
         && is_text_ct;
+    let should_buffer_body = should_buffer_text || wants_favicon_perturb;
     let mut buffer_limit = 0usize;
-    if wants_mirror_sample {
+    if wants_mirror_sample || wants_error_sanitize {
         buffer_limit = buffer_limit.max(16_384);
     }
     if cfg.response_guard.enabled {
         buffer_limit = buffer_limit.max(32_768);
+    }
+    if wants_favicon_perturb {
+        buffer_limit = buffer_limit.max(256 * 1024);
     }
     if has_response_custom_rules {
         buffer_limit = buffer_limit.max(512 * 1024);
@@ -2502,11 +2548,12 @@ async fn forward_to_upstream(
         buffer_limit = buffer_limit.max(route.dynamic_protect.effective_max_body_bytes());
     }
 
-    // Peek first chunk(s) on textual responses for L3 DLP, Error-Oracle Guard & Dynamic Protection!
+    // Peek first chunk(s) on textual responses (and favicon binaries) for L3 DLP, Error-Oracle Guard,
+    // default server error-page sanitization, favicon hash perturbation & Dynamic Protection!
     let mut prefetched: Vec<Frame<Bytes>> = Vec::new();
     let mut inspect_buf = Vec::new();
     let mut stream_exhausted = false;
-    if should_buffer_text {
+    if should_buffer_body {
         while inspect_buf.len() <= buffer_limit {
             match resp_body.frame().await {
                 Some(Ok(frame)) => {
@@ -2521,7 +2568,7 @@ async fn forward_to_upstream(
                 }
             }
         }
-        if cfg.response_guard.enabled && !inspect_buf.is_empty() {
+        if should_buffer_text && cfg.response_guard.enabled && !inspect_buf.is_empty() {
             let inspect_slice = &inspect_buf[..inspect_buf.len().min(32_768)];
             let guard_res = core.inspect_upstream_response(
                 ctx,
@@ -2580,6 +2627,8 @@ async fn forward_to_upstream(
     // Optional user-enabled HTML/robots lure injection (only on non-cached, small fully-buffered textual responses)
     let mut mutated_body: Option<Vec<u8>> = None;
     let mut tamper_restored_ct: Option<String> = None;
+    let mut sanitized_error_ct: Option<&'static str> = None;
+    let mut favicon_perturbed = false;
 
     // Web Anti-Tamper Integrity Guard (SHA-256 verification + optional automatic snapshot restore)
     if route.tamper.enabled && stream_exhausted && !is_encoded_resp {
@@ -2652,19 +2701,48 @@ async fn forward_to_upstream(
         }
     }
 
-    // Passively feed real upstream response characteristics into UpstreamMirror (zero extra upstream calls, zero PII stored)
-    if route.deceive_enabled && status.as_u16() < 500 {
+    // Sanitize default web-server/framework HTML error banners (Apache/Nginx/IIS/Tomcat/ThinkPHP/Spring)
+    // BEFORE passive UpstreamMirror learning so neither direct probes nor Stealth Mirror 404s leak server info.
+    if wants_error_sanitize && stream_exhausted && mutated_body.is_none() {
+        if let Some(clean_err_html) =
+            sanitize_default_error_page_html(status.as_u16(), resp_ct.as_deref(), &inspect_buf)
+        {
+            mutated_body = Some(clean_err_html);
+            sanitized_error_ct = Some("text/html; charset=utf-8");
+        }
+    }
+
+    // Transparently perturb real favicon binaries (ICO/PNG/SVG) for ALL clients so browsers render
+    // the exact real site icon while FOFA/Shodan/EHole `icon_hash` databases can never match upstream.
+    if wants_favicon_perturb && stream_exhausted && mutated_body.is_none() && !inspect_buf.is_empty() {
+        if let Some(perturbed) =
+            perturb_favicon_bytes(&inspect_buf, dec.fingerprint.rotate_favicon, &route.name)
+        {
+            mutated_body = Some(perturbed);
+            favicon_perturbed = true;
+        }
+    }
+
+    // Passively feed sanitized upstream response characteristics into UpstreamMirror (zero extra upstream calls, zero PII stored)
+    if route.deceive_enabled && is_text_ct && status.as_u16() < 500 {
         let (route_tpl, _) = crate::normalize::normalize_route_template(&ctx.path);
         let raw_hdrs: Vec<(String, String)> = resp_parts
             .headers
             .iter()
             .filter_map(|(k, v)| {
+                let kl = k.as_str().to_ascii_lowercase();
+                if dec.fingerprint.enabled && dec.strip_headers_lower.iter().any(|s| s == &kl) {
+                    return None;
+                }
                 v.to_str()
                     .ok()
                     .map(|vs| (k.as_str().to_string(), vs.to_string()))
             })
             .collect();
-        let mirror_body_owned: Option<Vec<u8>> = if stream_exhausted && !inspect_buf.is_empty() {
+        let mirror_ct = sanitized_error_ct.or(resp_ct.as_deref());
+        let mirror_body_owned: Option<Vec<u8>> = if sanitized_error_ct.is_some() {
+            mutated_body.clone()
+        } else if stream_exhausted && !inspect_buf.is_empty() {
             if let Some(ref enc) = resp_encoding {
                 if inspect_buf.len() <= 16_384 {
                     dynamic::decompress_response_body(enc, &inspect_buf, 16_384)
@@ -2685,7 +2763,7 @@ async fn forward_to_upstream(
             &route_tpl,
             status.as_u16(),
             &raw_hdrs,
-            resp_ct.as_deref(),
+            mirror_ct,
             mirror_body_owned.as_deref(),
             upstream_latency_ms,
             decision.findings.is_empty(),
@@ -2715,16 +2793,26 @@ async fn forward_to_upstream(
 
     // Polymorphic AST-level HTML/JS Dynamic Protection:
     // - Transparently decodes gzip/deflate/br/zstd upstream responses
+    // - Composes cleanly with body lures (never skipped for scanners/suspects when HTML lures ran!)
     // - Protects static JS/HTML even when upstream sets `Cache-Control: public`
     // - Re-compresses with fast gzip if client advertised `Accept-Encoding: gzip`
     let mut dynamic_protected = false;
     let mut mutated_encoding: Option<&'static str> = None;
-    if dynamic_eligible && stream_exhausted && mutated_body.is_none() {
+    if dynamic_eligible
+        && stream_exhausted
+        && tamper_restored_ct.is_none()
+        && sanitized_error_ct.is_none()
+        && !favicon_perturbed
+    {
         let max_bytes = route.dynamic_protect.effective_max_body_bytes();
-        let plain_opt: Option<std::borrow::Cow<'_, [u8]>> = match resp_encoding.as_deref() {
-            Some(enc) => dynamic::decompress_response_body(enc, &inspect_buf, max_bytes)
-                .map(std::borrow::Cow::Owned),
-            None => Some(std::borrow::Cow::Borrowed(&inspect_buf)),
+        let plain_opt: Option<std::borrow::Cow<'_, [u8]>> = if let Some(ref lured_body) = mutated_body {
+            Some(std::borrow::Cow::Borrowed(lured_body.as_slice()))
+        } else {
+            match resp_encoding.as_deref() {
+                Some(enc) => dynamic::decompress_response_body(enc, &inspect_buf, max_bytes)
+                    .map(std::borrow::Cow::Owned),
+                None => Some(std::borrow::Cow::Borrowed(&inspect_buf)),
+            }
         };
         if let Some(plain_bytes) = plain_opt {
             if let Some(obfuscated) = dynamic::apply_dynamic_protection(
@@ -2797,19 +2885,32 @@ async fn forward_to_upstream(
     let mut has_upstream_etag = false;
     for (k, v) in &resp_parts.headers {
         let kl = k.as_str().to_ascii_lowercase();
-        // Always strip configured real backend tech headers (zero business impact)
-        // Note: in Stealth Mirror mode, preserve real Server/tech headers so upstream looks 100% consistent!
-        if dec.fingerprint.enabled
-            && !cfg.stealth.active_mirror_sinkhole()
-            && dec.strip_headers_lower.iter().any(|s| s == &kl)
-        {
+        // Always strip configured real backend tech headers (zero business impact).
+        // Because UpstreamMirror also observes stripped headers, Stealth Mirror responses stay 100% consistent
+        // while Chaos responses never emit duplicate real + fake Server/X-Powered-By headers.
+        if dec.fingerprint.enabled && dec.strip_headers_lower.iter().any(|s| s == &kl) {
             continue;
         }
         if kl == "etag" {
+            if dec.fingerprint.enabled
+                && v.to_str().map(is_server_signature_etag).unwrap_or(false)
+            {
+                continue;
+            }
             has_upstream_etag = true;
         }
         // If body length changed, replace stale content-length / transfer-encoding
         if mutated_body.is_some() && matches!(kl.as_str(), "content-length" | "transfer-encoding") {
+            continue;
+        }
+        // Replace upstream content-type when we rewrote a server error page or restored a tamper snapshot
+        if (sanitized_error_ct.is_some() || tamper_restored_ct.is_some()) && kl == "content-type" {
+            continue;
+        }
+        // Strip stale validators/range headers when favicon bytes were transparently perturbed
+        if favicon_perturbed
+            && matches!(kl.as_str(), "etag" | "last-modified" | "accept-ranges")
+        {
             continue;
         }
         // When dynamic protection rewrote the response, strip stale compression & caching headers
@@ -2834,6 +2935,10 @@ async fn forward_to_upstream(
             has_vary_accept_encoding = true;
         }
         builder = builder.header(k, v);
+    }
+
+    if let Some(ct) = sanitized_error_ct {
+        builder = builder.header("content-type", ct);
     }
 
     if dynamic_protected {
@@ -2869,6 +2974,8 @@ async fn forward_to_upstream(
     if eff_deceive
         && cfg.stealth.active_stealth_canary()
         && !has_upstream_etag
+        && !favicon_perturbed
+        && !dynamic_protected
         && matches!(status.as_u16(), 200 | 404)
     {
         if let Some(ref et_hex) = decision.stealth_etag {
@@ -2919,7 +3026,7 @@ async fn forward_to_upstream(
 
     // Fast path for already-drained small/empty responses: return Full body directly (no extra spawn) and recycle pooled socket.
     if (stream_exhausted && prefetched.iter().all(|f| f.is_data()))
-        || (!should_buffer_text && resp_body.is_end_stream())
+        || (!should_buffer_body && resp_body.is_end_stream())
     {
         if !upstream_wants_close {
             if let Some(sender) = upstream_sender {
@@ -3661,7 +3768,11 @@ fn build_deception_http_response(
         .status(status)
         .header("content-type", &dresp.content_type)
         .header("content-length", bytes.len().to_string());
-    if !is_stealth_synth {
+    let has_dresp_cache_control = dresp
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
+    if !is_stealth_synth && !has_dresp_cache_control {
         builder = builder.header("cache-control", "no-store");
     }
 

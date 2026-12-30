@@ -1002,7 +1002,8 @@ async fn test_e2e_safeline_parity_gates() {
     assert_eq!(st_dyn2, 200);
     let dyn1 = String::from_utf8_lossy(&body_dyn1);
     let dyn2 = String::from_utf8_lossy(&body_dyn2);
-    assert!(dyn1.contains(r#"<meta name="nw-dyn" content=""#));
+    assert!(!dyn1.contains("nw-dyn"), "HTML dynamic protection must not expose nw-dyn WAF fingerprint");
+    assert!(!dyn1.contains("<!--nw:"), "HTML dynamic protection must not expose <!--nw: WAF fingerprint");
     assert!(!dyn1.contains("document.write"), "Modern HTML dynamic protection must not rely on document.write");
     assert!(!dyn1.contains("Secret Product Page"));
     assert_ne!(
@@ -4085,8 +4086,12 @@ async fn test_e2e_stealth_anti_ai_pentest_zero_tell_mirror_sinkhole_and_differen
         "Stealth mode must NEVER emit x-protected-by on normal responses: {hdrs_ok:?}"
     );
     assert!(
-        hdrs_ok.iter().any(|(k, v)| k == "server" && v == "nginx/1.24.0"),
-        "Stealth mirror mode must preserve real upstream Server header"
+        !hdrs_ok.iter().any(|(k, _)| k == "server"),
+        "Fingerprint stripping must hide real upstream Server header even in Stealth mirror mode: {hdrs_ok:?}"
+    );
+    assert!(
+        hdrs_ok.iter().any(|(k, v)| k == "x-trace-id" && v == "up-trace-001"),
+        "Non-fingerprint upstream headers must still be preserved"
     );
     let passive_etag = hdrs_ok
         .iter()
@@ -4353,5 +4358,235 @@ async fn test_e2e_stealth_anti_ai_pentest_zero_tell_mirror_sinkhole_and_differen
     assert!(
         core.agent.list_quarantined().iter().any(|q| q.client_ip == diff_ip && q.ban_kind == "sinkhole"),
         "Differential probe entity must be silently transitioned into Stealth Sinkhole"
+    );
+}
+
+#[tokio::test]
+async fn test_e2e_unified_fingerprint_hiding_headers_shell_lures_404_and_favicon() {
+    use nanowaf::config::{DynamicStrength, HtmlProtectMode};
+
+    // Valid 70-byte ICO binary (same layout as real .ico files)
+    let mut upstream_ico = Vec::with_capacity(70);
+    upstream_ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+    upstream_ico.extend_from_slice(&[1, 1, 0, 0, 1, 0, 32, 0, 48, 0, 0, 0, 22, 0, 0, 0]);
+    upstream_ico.extend_from_slice(&40u32.to_le_bytes());
+    upstream_ico.extend_from_slice(&1i32.to_le_bytes());
+    upstream_ico.extend_from_slice(&2i32.to_le_bytes());
+    upstream_ico.extend_from_slice(&1u16.to_le_bytes());
+    upstream_ico.extend_from_slice(&32u16.to_le_bytes());
+    upstream_ico.extend_from_slice(&[0u8; 24]);
+    upstream_ico.extend_from_slice(&[0x11, 0x22, 0x33, 0xff, 0, 0, 0, 0]);
+    let upstream_ico_expected = upstream_ico.clone();
+
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let ico_bytes = upstream_ico.clone();
+            async move {
+                match uri.path() {
+                    "/index.php" => axum::http::Response::builder()
+                        .status(200)
+                        .header("server", "Apache/2.4.38 (Debian)")
+                        .header("x-powered-by", "PHP/7.2.31")
+                        .header("content-type", "text/html; charset=utf-8")
+                        .body(axum::body::Body::from(
+                            r#"<style>.think_default_text{padding:4px;}</style><div><h1>:)</h1><p>ThinkPHP V5</p></div><script src="https://e.topthink.com/Public/static/client.js"></script><think id="ad_bd568ce7058a1091"></think>"#,
+                        ))
+                        .unwrap(),
+                    "/favicon.ico" => axum::http::Response::builder()
+                        .status(200)
+                        .header("server", "Apache/2.4.38 (Debian)")
+                        .header("etag", "\"47e-56be9b0b8b400\"")
+                        .header("last-modified", "Fri, 11 May 2018 08:12:00 GMT")
+                        .header("content-type", "image/vnd.microsoft.icon")
+                        .body(axum::body::Body::from(ico_bytes))
+                        .unwrap(),
+                    "/robots.txt" => axum::http::Response::builder()
+                        .status(200)
+                        .header("server", "Apache/2.4.38 (Debian)")
+                        .header("etag", "\"18-56be9b0b8b400\"")
+                        .header("content-type", "text/plain")
+                        .body(axum::body::Body::from("User-agent: *\nDisallow:\n"))
+                        .unwrap(),
+                    _ => axum::http::Response::builder()
+                        .status(404)
+                        .header("server", "Apache/2.4.38 (Debian)")
+                        .header("content-type", "text/html; charset=iso-8859-1")
+                        .body(axum::body::Body::from(
+                            "<!DOCTYPE HTML PUBLIC \"-//IETF//DTD HTML 2.0//EN\">\n<html><head><title>404 Not Found</title></head><body><h1>Not Found</h1><hr><address>Apache/2.4.38 (Debian) Server at host.docker.internal Port 3000</address></body></html>",
+                        ))
+                        .unwrap(),
+                }
+            }
+        });
+        let _ = axum::serve(up_listener, app).await;
+    });
+
+    let proxy_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let proxy_addr = format!("127.0.0.1:{proxy_port}");
+
+    let mut cfg = AppConfig::default();
+    cfg.server.rules_dir = None;
+    cfg.server.proxy_listen = proxy_addr.clone();
+    cfg.server.mode = GuardMode::Deceive;
+    cfg.server.trusted_proxies = vec!["127.0.0.1/32".into()];
+    cfg.stealth.enabled = true;
+    cfg.stealth.mirror_sinkhole = true;
+    cfg.stealth.stealth_canary = true;
+    cfg.stealth.chaos_scanners_only = true;
+    cfg.stealth.silent_business_null = true;
+    cfg.routes = vec![RouteConfig {
+        id: "site-thinkphp".into(),
+        name: "thinkphp-demo".into(),
+        path_prefix: "/".into(),
+        upstream: format!("http://{upstream_addr}"),
+        upstreams: vec![format!("http://{upstream_addr}")],
+        dynamic_protect: SiteDynamicConfig {
+            enabled: true,
+            protect_html: true,
+            protect_js: true,
+            html_mode: HtmlProtectMode::Shell,
+            strength: DynamicStrength::Standard,
+            anti_debug: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }];
+
+    // Enable LURE-HTML-SCRIPT in-memory to reproduce the exact lure + dynamic-protection conflict!
+    let core = NanoWafCore::new(cfg);
+    core.rules
+        .upsert_lure(nanowaf::deception::LureDef {
+            id: "LURE-HTML-SCRIPT".into(),
+            enabled: true,
+            trigger: "suspect".into(),
+            place: "html_script".into(),
+            header_name: None,
+            content: r#"(() => { const _ = { doc: "/.well-known/internal-openapi.yaml?ref={{token}}" }; void _; })();"#.into(),
+        })
+        .unwrap();
+
+    let p_core = core.clone();
+    tokio::spawn(async move {
+        let _ = run_proxy_server(p_core).await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let browser_hdrs = [
+        ("x-forwarded-for", "198.51.100.10"),
+        ("user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
+        ("accept-language", "zh-CN,zh;q=0.9"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-ch-ua", "\"Chromium\";v=\"131\""),
+    ];
+
+    // 1. Browser & Go-http-client on /index.php: ZERO Apache/PHP headers, ZERO plaintext ThinkPHP HTML, ZERO WAF markers!
+    for hdr_set in [
+        &browser_hdrs[..],
+        &[("x-forwarded-for", "198.51.100.11"), ("user-agent", "Go-http-client/1.1")][..],
+    ] {
+        let (st, hdrs, body) = send_http_full(&proxy_addr, "GET", "/index.php", hdr_set, "").await;
+        assert_eq!(st, 200);
+        assert!(!hdrs.iter().any(|(k, _)| k == "server"), "Real Server header must be stripped: {hdrs:?}");
+        assert!(!hdrs.iter().any(|(k, _)| k == "x-powered-by"), "Real X-Powered-By must be stripped: {hdrs:?}");
+        assert!(!hdrs.iter().any(|(k, _)| k == "x-protected-by"));
+        let html = String::from_utf8_lossy(&body);
+        assert!(!html.contains("ThinkPHP"), "Shell mode must hide ThinkPHP text");
+        assert!(!html.contains("e.topthink.com"), "Shell mode must hide topthink script URL");
+        assert!(!html.contains("<think"), "Shell mode must hide <think> tag");
+        assert!(!html.contains("nw-dyn") && !html.contains("<!--nw:"), "Must hide NanoWAF markers");
+    }
+
+    // 2. Classic scanner (WhatWeb) with LURE-HTML-SCRIPT enabled:
+    //    - Must NOT bypass dynamic HTML protection (no plaintext ThinkPHP!)
+    //    - Must NOT emit duplicate Server / X-Powered-By headers (real Apache/PHP stripped before Chaos!)
+    let (st_ww, hdrs_ww, body_ww) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/index.php",
+        &[("x-forwarded-for", "198.51.100.12"), ("user-agent", "WhatWeb/0.5.5")],
+        "",
+    )
+    .await;
+    assert_eq!(st_ww, 200);
+    let server_vals: Vec<&str> = hdrs_ww.iter().filter(|(k, _)| k == "server").map(|(_, v)| v.as_str()).collect();
+    let xpb_vals: Vec<&str> = hdrs_ww.iter().filter(|(k, _)| k == "x-powered-by").map(|(_, v)| v.as_str()).collect();
+    assert_eq!(server_vals.len(), 1, "Must emit exactly one Chaos Server header, not duplicate real+chaos: {server_vals:?}");
+    assert!(!server_vals[0].contains("Apache/2.4.38"), "Real Apache version must not leak: {server_vals:?}");
+    assert!(server_vals[0].contains("WebLogic"), "Expected Chaos Server header: {server_vals:?}");
+    assert_eq!(xpb_vals.len(), 1, "Must emit exactly one Chaos X-Powered-By header: {xpb_vals:?}");
+    assert!(!xpb_vals[0].contains("PHP/7.2.31"), "Real PHP version must not leak: {xpb_vals:?}");
+    let ww_html = String::from_utf8_lossy(&body_ww);
+    assert!(!ww_html.contains("ThinkPHP V5"), "LURE-HTML-SCRIPT must NOT cause WhatWeb to bypass HTML Shell obfuscation!");
+    assert!(!ww_html.contains("e.topthink.com"));
+
+    // 3. Apache default 404 is sanitized for normal browsers AND mirrored cleanly without Apache/Docker host leak!
+    let (st_404, hdrs_404, body_404) =
+        send_http_full(&proxy_addr, "GET", "/nonexistent-check", &browser_hdrs, "").await;
+    assert_eq!(st_404, 404);
+    assert!(!hdrs_404.iter().any(|(k, _)| k == "server"));
+    assert!(
+        hdrs_404.iter().any(|(k, v)| k == "content-type" && v.contains("utf-8")),
+        "Sanitized 404 must normalize charset to utf-8: {hdrs_404:?}"
+    );
+    let html_404 = String::from_utf8_lossy(&body_404);
+    assert!(html_404.contains("404 Not Found"));
+    assert!(!html_404.contains("Apache/2.4.38") && !html_404.contains("host.docker.internal"));
+
+    // Spoofed modern Chrome without browser coherence headers -> Stealth mirrored 404 must ALSO have zero Apache leak!
+    let (st_sp, hdrs_sp, body_sp) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/index.php?id=1%27%20OR%201=1--",
+        &[
+            ("x-forwarded-for", "198.51.100.15"),
+            ("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0 Safari/537.36"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_sp, 404);
+    assert!(!hdrs_sp.iter().any(|(k, _)| k == "server"));
+    let sp_html = String::from_utf8_lossy(&body_sp);
+    assert!(!sp_html.contains("Apache/2.4.38") && !sp_html.contains("host.docker.internal"));
+
+    // 4. Global transparent /favicon.ico perturbation for browsers & Go-http-client (defeats FOFA/EHole icon_hash!)
+    let (st_f1, hdrs_f1, fav1) = send_http_full(&proxy_addr, "GET", "/favicon.ico", &browser_hdrs, "").await;
+    let (st_f2, _, fav2) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/favicon.ico",
+        &[("x-forwarded-for", "198.51.100.16"), ("user-agent", "Go-http-client/1.1")],
+        "",
+    )
+    .await;
+    assert_eq!(st_f1, 200);
+    assert_eq!(st_f2, 200);
+    assert!(!hdrs_f1.iter().any(|(k, _)| k == "server" || k == "etag" || k == "last-modified"));
+    assert_eq!(&fav1[..upstream_ico_expected.len()], upstream_ico_expected.as_slice(), "Original valid ICO pixels must stay intact for browsers");
+    assert_ne!(fav1, upstream_ico_expected, "Favicon hash must be perturbed away from upstream framework icon");
+    assert_ne!(fav1, fav2, "Rotating favicon perturbation must vary across requests");
+
+    // Classic scanner /favicon.ico must not emit duplicate cache-control headers
+    let (st_fww, hdrs_fww, _) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/favicon.ico",
+        &[("x-forwarded-for", "198.51.100.17"), ("user-agent", "WhatWeb/0.5.5")],
+        "",
+    )
+    .await;
+    assert_eq!(st_fww, 200);
+    let cc_count = hdrs_fww.iter().filter(|(k, _)| k == "cache-control").count();
+    assert_eq!(cc_count, 1, "Must not emit duplicate cache-control headers: {hdrs_fww:?}");
+
+    // 5. /robots.txt strips Apache-style ETag (`"18-56be9b0b8b400"`) and Server header
+    let (st_rob, hdrs_rob, _) = send_http_full(&proxy_addr, "GET", "/robots.txt", &browser_hdrs, "").await;
+    assert_eq!(st_rob, 200);
+    assert!(!hdrs_rob.iter().any(|(k, _)| k == "server"));
+    assert!(
+        !hdrs_rob.iter().any(|(k, v)| k == "etag" && v.contains("56be9b0b8b400")),
+        "Apache static-file ETag must be stripped: {hdrs_rob:?}"
     );
 }
