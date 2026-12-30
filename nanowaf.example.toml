@@ -85,6 +85,13 @@ max_tracked_clients = 100000
 profiler_quorum_clients = 3
 profiler_min_samples = 30
 profiler_anomaly_score = 65
+# Action for known AI training/RAG crawlers (GPTBot, ClaudeBot, PerplexityBot, Bytespider, etc.):
+# "deceive" | "block" | "challenge" | "monitor" | "allow"
+ai_crawler_action = "deceive"
+# Detect stealth HTML content scrapers (many distinct pages with 0 static assets or robotic cadence)
+detect_scraper_behavior = true
+scraper_page_threshold = 15
+scraper_cadence_min_samples = 10
 honeypot_paths = [
     "/.env",
     "/.env.bak",

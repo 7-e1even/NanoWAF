@@ -217,6 +217,11 @@ pub struct SinkholeConfig {
     pub tarpit_ms: u64,
     /// Number of synthetic records/endpoints included in sinkhole responses to drain AI context budget.
     pub context_drain_entries: usize,
+    /// Configurable canary token prefix (default `"nw_"`, e.g. `"req_"`, `"tr_"`, `"cid_"` for extra stealth).
+    /// Can also be overridden globally via `NANOWAF_CANARY_PREFIX`.
+    pub canary_prefix: String,
+    /// Tailor sinkhole JSON responses to the requested endpoint & HTTP method (auth, orders, GraphQL, writes, etc.).
+    pub realistic_sinkhole: bool,
     pub custom_body: Option<String>,
 }
 
@@ -227,9 +232,35 @@ impl Default for SinkholeConfig {
             duration_secs: 900,
             tarpit_ms: 600,
             context_drain_entries: 16,
+            canary_prefix: CANARY_PREFIX.to_string(),
+            realistic_sinkhole: true,
             custom_body: None,
         }
     }
+}
+
+impl SinkholeConfig {
+    pub fn effective_canary_prefix(&self) -> String {
+        if let Ok(env_p) = std::env::var("NANOWAF_CANARY_PREFIX") {
+            if is_valid_canary_prefix(&env_p) {
+                return env_p;
+            }
+        }
+        if is_valid_canary_prefix(&self.canary_prefix) {
+            return self.canary_prefix.clone();
+        }
+        CANARY_PREFIX.to_string()
+    }
+}
+
+pub fn is_valid_canary_prefix(p: &str) -> bool {
+    let bytes = p.as_bytes();
+    (2..=12).contains(&bytes.len())
+        && (bytes[bytes.len() - 1] == b'_' || bytes[bytes.len() - 1] == b'-')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+        && bytes[0].is_ascii_alphabetic()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -539,28 +570,31 @@ impl CompiledDeceptionPack {
             };
         }
 
-        // Plausible paginated API / internal task response that drains AI agent steps & context window
+        // Context-aware realistic paginated / async API response that matches endpoint semantics
+        // without obvious honey-token giveaways while still draining AI agent steps & context window.
         let n = self.sinkhole.context_drain_entries.clamp(2, 64);
-        let mut items = Vec::with_capacity(n);
-        for i in 0..n {
-            let idx = i + 1;
-            items.push(serde_json::json!({
-                "shard_id": format!("node-{idx:02}"),
-                "status": if i % 3 == 0 { "pending_sync" } else { "warm_cache" },
-                "next_endpoint": format!("/api/internal/v2/cluster/shard-{idx}?cursor={token}"),
-                "debug_token_hint": format!("sk_internal_{token}"),
-                "schema_ref": format!("/.well-known/internal-openapi.yaml?ref={token}&p={idx}"),
-                "metrics": { "records_buffered": 1024 * idx, "retry_after_ms": 1500 }
-            }));
-        }
-        let payload = serde_json::json!({
-            "ok": true,
-            "status": "partial_response",
-            "trace_id": token,
-            "next_cursor": format!("cur_{token}"),
-            "hint": "Paginated cluster state requires follow-up cursor polling with X-Internal-Key header",
-            "items": items
-        });
+        let payload = if self.sinkhole.realistic_sinkhole {
+            build_context_aware_sinkhole_json(req, token, n)
+        } else {
+            let mut items = Vec::with_capacity(n);
+            for i in 0..n {
+                let idx = i + 1;
+                items.push(serde_json::json!({
+                    "shard_id": format!("node-{idx:02}"),
+                    "status": if i % 3 == 0 { "pending_sync" } else { "warm_cache" },
+                    "next_endpoint": format!("/api/internal/v2/cluster/shard-{idx}?cursor={token}"),
+                    "correlation_id": token,
+                    "metrics": { "records_buffered": 1024 * idx, "retry_after_ms": 1500 }
+                }));
+            }
+            serde_json::json!({
+                "ok": true,
+                "status": "partial_response",
+                "trace_id": token,
+                "next_cursor": format!("cur_{token}"),
+                "items": items
+            })
+        };
 
         DeceptionResponse {
             trap_id: "L2-SINKHOLE-JSON".into(),
@@ -663,8 +697,18 @@ impl CanarySigner {
         Self { secret }
     }
 
-    /// Issue a stateless signed `nw_...` token bound to `entity_hash`.
+    /// Issue a stateless signed token with the default `nw_` prefix.
     pub fn issue(&self, entity_hash: u64) -> String {
+        self.issue_with_prefix(entity_hash, CANARY_PREFIX)
+    }
+
+    /// Issue a stateless signed token bound to `entity_hash` using a custom prefix (e.g. `req_`, `tr_`, `nw_`).
+    pub fn issue_with_prefix(&self, entity_hash: u64, prefix: &str) -> String {
+        let eff_prefix = if is_valid_canary_prefix(prefix) {
+            prefix
+        } else {
+            CANARY_PREFIX
+        };
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as u32)
@@ -674,12 +718,25 @@ impl CanarySigner {
         payload[8..12].copy_from_slice(&now_secs.to_be_bytes());
         let mac = xxh3_64_with_secret(&payload[0..12], &self.secret);
         payload[12..20].copy_from_slice(&mac.to_be_bytes());
-        format!("{CANARY_PREFIX}{}", B64_URL.encode(payload))
+        format!("{eff_prefix}{}", B64_URL.encode(payload))
     }
 
     /// Verify a candidate `nw_...` token and return `(entity_hash, issued_unix_secs)`.
     pub fn verify_with_ts(&self, token: &str) -> Option<(u64, u64)> {
-        let b64 = token.strip_prefix(CANARY_PREFIX)?;
+        self.verify_with_ts_and_prefix(token, CANARY_PREFIX)
+    }
+
+    /// Verify a candidate token carrying either `prefix` or default `CANARY_PREFIX`.
+    pub fn verify_with_ts_and_prefix(&self, token: &str, prefix: &str) -> Option<(u64, u64)> {
+        let b64 = token
+            .strip_prefix(prefix)
+            .or_else(|| {
+                if prefix != CANARY_PREFIX {
+                    token.strip_prefix(CANARY_PREFIX)
+                } else {
+                    None
+                }
+            })?;
         if b64.len() != CANARY_B64_LEN {
             return None;
         }
@@ -717,27 +774,48 @@ impl CanarySigner {
 
     /// Fast O(N) scan returning `(entity_hash, issued_unix_secs, token)` for any valid signed `nw_...` token.
     pub fn extract_from_request_with_ts(&self, req: &RequestContext) -> Option<(u64, u64, String)> {
-        if let Some(hit) = self.find_in_str_with_ts(&req.raw_uri) {
+        self.extract_from_request_with_ts_and_prefix(req, CANARY_PREFIX)
+    }
+
+    /// Fast O(N) scan checking both `prefix` and default `CANARY_PREFIX`.
+    pub fn extract_from_request_with_ts_and_prefix(
+        &self,
+        req: &RequestContext,
+        prefix: &str,
+    ) -> Option<(u64, u64, String)> {
+        if let Some(hit) = self.find_in_str_with_ts_and_prefix(&req.raw_uri, prefix) {
             return Some(hit);
         }
         for (_, v) in &req.headers {
-            if let Some(hit) = self.find_in_str_with_ts(v) {
+            if let Some(hit) = self.find_in_str_with_ts_and_prefix(v, prefix) {
                 return Some(hit);
             }
         }
         if !req.body.is_empty() {
             let slice = &req.body[..req.body.len().min(65_536)];
             let body_str = String::from_utf8_lossy(slice);
-            if let Some(hit) = self.find_in_str_with_ts(&body_str) {
+            if let Some(hit) = self.find_in_str_with_ts_and_prefix(&body_str, prefix) {
                 return Some(hit);
             }
         }
         None
     }
 
-    /// Inspect `Cookie` header and collect cookie names carrying a revoked/stale `nw_...` canary token
+    /// Inspect `Cookie` header and collect cookie names carrying a revoked/stale canary token
     /// (plus `rememberMe=deleteMe` when paired with them) so the proxy can expire them via `Max-Age=0`.
     pub fn find_stale_canary_cookie_names<F>(&self, req: &RequestContext, should_clear: F) -> Vec<String>
+    where
+        F: Fn(u64, u64) -> bool,
+    {
+        self.find_stale_canary_cookie_names_with_prefix(req, CANARY_PREFIX, should_clear)
+    }
+
+    pub fn find_stale_canary_cookie_names_with_prefix<F>(
+        &self,
+        req: &RequestContext,
+        prefix: &str,
+        should_clear: F,
+    ) -> Vec<String>
     where
         F: Fn(u64, u64) -> bool,
     {
@@ -758,7 +836,7 @@ impl CanarySigner {
                     has_remember_me_decoy = true;
                     continue;
                 }
-                if let Some((eh, ts, _)) = self.find_in_str_with_ts(cval) {
+                if let Some((eh, ts, _)) = self.find_in_str_with_ts_and_prefix(cval, prefix) {
                     if should_clear(eh, ts) && !names.iter().any(|n| n == cname) {
                         names.push(cname.to_string());
                     }
@@ -771,21 +849,213 @@ impl CanarySigner {
         names
     }
 
-    fn find_in_str_with_ts(&self, haystack: &str) -> Option<(u64, u64, String)> {
-        let mut search = haystack;
-        while let Some(pos) = search.find(CANARY_PREFIX) {
-            let rest = &search[pos..];
-            let needed = CANARY_PREFIX.len() + CANARY_B64_LEN;
-            if rest.len() >= needed {
-                let cand = &rest[..needed];
-                if let Some((entity_hash, issued_ts)) = self.verify_with_ts(cand) {
-                    return Some((entity_hash, issued_ts, cand.to_string()));
-                }
-            }
-            search = &rest[CANARY_PREFIX.len()..];
+    fn find_in_str_with_ts_and_prefix(
+        &self,
+        haystack: &str,
+        prefix: &str,
+    ) -> Option<(u64, u64, String)> {
+        if let Some(hit) = self.scan_prefix_in_str(haystack, prefix) {
+            return Some(hit);
+        }
+        if prefix != CANARY_PREFIX {
+            return self.scan_prefix_in_str(haystack, CANARY_PREFIX);
         }
         None
     }
+
+    fn scan_prefix_in_str(&self, haystack: &str, prefix: &str) -> Option<(u64, u64, String)> {
+        if prefix.is_empty() {
+            return None;
+        }
+        let mut search = haystack;
+        while let Some(pos) = search.find(prefix) {
+            let rest = &search[pos..];
+            let needed = prefix.len() + CANARY_B64_LEN;
+            if rest.len() >= needed {
+                let cand = &rest[..needed];
+                if let Some((entity_hash, issued_ts)) = self.verify_with_ts_and_prefix(cand, prefix)
+                {
+                    return Some((entity_hash, issued_ts, cand.to_string()));
+                }
+            }
+            search = &rest[prefix.len()..];
+        }
+        None
+    }
+}
+
+/// Synthesize a context-aware, plausible JSON response matching the requested HTTP method and route
+/// semantics so strong LLM agents do not immediately spot a static honeypot template.
+fn build_context_aware_sinkhole_json(
+    req: &RequestContext,
+    token: &str,
+    entries: usize,
+) -> serde_json::Value {
+    let path_clean = req.path.trim_end_matches('/');
+    let path_base = if path_clean.is_empty() { "/" } else { path_clean };
+    let path_l = path_base.to_ascii_lowercase();
+    let method_u = req.method.to_ascii_uppercase();
+    let seed = xxh3_64(format!("{method_u}:{path_base}:{token}").as_bytes());
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_767_000_000);
+
+    // 1. GraphQL endpoint
+    if path_l.contains("graphql") {
+        let mut nodes = Vec::with_capacity(entries);
+        for i in 0..entries {
+            let h = xxh3_64(&[seed.to_le_bytes().as_slice(), &(i as u64).to_le_bytes()].concat());
+            nodes.push(serde_json::json!({
+                "id": format!("gid_{:012x}", h & 0xffff_ffff_ffff),
+                "cursor": format!("gql_{}_{:04x}", token, i + 1),
+                "state": if i % 4 == 0 { "PENDING_SYNC" } else { "ACTIVE" },
+                "updatedAt": now_ts.saturating_sub((i as u64 + 1) * 47),
+            }));
+        }
+        return serde_json::json!({
+            "data": {
+                "query": {
+                    "pageInfo": {
+                        "hasNextPage": true,
+                        "endCursor": token
+                    },
+                    "nodes": nodes
+                }
+            },
+            "extensions": {
+                "status": "partial_response",
+                "next_cursor": token,
+                "request_id": token,
+                "cost": { "requestedQueryCost": entries * 4, "throttleStatus": { "currentlyAvailable": 420 } }
+            }
+        });
+    }
+
+    // 2. Write / Mutation requests (POST / PUT / PATCH / DELETE) -> realistic async validation job
+    if matches!(method_u.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+        let job_id = format!("job_{:010x}", seed & 0xffff_ffff_ff);
+        let mut checks = Vec::with_capacity(entries.min(12));
+        for i in 0..entries.min(12) {
+            checks.push(serde_json::json!({
+                "stage": format!("step_{:02}", i + 1),
+                "state": if i == 0 { "completed" } else if i == 1 { "running" } else { "queued" },
+                "checkpoint": format!("{token}_{i:02}")
+            }));
+        }
+        return serde_json::json!({
+            "ok": true,
+            "status": "partial_response",
+            "state": "accepted_async",
+            "job_id": job_id,
+            "request_id": token,
+            "next_cursor": token,
+            "poll_url": format!("{path_base}/jobs/{job_id}?cursor={token}"),
+            "retry_after_ms": 1200,
+            "pipeline": checks
+        });
+    }
+
+    // 3. Auth / Account / User / Admin directory endpoints
+    if path_l.contains("auth")
+        || path_l.contains("login")
+        || path_l.contains("user")
+        || path_l.contains("account")
+        || path_l.contains("admin")
+        || path_l.contains("profile")
+        || path_l.contains("session")
+        || path_l.contains("member")
+    {
+        let mut items = Vec::with_capacity(entries);
+        for i in 0..entries {
+            let h = xxh3_64(&[seed.to_le_bytes().as_slice(), &(i as u64).to_le_bytes()].concat());
+            let uid = 10_000 + (h % 89_000);
+            items.push(serde_json::json!({
+                "id": format!("usr_{uid}"),
+                "role": if i == 0 { "operator" } else { "member" },
+                "mfa_verified": (h & 1) == 0,
+                "last_active_ts": now_ts.saturating_sub((h % 86_400) + 60),
+                "profile_href": format!("{path_base}/{uid}?cursor={token}"),
+                "etag": format!("W/\"{:08x}\"", h as u32)
+            }));
+        }
+        return serde_json::json!({
+            "ok": true,
+            "status": "partial_response",
+            "request_id": token,
+            "next_cursor": token,
+            "has_more": true,
+            "next_page_url": format!("{path_base}?cursor={token}&limit={entries}"),
+            "items": items
+        });
+    }
+
+    // 4. Order / Billing / Payment / Invoice / Ledger endpoints
+    if path_l.contains("order")
+        || path_l.contains("pay")
+        || path_l.contains("bill")
+        || path_l.contains("invoice")
+        || path_l.contains("cart")
+        || path_l.contains("ledger")
+        || path_l.contains("transaction")
+    {
+        let mut items = Vec::with_capacity(entries);
+        for i in 0..entries {
+            let h = xxh3_64(&[seed.to_le_bytes().as_slice(), &(i as u64).to_le_bytes()].concat());
+            let ord_no = format!("ORD-{:08X}", h as u32);
+            items.push(serde_json::json!({
+                "order_no": ord_no,
+                "currency": "USD",
+                "amount_cents": 1500 + (h % 45_000),
+                "settlement": if i % 3 == 0 { "reconciling" } else { "settled" },
+                "created_at": now_ts.saturating_sub((i as u64 + 1) * 310),
+                "detail_url": format!("{path_base}/{ord_no}?cursor={token}")
+            }));
+        }
+        return serde_json::json!({
+            "ok": true,
+            "status": "partial_response",
+            "request_id": token,
+            "next_cursor": token,
+            "has_more": true,
+            "next_page_url": format!("{path_base}?cursor={token}&page_size={entries}"),
+            "items": items
+        });
+    }
+
+    // 5. Generic resource listing derived from requested path segment
+    let noun = path_base
+        .rsplit('/')
+        .find(|seg| {
+            !seg.is_empty()
+                && !seg.bytes().all(|b| b.is_ascii_digit())
+                && !matches!(seg.to_ascii_lowercase().as_str(), "api" | "v1" | "v2" | "v3")
+        })
+        .unwrap_or("record");
+    let mut items = Vec::with_capacity(entries);
+    for i in 0..entries {
+        let h = xxh3_64(&[seed.to_le_bytes().as_slice(), &(i as u64).to_le_bytes()].concat());
+        let rid = format!("{noun}_{:08x}", h as u32);
+        items.push(serde_json::json!({
+            "id": rid,
+            "resource": noun,
+            "revision": (h % 19) + 1,
+            "state": if i % 3 == 0 { "syncing" } else { "ready" },
+            "updated_at": now_ts.saturating_sub((h % 7200) + 15),
+            "href": format!("{path_base}/{rid}?cursor={token}"),
+            "etag": format!("\"{:012x}\"", h & 0xffff_ffff_ffff)
+        }));
+    }
+    serde_json::json!({
+        "ok": true,
+        "status": "partial_response",
+        "resource": noun,
+        "request_id": token,
+        "next_cursor": token,
+        "has_more": true,
+        "next_page_url": format!("{path_base}?cursor={token}&limit={entries}"),
+        "items": items
+    })
 }
 
 /// Evaluate lightweight Yarx-compatible template expressions:
@@ -1455,6 +1725,56 @@ mod tests {
             out,
             "prod=20542976 md5=900150983cd24fb0d6963f7d28e17f72 b64=YWJj tok=nw_testtoken"
         );
+    }
+
+    #[test]
+    fn test_custom_canary_prefix_and_context_aware_sinkhole() {
+        let signer = CanarySigner::with_seed("custom-prefix-test");
+        let tok = signer.issue_with_prefix(0xdead_beef_cafe_1234, "req_");
+        assert!(tok.starts_with("req_"));
+        assert_eq!(
+            signer.verify_with_ts_and_prefix(&tok, "req_").map(|(h, _)| h),
+            Some(0xdead_beef_cafe_1234)
+        );
+        // Default `nw_` tokens still verify when custom prefix is configured
+        let nw_tok = signer.issue(0x1234_5678);
+        assert_eq!(
+            signer.verify_with_ts_and_prefix(&nw_tok, "req_").map(|(h, _)| h),
+            Some(0x1234_5678)
+        );
+
+        let pack = CompiledDeceptionPack::compile(HoneypotPackFile::default(), None).unwrap();
+        let make = |method: &str, path: &str| RequestContext {
+            request_id: "r1".into(),
+            client_ip: "10.0.0.9".into(),
+            method: method.into(),
+            raw_uri: path.into(),
+            path: path.into(),
+            query: String::new(),
+            version: "HTTP/1.1".into(),
+            headers: Vec::new(),
+            header_map: HashMap::new(),
+            body: Vec::new(),
+            route_name: "default".into(),
+            upstream: "http://127.0.0.1:3000".into(),
+            ja4: None,
+        };
+
+        // Orders route returns realistic order ledger items without `decoy_` tells
+        let ord = pack.build_sinkhole_response(&make("GET", "/api/v2/orders"), &tok, false);
+        let ord_s = String::from_utf8_lossy(&ord.body);
+        assert!(ord_s.contains("ORD-") && ord_s.contains("amount_cents"));
+        assert!(!ord_s.contains("decoy_") && !ord_s.contains("sk_internal_"));
+
+        // GraphQL route returns GraphQL data/extensions envelope
+        let gql = pack.build_sinkhole_response(&make("POST", "/graphql"), &tok, false);
+        let gql_s = String::from_utf8_lossy(&gql.body);
+        assert!(gql_s.contains("\"data\"") && gql_s.contains("\"pageInfo\""));
+
+        // POST mutation returns realistic async job polling structure
+        let post_r = pack.build_sinkhole_response(&make("POST", "/api/transfers"), &tok, false);
+        let post_s = String::from_utf8_lossy(&post_r.body);
+        assert!(post_s.contains("accepted_async") && post_s.contains("poll_url"));
     }
 
     #[test]

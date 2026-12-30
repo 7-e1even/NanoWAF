@@ -557,11 +557,15 @@ async fn test_e2e_deception_fingerprint_chaos_yarx_and_cross_ip_sinkhole() {
     .await;
     assert_eq!(st_b, 200);
     let openapi_str = String::from_utf8_lossy(&body_b);
-    assert!(openapi_str.contains("/export") && openapi_str.contains("decoy_nw_"));
-    let key_pos = openapi_str.find("decoy_nw_").unwrap() + "decoy_".len();
+    assert!(openapi_str.contains("/export") && openapi_str.contains("ops_nw_"));
+    assert!(
+        !openapi_str.contains("decoy_"),
+        "Stealth honeypot spec must not leak obvious `decoy_` marker"
+    );
+    let key_pos = openapi_str.find("ops_nw_").unwrap() + "ops_".len();
     let tok_b = &openapi_str[key_pos..key_pos + 30];
 
-    // Step 4c: AI rotates AGAIN to NEW IP C carrying the decoy key to hit real `/api/home`
+    // Step 4c: AI rotates AGAIN to NEW IP C carrying the canary key to hit real `/api/home`
     let hits_before_sink = upstream_hits.load(Ordering::Relaxed);
     let (st_c1, _, body_c1) = send_http_full(
         &proxy_addr,
@@ -570,7 +574,7 @@ async fn test_e2e_deception_fingerprint_chaos_yarx_and_cross_ip_sinkhole() {
         &[
             ("x-forwarded-for", "10.6.3.3"),
             ("user-agent", "RotatedProxyC/3.0"),
-            ("x-internal-key", &format!("decoy_{tok_b}")),
+            ("x-internal-key", &format!("ops_{tok_b}")),
         ],
         "",
     )
@@ -721,6 +725,7 @@ async fn test_e2e_safeline_parity_gates() {
                 difficulty: 8,
                 ttl_secs: 600,
                 paths: Vec::new(),
+                ..Default::default()
             },
             ..Default::default()
         },
@@ -2278,4 +2283,368 @@ console.log(runDemo(10));
     assert!(!html_obf.contains("INLINE_SECRET_TOKEN"));
     assert!(!html_obf.contains("sha384-localhash"), "Same-origin SRI must be stripped");
     assert!(html_obf.contains("sha384-cdnhash"), "Third-party CDN SRI must be preserved");
+}
+
+#[tokio::test]
+async fn test_e2e_anti_ai_hardening_evasion_crawlers_telemetry_and_monitor_mode() {
+    use nanowaf::config::{ModuleMode, SiteCaptchaConfig};
+    use sha2::{Digest, Sha256};
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&upstream_hits);
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let upstream_app = Router::new()
+        .route(
+            "/api/orders",
+            get({
+                let c = Arc::clone(&hits_clone);
+                move || {
+                    let c = Arc::clone(&c);
+                    async move {
+                        c.fetch_add(1, Ordering::Relaxed);
+                        "REAL_UPSTREAM_ORDERS"
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/search",
+            get({
+                let c = Arc::clone(&hits_clone);
+                move || {
+                    let c = Arc::clone(&c);
+                    async move {
+                        c.fetch_add(1, Ordering::Relaxed);
+                        "REAL_UPSTREAM_SEARCH"
+                    }
+                }
+            }),
+        )
+        .route(
+            "/protected",
+            get({
+                let c = Arc::clone(&hits_clone);
+                move || {
+                    let c = Arc::clone(&c);
+                    async move {
+                        c.fetch_add(1, Ordering::Relaxed);
+                        "REAL_PROTECTED_PAGE"
+                    }
+                }
+            }),
+        );
+
+    tokio::spawn(async move {
+        axum::serve(upstream_listener, upstream_app).await.unwrap();
+    });
+
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+
+    let mut cfg = AppConfig::default();
+    cfg.server.proxy_listen = proxy_addr.clone();
+    cfg.server.mode = GuardMode::Deceive;
+    cfg.l2_agent.tarpit_base_ms = 20;
+    cfg.l2_agent.tarpit_max_ms = 60;
+    cfg.routes = vec![
+        RouteConfig {
+            id: "site-main".into(),
+            name: "main".into(),
+            hosts: vec!["main.example.test".into()],
+            path_prefix: "/".into(),
+            upstream: format!("http://{upstream_addr}"),
+            upstreams: vec![format!("http://{upstream_addr}")],
+            ..Default::default()
+        },
+        RouteConfig {
+            id: "site-cap".into(),
+            name: "cap".into(),
+            hosts: vec!["cap.example.test".into()],
+            path_prefix: "/".into(),
+            upstream: format!("http://{upstream_addr}"),
+            upstreams: vec![format!("http://{upstream_addr}")],
+            captcha: SiteCaptchaConfig {
+                enabled: true,
+                difficulty: 6,
+                ttl_secs: 600,
+                paths: vec!["/protected".into()],
+                verify_browser_telemetry: true,
+                require_browser_telemetry: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ];
+
+    let core = NanoWafCore::new(cfg);
+    let proxy_core = core.clone();
+    tokio::spawn(async move {
+        let _ = run_proxy_server(proxy_core).await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1. Same-IP header/UA rotation CANNOT bypass mutation loop or quarantine!
+    let evader_ip = "198.51.100.201";
+    let _ = send_http(
+        &proxy_addr,
+        "GET",
+        "/api/search?q=1'%20OR%201=1--",
+        &[
+            ("host", "main.example.test"),
+            ("x-forwarded-for", evader_ip),
+            ("user-agent", "RotAgent/1.0"),
+            ("x-h1", "a"),
+        ],
+        "",
+    )
+    .await;
+    let _ = send_http(
+        &proxy_addr,
+        "GET",
+        "/api/search?q=1%20UNION%20SELECT%201,2--",
+        &[
+            ("host", "main.example.test"),
+            ("x-forwarded-for", evader_ip),
+            ("user-agent", "RotAgent/2.0"),
+            ("x-h2", "b"),
+        ],
+        "",
+    )
+    .await;
+    let (st_mut3, body_mut3, _) = send_http(
+        &proxy_addr,
+        "GET",
+        "/api/search?q=1'/**/AND/**/SLEEP(5)%23",
+        &[
+            ("host", "main.example.test"),
+            ("x-forwarded-for", evader_ip),
+            ("user-agent", "RotAgent/3.0"),
+            ("x-h3", "c"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_mut3, 429, "3rd rotated-header mutation must deceive/quarantine: {body_mut3}");
+
+    // Follow-up clean request from SAME IP with yet another UA/header must STILL be quarantined (429)
+    let (st_esc, _, _) = send_http(
+        &proxy_addr,
+        "GET",
+        "/api/orders",
+        &[
+            ("host", "main.example.test"),
+            ("x-forwarded-for", evader_ip),
+            ("user-agent", "BrandNewBrowser/99.0"),
+            ("x-escape-try", "1"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_esc, 429, "Header/UA rotation on same IP must NOT escape quarantine");
+
+    // 2. Known AI crawler (GPTBot) obeys `ai_crawler_action`:
+    let hits_before_ai = upstream_hits.load(Ordering::Relaxed);
+    let (st_gpt_dec, _, body_gpt_dec) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/api/orders",
+        &[
+            ("host", "main.example.test"),
+            ("x-forwarded-for", "203.0.113.10"),
+            ("user-agent", "Mozilla/5.0 AppleWebKit/537.36 (compatible; GPTBot/1.2; +https://openai.com/gptbot)"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_gpt_dec, 200);
+    let gpt_body_s = String::from_utf8_lossy(&body_gpt_dec);
+    assert!(
+        gpt_body_s.contains("ORD-") && !gpt_body_s.contains("REAL_UPSTREAM_ORDERS"),
+        "GPTBot in deceive mode must receive realistic orders sinkhole, got: {gpt_body_s}"
+    );
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before_ai);
+
+    core.config.write().l2_agent.ai_crawler_action = "block".into();
+    let (st_gpt_blk, _, _) = send_http(
+        &proxy_addr,
+        "GET",
+        "/api/orders",
+        &[
+            ("host", "main.example.test"),
+            ("x-forwarded-for", "203.0.113.11"),
+            ("user-agent", "ClaudeBot/1.0"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_gpt_blk, 403);
+
+    core.config.write().l2_agent.ai_crawler_action = "monitor".into();
+    let (st_gpt_mon, body_gpt_mon, _) = send_http(
+        &proxy_addr,
+        "GET",
+        "/api/orders",
+        &[
+            ("host", "main.example.test"),
+            ("x-forwarded-for", "203.0.113.12"),
+            ("user-agent", "ClaudeBot/1.0"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_gpt_mon, 200);
+    assert_eq!(body_gpt_mon, "REAL_UPSTREAM_ORDERS");
+
+    let (st_gpt_sqli, _, _) = send_http(
+        &proxy_addr,
+        "GET",
+        "/api/search?q=1'%20UNION%20SELECT%201,2--",
+        &[
+            ("host", "main.example.test"),
+            ("x-forwarded-for", "203.0.113.12"),
+            ("user-agent", "ClaudeBot/1.0"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_gpt_sqli, 403, "Monitor AI crawler policy must NEVER disable L1 SQLi blocking");
+
+    // 3. `policy_modules.anti_ai_scanner = Monitor` properly maps `automation_agent` & `ai_crawler` to Monitor!
+    core.config.write().l2_agent.ai_crawler_action = "block".into();
+    core.config.write().policy_modules.anti_ai_scanner = ModuleMode::Monitor;
+    let (st_mon_ua, body_mon_ua, _) = send_http(
+        &proxy_addr,
+        "GET",
+        "/api/orders",
+        &[
+            ("host", "main.example.test"),
+            ("x-forwarded-for", "203.0.113.13"),
+            ("user-agent", "Browser-Use/0.1"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_mon_ua, 200, "anti_ai_scanner=Monitor must allow Browser-Use UA while logging");
+    assert_eq!(body_mon_ua, "REAL_UPSTREAM_ORDERS");
+    core.config.write().policy_modules.anti_ai_scanner = ModuleMode::Default;
+
+    // 4. PoW CAPTCHA Browser Telemetry Enforcement:
+    let cap_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/126.0.0.0";
+    let (st_ch, _, body_ch) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/protected",
+        &[
+            ("host", "cap.example.test"),
+            ("accept", "text/html"),
+            ("user-agent", cap_ua),
+            ("x-forwarded-for", "203.0.113.20"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_ch, 403);
+    let ch_html = String::from_utf8_lossy(&body_ch);
+    assert!(ch_html.contains("collectTelemetry") && ch_html.contains("Challenge v2"));
+    let nonce = extract_js_const(&ch_html, "NONCE");
+    let ticket = extract_js_const(&ch_html, "TICKET");
+
+    let mut sol = 0u64;
+    loop {
+        let mut h = Sha256::new();
+        h.update(nonce.as_bytes());
+        h.update(b":");
+        h.update(sol.to_string().as_bytes());
+        if has_leading_zero_bits(&h.finalize(), 6) {
+            break;
+        }
+        sol += 1;
+    }
+
+    let (st_no_tel, _, body_no_tel) = send_http_full(
+        &proxy_addr,
+        "POST",
+        CHALLENGE_VERIFY_PATH,
+        &[
+            ("host", "cap.example.test"),
+            ("content-type", "application/json"),
+            ("user-agent", cap_ua),
+            ("x-forwarded-for", "203.0.113.20"),
+        ],
+        &serde_json::json!({
+            "ticket": ticket,
+            "solution": sol.to_string(),
+            "redirect": "/protected"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st_no_tel, 403);
+    assert!(String::from_utf8_lossy(&body_no_tel).contains("missing_browser_telemetry"));
+
+    let (st_bot_tel, _, body_bot_tel) = send_http_full(
+        &proxy_addr,
+        "POST",
+        CHALLENGE_VERIFY_PATH,
+        &[
+            ("host", "cap.example.test"),
+            ("content-type", "application/json"),
+            ("user-agent", cap_ua),
+            ("x-forwarded-for", "203.0.113.20"),
+        ],
+        &serde_json::json!({
+            "ticket": ticket,
+            "solution": sol.to_string(),
+            "redirect": "/protected",
+            "telemetry": {
+                "webdriver": true,
+                "trusted_click": true,
+                "pointer_events": 4,
+                "dwell_ms": 500
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st_bot_tel, 403);
+    assert!(String::from_utf8_lossy(&body_bot_tel).contains("browser_automation_detected"));
+
+    let (st_hum_tel, hdrs_hum_tel, _) = send_http_full(
+        &proxy_addr,
+        "POST",
+        CHALLENGE_VERIFY_PATH,
+        &[
+            ("host", "cap.example.test"),
+            ("content-type", "application/json"),
+            ("user-agent", cap_ua),
+            ("x-forwarded-for", "203.0.113.20"),
+        ],
+        &serde_json::json!({
+            "ticket": ticket,
+            "solution": sol.to_string(),
+            "redirect": "/protected",
+            "telemetry": {
+                "webdriver": false,
+                "automation_flags": 0,
+                "headless_viewport": false,
+                "screen_zero": false,
+                "chrome_incoherent": false,
+                "languages_empty": false,
+                "trusted_click": true,
+                "pointer_events": 12,
+                "click_coords_nonzero": true,
+                "dwell_ms": 720,
+                "solve_ms": 15,
+                "plugins_count": 5
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st_hum_tel, 200);
+    let cap_cookie = extract_set_cookie_pair(&hdrs_hum_tel, CAPTCHA_COOKIE_NAME);
+    assert!(!cap_cookie.is_empty());
 }

@@ -70,3 +70,123 @@ label = "Browser-Use AI web agent"
 pattern = "stagehand"
 score = 75
 label = "Stagehand AI browser agent"
+
+[[ua_signatures]]
+pattern = "skyvern"
+score = 80
+label = "Skyvern AI browser automation agent"
+
+[[ua_signatures]]
+pattern = "selenium"
+score = 75
+label = "Selenium browser automation driver"
+
+# ==============================================================================
+# Known AI Training, RAG & Content-Scraping Crawlers
+# Controlled by `l2_agent.ai_crawler_action` ("deceive" | "block" | "challenge" | "monitor" | "allow")
+# ==============================================================================
+
+[[ai_crawlers]]
+pattern = "gptbot"
+score = 75
+label = "OpenAI GPTBot training crawler"
+
+[[ai_crawlers]]
+pattern = "chatgpt-user"
+score = 70
+label = "OpenAI ChatGPT live web fetcher"
+
+[[ai_crawlers]]
+pattern = "oai-searchbot"
+score = 70
+label = "OpenAI SearchBot AI crawler"
+
+[[ai_crawlers]]
+pattern = "claudebot"
+score = 75
+label = "Anthropic ClaudeBot AI crawler"
+
+[[ai_crawlers]]
+pattern = "claude-web"
+score = 70
+label = "Anthropic Claude-Web fetcher"
+
+[[ai_crawlers]]
+pattern = "anthropic-ai"
+score = 75
+label = "Anthropic AI training crawler"
+
+[[ai_crawlers]]
+pattern = "perplexitybot"
+score = 75
+label = "PerplexityBot AI search crawler"
+
+[[ai_crawlers]]
+pattern = "perplexity-user"
+score = 70
+label = "Perplexity live AI web fetcher"
+
+[[ai_crawlers]]
+pattern = "ccbot"
+score = 75
+label = "Common Crawl dataset bot"
+
+[[ai_crawlers]]
+pattern = "bytespider"
+score = 80
+label = "ByteDance Bytespider AI crawler"
+
+[[ai_crawlers]]
+pattern = "google-extended"
+score = 75
+label = "Google-Extended Gemini training crawler"
+
+[[ai_crawlers]]
+pattern = "meta-externalagent"
+score = 75
+label = "Meta ExternalAgent AI crawler"
+
+[[ai_crawlers]]
+pattern = "meta-externalfetcher"
+score = 70
+label = "Meta ExternalFetcher AI crawler"
+
+[[ai_crawlers]]
+pattern = "applebot-extended"
+score = 70
+label = "Applebot-Extended AI training crawler"
+
+[[ai_crawlers]]
+pattern = "amazonbot"
+score = 70
+label = "Amazonbot AI crawler"
+
+[[ai_crawlers]]
+pattern = "cohere-ai"
+score = 75
+label = "Cohere AI crawler"
+
+[[ai_crawlers]]
+pattern = "diffbot"
+score = 75
+label = "Diffbot automated AI extractor"
+
+[[ai_crawlers]]
+pattern = "youbot"
+score = 70
+label = "You.com AI crawler"
+
+[[ai_crawlers]]
+pattern = "firecrawl"
+score = 80
+label = "Firecrawl LLM web scraper"
+
+[[ai_crawlers]]
+pattern = "crawl4ai"
+score = 80
+label = "Crawl4AI LLM web crawler"
+
+[[ai_crawlers]]
+pattern = "jinareader"
+score = 75
+label = "Jina Reader LLM content fetcher"

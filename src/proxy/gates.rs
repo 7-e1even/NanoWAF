@@ -189,6 +189,82 @@ pub fn verify_challenge_solution(
     Ok(())
 }
 
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct ChallengeTelemetry {
+    pub webdriver: bool,
+    pub automation_flags: u32,
+    pub headless_viewport: bool,
+    pub screen_zero: bool,
+    pub chrome_incoherent: bool,
+    pub languages_empty: bool,
+    pub trusted_click: Option<bool>,
+    pub pointer_events: u32,
+    pub click_coords_nonzero: bool,
+    pub dwell_ms: u64,
+    pub solve_ms: u64,
+    pub plugins_count: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TelemetryVerdict {
+    pub suspicious: bool,
+    pub risk_score: u32,
+    pub reasons: Vec<&'static str>,
+}
+
+/// Evaluate browser anti-automation telemetry submitted with a PoW challenge.
+/// Catches headless browsers, Playwright/Puppeteer/Selenium/CDP runtimes, and synthetic `.click()` solvers
+/// while remaining accessible for legitimate human keyboard/mouse/touch users.
+pub fn evaluate_challenge_telemetry(
+    tel: &ChallengeTelemetry,
+    user_agent: &str,
+) -> TelemetryVerdict {
+    let mut score = 0u32;
+    let mut reasons = Vec::new();
+
+    if tel.webdriver {
+        score = score.saturating_add(65);
+        reasons.push("navigator_webdriver");
+    }
+    if tel.automation_flags > 0 {
+        score = score.saturating_add(65);
+        reasons.push("automation_runtime_markers");
+    }
+    if tel.headless_viewport || tel.screen_zero {
+        score = score.saturating_add(55);
+        reasons.push("headless_zero_viewport");
+    }
+    if tel.trusted_click == Some(false) {
+        score = score.saturating_add(60);
+        reasons.push("untrusted_synthetic_click");
+    }
+    let ua_l = user_agent.to_ascii_lowercase();
+    if tel.chrome_incoherent
+        && ua_l.contains("chrome/")
+        && !ua_l.contains("crios/")
+        && !ua_l.contains("edg/")
+        && !ua_l.contains("opr/")
+    {
+        score = score.saturating_add(35);
+        reasons.push("chrome_runtime_incoherent");
+    }
+    if tel.languages_empty {
+        score = score.saturating_add(25);
+        reasons.push("empty_navigator_languages");
+    }
+    if tel.dwell_ms < 40 && tel.pointer_events == 0 && !tel.click_coords_nonzero {
+        score = score.saturating_add(35);
+        reasons.push("instant_nonhuman_click");
+    }
+
+    TelemetryVerdict {
+        suspicious: score >= 50,
+        risk_score: score.min(100),
+        reasons,
+    }
+}
+
 pub fn has_leading_zero_bits(hash: &[u8], bits: u8) -> bool {
     let full_bytes = (bits / 8) as usize;
     let rem_bits = bits % 8;
@@ -252,14 +328,66 @@ pub fn build_captcha_page(
   <h1>Human Verification</h1>
   <p>Protecting <b>{safe_site}</b> from automated scrapers and bots. Click the button below to verify your browser.</p>
   <div class="track"><div class="fill" id="fill"></div><div class="label" id="status">Click below to verify you are human</div></div>
-  <button class="btn" id="verifyBtn" onclick="startVerify()">Verify I am human</button>
-  <div class="meta">Protected by NanoWAF • Challenge v1</div>
+  <button class="btn" id="verifyBtn" type="button">Verify I am human</button>
+  <div class="meta">Protected by NanoWAF • Challenge v2</div>
 </div>
 <script>
 const NONCE = "{nonce}";
 const TICKET = "{ticket}";
 const DIFF = {diff};
 const REDIRECT = "{safe_redirect}";
+const LOADED_AT = performance.now();
+let pointerEvents = 0;
+let lastClickMeta = {{ trusted: false, nonzero: false }};
+
+['pointermove', 'mousemove', 'touchstart', 'keydown'].forEach((ev) => {{
+  window.addEventListener(ev, () => {{ if (pointerEvents < 200) pointerEvents++; }}, {{ passive: true }});
+}});
+
+function collectTelemetry(solveMs) {{
+  let autoFlags = 0;
+  const markers = [
+    '__playwright__binding__',
+    '__pwInitScripts',
+    '__puppeteer_evaluation_script__',
+    'domAutomation',
+    'domAutomationController',
+    '_phantom',
+    'callPhantom',
+    '__nightmare',
+    '__selenium_unwrapped',
+    '__webdriver_evaluate',
+    '__driver_evaluate'
+  ];
+  for (const m of markers) {{
+    try {{ if (m in window || m in document) autoFlags++; }} catch (_) {{}}
+  }}
+  try {{
+    for (const k of Object.keys(window)) {{
+      if (k.startsWith('cdc_') || k.startsWith('$cdc_')) {{ autoFlags++; break; }}
+    }}
+    for (const k of Object.keys(document)) {{
+      if (k.startsWith('cdc_') || k.startsWith('$cdc_')) {{ autoFlags++; break; }}
+    }}
+  }} catch (_) {{}}
+
+  const ua = navigator.userAgent || '';
+  const claimsChrome = /Chrome\/\d+/.test(ua) && !/CriOS|Edg|OPR/.test(ua);
+  return {{
+    webdriver: Boolean(navigator.webdriver),
+    automation_flags: autoFlags,
+    headless_viewport: (window.outerWidth === 0 && window.outerHeight === 0),
+    screen_zero: (!window.screen || window.screen.width === 0 || window.screen.height === 0),
+    chrome_incoherent: claimsChrome && typeof window.chrome === 'undefined',
+    languages_empty: !navigator.languages || navigator.languages.length === 0,
+    trusted_click: lastClickMeta.trusted,
+    pointer_events: pointerEvents,
+    click_coords_nonzero: lastClickMeta.nonzero,
+    dwell_ms: Math.max(0, Math.round(performance.now() - LOADED_AT - solveMs)),
+    solve_ms: Math.max(0, Math.round(solveMs)),
+    plugins_count: navigator.plugins ? navigator.plugins.length : 0
+  }};
+}}
 
 function sha256Fallback(ascii) {{
   function rightRotate(v, a) {{ return (v >>> a) | (v << (32 - a)); }}
@@ -304,14 +432,19 @@ function checkBits(bytes, bits) {{
   return true;
 }}
 
-async function startVerify() {{
+async function startVerify(ev) {{
   const btn = document.getElementById('verifyBtn');
   const status = document.getElementById('status');
   const fill = document.getElementById('fill');
+  lastClickMeta = {{
+    trusted: Boolean(ev && ev.isTrusted === true),
+    nonzero: Boolean(ev && ((ev.clientX || 0) !== 0 || (ev.clientY || 0) !== 0))
+  }};
   btn.disabled = true;
   status.textContent = 'Running browser verification challenge...';
   fill.style.width = '45%';
 
+  const solveStart = performance.now();
   let sol = 0;
   while (true) {{
     const bytes = sha256Fallback(NONCE + ':' + sol);
@@ -319,13 +452,15 @@ async function startVerify() {{
     sol++;
     if (sol % 2000 === 0) await new Promise(r => setTimeout(r, 0));
   }}
+  const solveMs = performance.now() - solveStart;
 
   fill.style.width = '85%';
   status.textContent = 'Challenge solved, issuing access token...';
+  const telemetry = collectTelemetry(solveMs);
   const resp = await fetch('{CHALLENGE_VERIFY_PATH}', {{
     method: 'POST',
     headers: {{ 'Content-Type': 'application/json' }},
-    body: JSON.stringify({{ ticket: TICKET, solution: String(sol), redirect: REDIRECT }})
+    body: JSON.stringify({{ ticket: TICKET, solution: String(sol), redirect: REDIRECT, telemetry }})
   }});
   if (resp.ok) {{
     fill.style.width = '100%';
@@ -338,6 +473,7 @@ async function startVerify() {{
     status.textContent = 'Verification failed, please try again';
   }}
 }}
+document.getElementById('verifyBtn').addEventListener('click', startVerify);
 </script>
 </body>
 </html>"#
@@ -800,4 +936,67 @@ fn extract_ip_from_cc_key(key: &str) -> String {
     let _kind = parts.next();
     let _id = parts.next();
     parts.next().unwrap_or(key).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_challenge_telemetry_catches_browser_automation_and_allows_human() {
+        let chrome_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36";
+
+        let human = ChallengeTelemetry {
+            webdriver: false,
+            automation_flags: 0,
+            headless_viewport: false,
+            screen_zero: false,
+            chrome_incoherent: false,
+            languages_empty: false,
+            trusted_click: Some(true),
+            pointer_events: 14,
+            click_coords_nonzero: true,
+            dwell_ms: 850,
+            solve_ms: 25,
+            plugins_count: 5,
+        };
+        let hv = evaluate_challenge_telemetry(&human, chrome_ua);
+        assert!(!hv.suspicious, "Human telemetry must pass, got {:?}", hv);
+
+        let keyboard_human = ChallengeTelemetry {
+            trusted_click: Some(true),
+            pointer_events: 1,
+            click_coords_nonzero: false,
+            dwell_ms: 500,
+            ..Default::default()
+        };
+        assert!(!evaluate_challenge_telemetry(&keyboard_human, chrome_ua).suspicious);
+
+        let playwright = ChallengeTelemetry {
+            webdriver: true,
+            trusted_click: Some(true),
+            pointer_events: 3,
+            dwell_ms: 400,
+            ..Default::default()
+        };
+        let pv = evaluate_challenge_telemetry(&playwright, chrome_ua);
+        assert!(pv.suspicious && pv.reasons.contains(&"navigator_webdriver"));
+
+        let synthetic = ChallengeTelemetry {
+            trusted_click: Some(false),
+            pointer_events: 0,
+            dwell_ms: 15,
+            ..Default::default()
+        };
+        let sv = evaluate_challenge_telemetry(&synthetic, chrome_ua);
+        assert!(sv.suspicious && sv.reasons.contains(&"untrusted_synthetic_click"));
+
+        let cdp = ChallengeTelemetry {
+            automation_flags: 1,
+            trusted_click: Some(true),
+            ..Default::default()
+        };
+        let cv = evaluate_challenge_telemetry(&cdp, chrome_ua);
+        assert!(cv.suspicious && cv.reasons.contains(&"automation_runtime_markers"));
+    }
 }

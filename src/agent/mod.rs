@@ -1,7 +1,8 @@
 use crate::config::{is_loopback_ip, L2AgentConfig};
+use crate::deception::CANARY_PREFIX;
 use crate::normalize::{truncate, ExtractionResult};
 use crate::rules::CompiledAgentSigs;
-use crate::types::{FieldKind, Finding, Layer, RequestContext, Severity};
+use crate::types::{Action, FieldKind, Finding, Layer, RequestContext, Severity};
 use dashmap::DashMap;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -24,6 +25,8 @@ pub struct AgentEvaluation {
     pub break_feedback_loop: bool,
     pub tarpit_ms: u64,
     pub quarantined: bool,
+    pub forced_action: Option<Action>,
+    pub prefer_sinkhole_response: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -48,6 +51,13 @@ struct ClientState {
     mutation_map: HashMap<(String, String), HashSet<u64>>,
     /// Cross-parameter attack categories & distinct payload hashes (defeats multi-param spray bypass!)
     cross_param_mutations: HashSet<u64>,
+    /// Distinct non-API HTML/document paths fetched in window (stealth content-scraper detection)
+    html_pages: HashSet<String>,
+    /// Static sub-resources (.js/.css/.png/etc.) loaded in window
+    static_assets_seen: u32,
+    /// Inter-arrival intervals (ms) between HTML page GETs for robotic cadence detection
+    page_intervals_ms: VecDeque<u64>,
+    last_page_ts: Option<Instant>,
     total_mutations: u32,
     oracle_hits: u32,
     risk_score: u32,
@@ -66,6 +76,10 @@ impl ClientState {
             idor_ids: HashMap::new(),
             mutation_map: HashMap::new(),
             cross_param_mutations: HashSet::new(),
+            html_pages: HashSet::new(),
+            static_assets_seen: 0,
+            page_intervals_ms: VecDeque::with_capacity(32),
+            last_page_ts: None,
             total_mutations: 0,
             oracle_hits: 0,
             risk_score: 0,
@@ -96,6 +110,10 @@ impl ClientState {
             self.idor_ids.clear();
             self.mutation_map.clear();
             self.cross_param_mutations.clear();
+            self.html_pages.clear();
+            self.static_assets_seen = 0;
+            self.page_intervals_ms.clear();
+            self.last_page_ts = None;
             self.oracle_hits = 0;
             self.risk_score /= 2;
         }
@@ -110,6 +128,32 @@ impl ClientState {
                 self.sinkhole_until = None;
                 self.sinkhole_reason.clear();
             }
+        }
+        self.last_seen = now;
+    }
+}
+
+/// IP-level attack mutation bucket (only records `score >= 50` attack payloads, zero FP on NAT)
+/// so attackers cannot reset mutation loop counters by tweaking User-Agent or custom headers on each request.
+struct IpMutationState {
+    last_seen: Instant,
+    route_payloads: HashMap<String, HashSet<u64>>,
+    cross_payloads: HashSet<u64>,
+}
+
+impl IpMutationState {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_seen: now,
+            route_payloads: HashMap::new(),
+            cross_payloads: HashSet::new(),
+        }
+    }
+
+    fn prune(&mut self, now: Instant, window: Duration) {
+        if now.duration_since(self.last_seen) > window {
+            self.route_payloads.clear();
+            self.cross_payloads.clear();
         }
         self.last_seen = now;
     }
@@ -158,6 +202,8 @@ fn compute_char_mask(s: &str) -> u8 {
 
 pub struct AgentDefenseEngine {
     clients: DashMap<String, ClientState>,
+    /// Per-IP high-confidence attack mutation bucket (defeats same-IP header/UA rotation before quarantine)
+    ip_mutations: DashMap<String, IpMutationState>,
     /// Stateless canary entity_hash -> canonical client_id (cross-IP entity correlation)
     entity_aliases: DashMap<u64, String>,
     /// Confirmed attacker IP -> canonical sinkholed/quarantined entity_id (prevents escaping via header/UA tweaks)
@@ -184,6 +230,7 @@ impl AgentDefenseEngine {
     pub fn new() -> Self {
         Self {
             clients: DashMap::new(),
+            ip_mutations: DashMap::new(),
             entity_aliases: DashMap::new(),
             ip_aliases: DashMap::new(),
             revoked_canary_entities: DashMap::new(),
@@ -215,16 +262,24 @@ impl AgentDefenseEngine {
     }
 
     /// Build composite client identity:
-    /// - If `Authorization` or session-like `Cookie` is present, bind principal hash first so
+    /// - If `Authorization` or a real session-like `Cookie` (non-canary) is present, bind principal hash first so
     ///   authenticated clients cannot reset state by rotating residential proxy IPs;
-    /// - Otherwise bind `client_ip` + hash(`User-Agent` | `Accept-Language` | stable HTTP header order).
+    /// - Otherwise bind `client_ip` + hash(`User-Agent` | `Accept-Language` | stable HTTP header order | `JA4`).
     pub fn compute_client_id(&self, req: &RequestContext) -> String {
+        self.compute_client_id_with_prefix(req, CANARY_PREFIX)
+    }
+
+    pub fn compute_client_id_with_prefix(&self, req: &RequestContext, canary_prefix: &str) -> String {
         if let Some(auth) = req.header("authorization") {
             let trimmed = auth.trim();
             if trimmed.len() >= 12 {
                 let ph = xxh3_64(trimmed.as_bytes());
                 return format!("auth#{ph:016x}");
             }
+        }
+        if let Some(sess_key) = extract_session_cookie_principal(req, canary_prefix) {
+            let ph = xxh3_64(sess_key.as_bytes());
+            return format!("sess#{ph:016x}");
         }
         let ua = req.header("user-agent").unwrap_or("");
         let al = req.header("accept-language").unwrap_or("");
@@ -247,13 +302,23 @@ impl AgentDefenseEngine {
     }
 
     /// Resolve a request's canonical entity ID, merging across proxy IPs whenever a valid signed
-    /// `nw_...` canary token is carried in the URI, headers, or body.
+    /// canary token is carried in the URI, headers, or body, and preserving active quarantine/sinkhole
+    /// binding on the same IP even if the attacker tweaks User-Agent or headers.
     pub fn resolve_entity_with_canary(
         &self,
         req: &RequestContext,
         canary_hit: Option<u64>,
     ) -> (String, u64, bool) {
-        let base_id = self.compute_client_id(req);
+        self.resolve_entity_with_canary_and_prefix(req, canary_hit, CANARY_PREFIX)
+    }
+
+    pub fn resolve_entity_with_canary_and_prefix(
+        &self,
+        req: &RequestContext,
+        canary_hit: Option<u64>,
+        canary_prefix: &str,
+    ) -> (String, u64, bool) {
+        let base_id = self.compute_client_id_with_prefix(req, canary_prefix);
         if let Some(orig_hash) = canary_hit {
             let canonical = self
                 .entity_aliases
@@ -264,9 +329,7 @@ impl AgentDefenseEngine {
             if self.entity_aliases.len() < 100_000 {
                 self.entity_aliases.insert(new_hash, canonical.clone());
             }
-            if self.ip_aliases.len() < 100_000 {
-                self.ip_aliases.insert(req.client_ip.clone(), canonical.clone());
-            }
+            self.bind_ip_alias(&req.client_ip, &canonical);
             return (canonical, orig_hash, true);
         }
         let cur_hash = xxh3_64(base_id.as_bytes());
@@ -275,11 +338,12 @@ impl AgentDefenseEngine {
             let canon_hash = xxh3_64(canonical.as_bytes());
             return (canonical, canon_hash, false);
         }
-        // If this IP was previously correlated via canary replay into an actively sinkholed/quarantined entity,
-        // keep binding it even if the attacker changes User-Agent or drops custom headers!
+        // If this IP is already bound to an actively sinkholed OR quarantined entity,
+        // keep binding it even if the attacker rotates User-Agent or adds/removes headers!
         if let Some(ip_alias) = self.ip_aliases.get(&req.client_ip) {
             let canonical = ip_alias.clone();
-            if self.is_sinkholed(&canonical).is_some() {
+            if self.is_sinkholed(&canonical).is_some() || self.is_quarantined(&canonical).is_some()
+            {
                 let canon_hash = xxh3_64(canonical.as_bytes());
                 return (canonical, canon_hash, false);
             }
@@ -288,6 +352,13 @@ impl AgentDefenseEngine {
             self.entity_aliases.insert(cur_hash, base_id.clone());
         }
         (base_id, cur_hash, false)
+    }
+
+    pub fn bind_ip_alias(&self, client_ip: &str, client_id: &str) {
+        let ip = client_ip.trim();
+        if !ip.is_empty() && ip != "unknown" && self.ip_aliases.len() < 100_000 {
+            self.ip_aliases.insert(ip.to_string(), client_id.to_string());
+        }
     }
 
     /// Put a confirmed attacker entity into silent Sinkhole isolation (zero upstream forwarding).
@@ -302,6 +373,9 @@ impl AgentDefenseEngine {
         state.risk_score = state.risk_score.max(95);
         state.sinkhole_until = Some(now + Duration::from_secs(duration_secs.max(30)));
         state.sinkhole_reason = reason;
+        drop(entry);
+        let ip = extract_ip_from_client_id(client_id);
+        self.bind_ip_alias(&ip, client_id);
     }
 
     /// Put a confirmed attacker entity into standard quarantine.
@@ -316,6 +390,26 @@ impl AgentDefenseEngine {
         state.risk_score = state.risk_score.max(95);
         state.quarantined_until = Some(now + Duration::from_secs(duration_secs.max(30)));
         state.quarantine_reason = reason;
+        drop(entry);
+        let ip = extract_ip_from_client_id(client_id);
+        self.bind_ip_alias(&ip, client_id);
+    }
+
+    /// Escalate client risk from external edge gates (e.g. headless browser telemetry caught in PoW CAPTCHA).
+    pub fn record_automation_signal(&self, client_id: &str, client_ip: &str, score_delta: u32) {
+        let now = Instant::now();
+        let mut entry = self
+            .clients
+            .entry(client_id.to_string())
+            .or_insert_with(|| ClientState::new(now));
+        entry.last_seen = now;
+        entry.risk_score = entry.risk_score.saturating_add(score_delta).min(100);
+        entry.error_timestamps.push_back(now);
+        if entry.error_timestamps.len() > 256 {
+            entry.error_timestamps.pop_front();
+        }
+        drop(entry);
+        let _ = client_ip;
     }
 
     pub fn is_sinkholed(&self, client_id: &str) -> Option<(u64, String)> {
@@ -324,6 +418,22 @@ impl AgentDefenseEngine {
             e.sinkhole_until.and_then(|until| {
                 if until > now {
                     Some((until.duration_since(now).as_secs(), e.sinkhole_reason.clone()))
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    pub fn is_quarantined(&self, client_id: &str) -> Option<(u64, String)> {
+        let now = Instant::now();
+        self.clients.get(client_id).and_then(|e| {
+            e.quarantined_until.and_then(|until| {
+                if until > now {
+                    Some((
+                        until.duration_since(now).as_secs(),
+                        e.quarantine_reason.clone(),
+                    ))
                 } else {
                     None
                 }
@@ -409,6 +519,8 @@ impl AgentDefenseEngine {
                 break_feedback_loop: false,
                 tarpit_ms: 0,
                 quarantined: false,
+                forced_action: None,
+                prefer_sinkhole_response: false,
             };
         }
 
@@ -432,6 +544,9 @@ impl AgentDefenseEngine {
         let mut break_feedback_loop = false;
         let mut tarpit_ms = 0u64;
         let mut quarantined = false;
+        let mut forced_action: Option<Action> = None;
+        let mut prefer_sinkhole_response = false;
+        let mut should_bind_ip = false;
 
         let mut entry = self
             .clients
@@ -475,6 +590,8 @@ impl AgentDefenseEngine {
                     break_feedback_loop,
                     tarpit_ms,
                     quarantined,
+                    forced_action: None,
+                    prefer_sinkhole_response: false,
                 };
             }
         }
@@ -491,6 +608,7 @@ impl AgentDefenseEngine {
                 state.quarantined_until = Some(now + Duration::from_secs(cfg.quarantine_secs));
                 state.quarantine_reason = format!("honeypot_hit({})", extraction.canonical_path);
                 quarantined = true;
+                should_bind_ip = true;
             }
             break_feedback_loop = cfg.break_feedback_loop;
             tarpit_ms = cfg.tarpit_base_ms;
@@ -545,6 +663,101 @@ impl AgentDefenseEngine {
             }
         }
 
+        // 4.5 Known AI Training / RAG / Content-Scraping Crawler policy
+        let crawler_policy = cfg.ai_crawler_action.trim().to_ascii_lowercase();
+        if crawler_policy != "allow" {
+            if let Some(mut f) = inspect_ai_crawler(req, agent_sigs) {
+                match crawler_policy.as_str() {
+                    "monitor" => {
+                        // Monitor-only: log finding without blocking or overriding genuine L1 attack blocks
+                        f.score = f.score.min(15);
+                    }
+                    "challenge" => {
+                        state.risk_score = state.risk_score.saturating_add(f.score / 2);
+                        forced_action = Some(Action::Challenge);
+                    }
+                    "block" => {
+                        state.risk_score = state.risk_score.saturating_add(f.score / 2);
+                        forced_action = Some(Action::Block);
+                    }
+                    _ => {
+                        // Default "deceive": serve realistic sinkhole/tarpit in deceive mode, block in block mode
+                        state.risk_score = state.risk_score.saturating_add(f.score / 2);
+                        break_feedback_loop = cfg.break_feedback_loop;
+                        tarpit_ms = tarpit_ms.max(cfg.tarpit_base_ms);
+                        prefer_sinkhole_response = true;
+                    }
+                }
+                findings.push(f);
+            }
+        }
+
+        // 4.6 Stealth HTML Content-Scraper Behavior Detection (zero-asset page scraping / robotic cadence)
+        if cfg.detect_scraper_behavior {
+            if is_static_asset_path(&extraction.canonical_path) {
+                state.static_assets_seen = state.static_assets_seen.saturating_add(1);
+            } else if looks_like_html_page_fetch(req, &extraction.canonical_path) {
+                if state.html_pages.len() < 128 {
+                    state.html_pages.insert(extraction.canonical_path.clone());
+                }
+                if let Some(prev_ts) = state.last_page_ts {
+                    let delta_ms = now.duration_since(prev_ts).as_millis() as u64;
+                    if (50..=15_000).contains(&delta_ms) {
+                        if state.page_intervals_ms.len() >= 32 {
+                            state.page_intervals_ms.pop_front();
+                        }
+                        state.page_intervals_ms.push_back(delta_ms);
+                    }
+                }
+                state.last_page_ts = Some(now);
+
+                let ua_l = req.header("user-agent").unwrap_or("").to_ascii_lowercase();
+                let claims_browser_or_bare =
+                    ua_l.contains("mozilla/5.0") || req.header("sec-fetch-dest").is_none();
+                let zero_asset_scrape = state.html_pages.len() >= cfg.scraper_page_threshold.max(5)
+                    && state.static_assets_seen == 0
+                    && claims_browser_or_bare;
+
+                let min_cadence = cfg.scraper_cadence_min_samples.max(6);
+                let robotic_cadence = state.html_pages.len() >= min_cadence
+                    && state.static_assets_seen <= 1
+                    && state.page_intervals_ms.len() >= min_cadence
+                    && is_robotic_interval_cadence(&state.page_intervals_ms);
+
+                if zero_asset_scrape || robotic_cadence {
+                    state.risk_score = state.risk_score.saturating_add(45);
+                    break_feedback_loop = cfg.break_feedback_loop;
+                    tarpit_ms = tarpit_ms.max(cfg.tarpit_base_ms);
+                    prefer_sinkhole_response = true;
+                    let reason_tag = if zero_asset_scrape {
+                        format!(
+                            "zero_asset_html_crawl(pages={},assets=0)",
+                            state.html_pages.len()
+                        )
+                    } else {
+                        format!(
+                            "robotic_cadence_crawl(pages={},intervals={})",
+                            state.html_pages.len(),
+                            state.page_intervals_ms.len()
+                        )
+                    };
+                    findings.push(Finding {
+                        layer: Layer::L2AntiAgent,
+                        category: "crawler_behavior".into(),
+                        rule_id: "L2-AI-SCRAPER-BEHAVIOR".into(),
+                        severity: Severity::High,
+                        score: 75,
+                        location: "session.crawl".into(),
+                        matched_sample: reason_tag.clone(),
+                        explanation: format!(
+                            "Automated content-scraping behavior detected ({reason_tag}) — distinct HTML pages fetched without browser sub-resources or with robotic timing"
+                        ),
+                        token_trace: Some(reason_tag),
+                    });
+                }
+            }
+        }
+
         // 5. Low-and-slow IDOR / resource ID enumeration
         if !extraction.extracted_ids.is_empty() && extraction.route_template != "/" {
             let id_set = state
@@ -584,6 +797,8 @@ impl AgentDefenseEngine {
         }
 
         // 6. Adaptive Mutation & Cross-Parameter Spray Loop Detection (Core Anti-AI-Pentest Engine!)
+        // Also tracks an IP-level attack-payload bucket (`score >= 50` only) so attackers cannot reset
+        // mutation counts on the same IP by rotating User-Agent or adding/removing headers per request!
         let severe_prior: Vec<&Finding> = prior_findings
             .iter()
             .filter(|f| f.score >= 50)
@@ -591,6 +806,38 @@ impl AgentDefenseEngine {
         if !severe_prior.is_empty() {
             let mut max_mutations_for_target = 0usize;
             let mut target_desc = String::new();
+            let mut ip_route_mutations = 0usize;
+            let mut ip_cross_mutations = 0usize;
+
+            let track_ip_bucket = !req.client_ip.is_empty() && req.client_ip != "unknown";
+            if track_ip_bucket && self.ip_mutations.len() < cfg.max_tracked_clients {
+                let mut ip_entry = self
+                    .ip_mutations
+                    .entry(req.client_ip.clone())
+                    .or_insert_with(|| IpMutationState::new(now));
+                let ip_st = ip_entry.value_mut();
+                ip_st.prune(now, window);
+                for pf in &severe_prior {
+                    let sample_hash = xxh3_64(pf.matched_sample.as_bytes());
+                    let rset = ip_st
+                        .route_payloads
+                        .entry(extraction.route_template.clone())
+                        .or_default();
+                    if rset.len() < 64 {
+                        rset.insert(sample_hash);
+                    }
+                    if rset.len() > ip_route_mutations {
+                        ip_route_mutations = rset.len();
+                    }
+                    if ip_st.cross_payloads.len() < 128 {
+                        let cross_h = xxh3_64(
+                            format!("{}|{}|{}", pf.category, pf.location, sample_hash).as_bytes(),
+                        );
+                        ip_st.cross_payloads.insert(cross_h);
+                    }
+                }
+                ip_cross_mutations = ip_st.cross_payloads.len();
+            }
 
             for pf in &severe_prior {
                 let key = (extraction.route_template.clone(), pf.location.clone());
@@ -610,15 +857,23 @@ impl AgentDefenseEngine {
                 }
             }
 
+            let effective_route_mutations = max_mutations_for_target.max(ip_route_mutations);
+            let effective_cross_mutations =
+                state.cross_param_mutations.len().max(ip_cross_mutations);
+            if target_desc.is_empty() {
+                target_desc = extraction.route_template.clone();
+            }
+
             state.risk_score = state.risk_score.saturating_add(30);
 
             let cross_param_triggered =
-                state.cross_param_mutations.len() as u32 >= cfg.mutation_loop_threshold + 1;
+                effective_cross_mutations as u32 >= cfg.mutation_loop_threshold + 1;
 
-            if max_mutations_for_target as u32 >= cfg.mutation_loop_threshold || cross_param_triggered
+            if effective_route_mutations as u32 >= cfg.mutation_loop_threshold
+                || cross_param_triggered
             {
-                let effective_count = (max_mutations_for_target as u32)
-                    .max(state.cross_param_mutations.len() as u32);
+                let effective_count = (effective_route_mutations as u32)
+                    .max(effective_cross_mutations as u32);
                 let overflow = effective_count
                     .saturating_sub(cfg.mutation_loop_threshold)
                     .min(5);
@@ -629,18 +884,20 @@ impl AgentDefenseEngine {
                 state.risk_score = state.risk_score.saturating_add(60);
                 if allow_auto_ban {
                     state.quarantined_until = Some(now + Duration::from_secs(cfg.quarantine_secs));
-                    state.quarantine_reason = if max_mutations_for_target as u32 >= cfg.mutation_loop_threshold {
-                        format!(
-                            "adaptive_mutation_loop({} variants on {})",
-                            max_mutations_for_target, target_desc
-                        )
-                    } else {
-                        format!(
-                            "cross_param_agent_spray({} variants)",
-                            state.cross_param_mutations.len()
-                        )
-                    };
+                    state.quarantine_reason =
+                        if effective_route_mutations as u32 >= cfg.mutation_loop_threshold {
+                            format!(
+                                "adaptive_mutation_loop({} variants on {})",
+                                effective_route_mutations, target_desc
+                            )
+                        } else {
+                            format!(
+                                "cross_param_agent_spray({} variants)",
+                                effective_cross_mutations
+                            )
+                        };
                     quarantined = true;
+                    should_bind_ip = true;
                 }
 
                 findings.push(Finding {
@@ -652,9 +909,9 @@ impl AgentDefenseEngine {
                     location: target_desc.clone(),
                     matched_sample: format!(
                         "mutated_variants={} cross_param={} total_mutations={}",
-                        max_mutations_for_target,
-                        state.cross_param_mutations.len(),
-                        state.total_mutations
+                        effective_route_mutations,
+                        effective_cross_mutations,
+                        state.total_mutations.max(effective_count)
                     ),
                     explanation: format!(
                         "Autonomous AI pentest mutation loop detected ({effective_count} distinct mutated payloads) — breaking feedback gradient with tarpit ({delay}ms) & session quarantine"
@@ -695,6 +952,10 @@ impl AgentDefenseEngine {
 
         let risk_score = state.risk_score;
         drop(entry);
+
+        if should_bind_ip {
+            self.bind_ip_alias(&req.client_ip, &client_id);
+        }
 
         // 8. Quorum-Hardened Positive-Security 0-Day Parameter Profiler (anti-poisoning!)
         if prior_findings.is_empty() && findings.is_empty() {
@@ -773,6 +1034,8 @@ impl AgentDefenseEngine {
             break_feedback_loop,
             tarpit_ms,
             quarantined,
+            forced_action,
+            prefer_sinkhole_response,
         }
     }
 
@@ -857,10 +1120,12 @@ impl AgentDefenseEngine {
         for ip in related_ips {
             self.revoked_canary_ips.insert(ip.clone(), now_ts);
             self.ip_aliases.remove(&ip);
+            self.ip_mutations.remove(&ip);
         }
         let base_ip = extract_ip_from_client_id(client_id);
         if !base_ip.is_empty() && base_ip != "unknown" {
-            self.revoked_canary_ips.insert(base_ip, now_ts);
+            self.revoked_canary_ips.insert(base_ip.clone(), now_ts);
+            self.ip_mutations.remove(&base_ip);
         }
 
         if let Some(mut entry) = self.clients.get_mut(client_id) {
@@ -883,6 +1148,7 @@ impl AgentDefenseEngine {
     pub fn unquarantine_ip(&self, ip: &str) -> usize {
         let now_ts = unix_now_secs();
         self.revoked_canary_ips.insert(ip.to_string(), now_ts);
+        self.ip_mutations.remove(ip);
         let mut matching_ids: Vec<String> = self
             .clients
             .iter()
@@ -931,6 +1197,7 @@ impl AgentDefenseEngine {
             }
         }
         self.ip_aliases.clear();
+        self.ip_mutations.clear();
         self.entity_aliases.clear();
         cleared
     }
@@ -1034,9 +1301,166 @@ fn inspect_automation_headers(
     None
 }
 
+fn inspect_ai_crawler(req: &RequestContext, agent_sigs: &CompiledAgentSigs) -> Option<Finding> {
+    let ac = agent_sigs.ai_crawler_ac.as_ref()?;
+    let ua = req.header("user-agent").unwrap_or("");
+    if ua.is_empty() {
+        return None;
+    }
+    let m = ac.find(ua)?;
+    let def = &agent_sigs.ai_crawler_defs[m.pattern().as_usize()];
+    Some(Finding {
+        layer: Layer::L2AntiAgent,
+        category: "ai_crawler".into(),
+        rule_id: "L2-AI-CRAWLER".into(),
+        severity: if def.score >= 80 {
+            Severity::High
+        } else {
+            Severity::Medium
+        },
+        score: def.score,
+        location: "header.user-agent".into(),
+        matched_sample: truncate(ua, 100),
+        explanation: format!(
+            "Known AI training/RAG crawler User-Agent detected: {}",
+            def.label
+        ),
+        token_trace: Some(format!("ai_crawler_sig={}", def.pattern)),
+    })
+}
+
+fn extract_session_cookie_principal(req: &RequestContext, canary_prefix: &str) -> Option<String> {
+    for (k, v) in &req.headers {
+        if !k.eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        for part in v.split(';') {
+            let Some((raw_name, raw_val)) = part.trim().split_once('=') else {
+                continue;
+            };
+            let name = raw_name.trim();
+            let val = raw_val.trim();
+            if val.len() < 12 || val.eq_ignore_ascii_case("deleteme") {
+                continue;
+            }
+            // Never treat a NanoWAF canary/decoy cookie as an authenticated user session!
+            if val.contains(CANARY_PREFIX)
+                || (!canary_prefix.is_empty() && val.contains(canary_prefix))
+            {
+                continue;
+            }
+            let nl = name.to_ascii_lowercase();
+            let is_session_cookie = matches!(
+                nl.as_str(),
+                "session"
+                    | "sessionid"
+                    | "session_id"
+                    | "sid"
+                    | "connect.sid"
+                    | "jsessionid"
+                    | "phpsessid"
+                    | "asp.net_sessionid"
+                    | "laravel_session"
+                    | "django_session"
+                    | "auth_token"
+                    | "access_token"
+                    | "id_token"
+                    | "jwt"
+                    | "token"
+                    | "nanowaf_site_auth"
+                    | "nanowaf_sso"
+            ) || nl.ends_with("_session")
+                || nl.ends_with("_sid")
+                || nl.ends_with("_token")
+                || nl.starts_with("__host-session")
+                || nl.starts_with("__secure-session");
+            if is_session_cookie {
+                return Some(format!("{nl}={val}"));
+            }
+        }
+    }
+    None
+}
+
+fn is_static_asset_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    const EXTS: &[&str] = &[
+        ".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif", ".ico",
+        ".woff", ".woff2", ".ttf", ".eot", ".otf", ".map", ".mp4", ".webm", ".mp3", ".wasm",
+    ];
+    EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn looks_like_html_page_fetch(req: &RequestContext, canonical_path: &str) -> bool {
+    if !req.method.eq_ignore_ascii_case("GET") {
+        return false;
+    }
+    let pl = canonical_path.to_ascii_lowercase();
+    if pl.starts_with("/api/")
+        || pl == "/api"
+        || pl.starts_with("/_nanowaf/")
+        || pl == "/metrics"
+        || pl == "/health"
+        || pl == "/healthz"
+        || pl.contains("/graphql")
+        || pl.ends_with(".json")
+        || pl.ends_with(".xml")
+        || pl.ends_with(".txt")
+        || pl.ends_with(".yaml")
+        || pl.ends_with(".yml")
+    {
+        return false;
+    }
+    if req
+        .header("x-requested-with")
+        .map(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if let Some(dest) = req.header("sec-fetch-dest") {
+        let dl = dest.to_ascii_lowercase();
+        if dl != "document" && dl != "empty" {
+            return false;
+        }
+        if dl == "empty" {
+            // Usually fetch()/XHR
+            return false;
+        }
+    }
+    match req.header("accept") {
+        Some(acc) => {
+            let al = acc.to_ascii_lowercase();
+            al.contains("text/html") || (al.contains("*/*") && !al.contains("application/json"))
+        }
+        None => true,
+    }
+}
+
+fn is_robotic_interval_cadence(intervals: &VecDeque<u64>) -> bool {
+    if intervals.len() < 6 {
+        return false;
+    }
+    let n = intervals.len() as f64;
+    let mean = intervals.iter().map(|&v| v as f64).sum::<f64>() / n;
+    if mean < 50.0 {
+        return false;
+    }
+    let var = intervals
+        .iter()
+        .map(|&v| {
+            let d = v as f64 - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let cv = var.sqrt() / mean;
+    cv < 0.12
+}
+
 fn extract_ip_from_client_id(cid: &str) -> String {
     if let Some((prefix, _)) = cid.split_once('#') {
-        if prefix != "auth" && prefix != "entity" && !prefix.is_empty() {
+        if prefix != "auth" && prefix != "sess" && prefix != "entity" && !prefix.is_empty() {
             return prefix.to_string();
         }
     }
@@ -1044,4 +1468,209 @@ fn extract_ip_from_client_id(cid: &str) -> String {
         return cid.to_string();
     }
     "unknown".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::normalize::inspect_protocol_and_extract;
+    use crate::rules::RuleStore;
+
+    fn mk_req(ip: &str, method: &str, path: &str, headers: &[(&str, &str)]) -> RequestContext {
+        let mut hvec = Vec::new();
+        let mut hmap = HashMap::new();
+        for (k, v) in headers {
+            hvec.push((k.to_string(), v.to_string()));
+            hmap.insert(k.to_ascii_lowercase(), v.to_string());
+        }
+        RequestContext {
+            request_id: "req-test".into(),
+            client_ip: ip.into(),
+            method: method.into(),
+            raw_uri: path.into(),
+            path: path.into(),
+            query: String::new(),
+            version: "HTTP/1.1".into(),
+            headers: hvec,
+            header_map: hmap,
+            body: Vec::new(),
+            route_name: "default".into(),
+            upstream: "http://127.0.0.1:3000".into(),
+            ja4: None,
+        }
+    }
+
+    #[test]
+    fn test_session_cookie_principal_binds_across_proxy_ips_and_ignores_canary_cookie() {
+        let engine = AgentDefenseEngine::new();
+        let r1 = mk_req(
+            "198.51.100.1",
+            "GET",
+            "/api/orders",
+            &[("cookie", "sessionid=real_user_session_abcdef123456")],
+        );
+        let r2 = mk_req(
+            "203.0.113.99",
+            "GET",
+            "/api/orders",
+            &[("cookie", "sessionid=real_user_session_abcdef123456")],
+        );
+        let id1 = engine.compute_client_id(&r1);
+        let id2 = engine.compute_client_id(&r2);
+        assert!(id1.starts_with("sess#"), "got {id1}");
+        assert_eq!(id1, id2, "Same session cookie across IPs must map to identical entity");
+
+        // Decoy canary cookie must NOT be treated as an authenticated user session
+        let r_canary = mk_req(
+            "198.51.100.5",
+            "GET",
+            "/api/orders",
+            &[("cookie", "JSESSIONID=nw_AAAAAAAAAAAAAAAAAAAAAAAAAAA; rememberMe=deleteMe")],
+        );
+        let id_canary = engine.compute_client_id(&r_canary);
+        assert!(
+            id_canary.starts_with("198.51.100.5#"),
+            "Canary cookie must fall back to IP fingerprint, got {id_canary}"
+        );
+    }
+
+    #[test]
+    fn test_same_ip_header_rotation_cannot_bypass_mutation_loop_or_quarantine() {
+        let engine = AgentDefenseEngine::new();
+        let rules = RuleStore::load(None).unwrap();
+        let bundle = rules.snapshot();
+        let cfg = L2AgentConfig::default();
+        let srv_cfg = crate::config::ServerConfig::default();
+
+        let ip = "198.51.100.77";
+        let payloads = ["1' OR 1=1--", "1 UNION SELECT 1,2--", "1' AND SLEEP(5)#"];
+        let mut last_eval = None;
+        for (i, sample) in payloads.iter().enumerate() {
+            // Rotate UA and add a different dummy header on EVERY request!
+            let ua = format!("CustomClient/{i}.0");
+            let hdr_name = format!("x-rand-{i}");
+            let req = mk_req(ip, "GET", "/api/search", &[("user-agent", &ua), (&hdr_name, "1")]);
+            let (_, ext) = inspect_protocol_and_extract(&req, &srv_cfg, true);
+            let (cid, _, _) = engine.resolve_entity_with_canary(&req, None);
+            let prior = vec![Finding {
+                layer: Layer::L1WebSemantic,
+                category: "sqli".into(),
+                rule_id: "L1-SQLI-TEST".into(),
+                severity: Severity::High,
+                score: 85,
+                location: "query.q".into(),
+                matched_sample: (*sample).to_string(),
+                explanation: "test".into(),
+                token_trace: None,
+            }];
+            last_eval = Some(engine.evaluate_with_id(
+                cid,
+                &req,
+                &ext,
+                &prior,
+                &cfg,
+                &bundle.agent_sigs,
+            ));
+        }
+
+        let ev = last_eval.unwrap();
+        assert!(
+            ev.quarantined,
+            "3rd mutated payload from same IP with rotated headers must still trigger quarantine"
+        );
+        assert!(ev.findings.iter().any(|f| f.rule_id == "L2-AGENT-MUTATION-LOOP"));
+
+        // 4th request from SAME IP with a brand-new User-Agent and headers must STILL stay quarantined!
+        let escape_req = mk_req(
+            ip,
+            "GET",
+            "/api/home",
+            &[("user-agent", "TotallyDifferentUA/9.9"), ("x-escape", "true")],
+        );
+        let (_, ext4) = inspect_protocol_and_extract(&escape_req, &srv_cfg, true);
+        let (cid4, _, _) = engine.resolve_entity_with_canary(&escape_req, None);
+        let ev4 = engine.evaluate_with_id(cid4, &escape_req, &ext4, &[], &cfg, &bundle.agent_sigs);
+        assert!(
+            ev4.quarantined && ev4.findings.iter().any(|f| f.rule_id == "L2-QUARANTINED"),
+            "Same-IP header/UA tweak must NOT escape active quarantine"
+        );
+    }
+
+    #[test]
+    fn test_stealth_html_scraper_detection_vs_real_browser() {
+        let engine = AgentDefenseEngine::new();
+        let rules = RuleStore::load(None).unwrap();
+        let bundle = rules.snapshot();
+        let mut cfg = L2AgentConfig::default();
+        cfg.scraper_page_threshold = 6;
+        let srv_cfg = crate::config::ServerConfig::default();
+
+        // A) Scraper fetches 6 distinct HTML pages with browser UA and ZERO static assets -> caught!
+        let scraper_ip = "203.0.113.50";
+        let mut caught = false;
+        for i in 0..6 {
+            let path = format!("/articles/post-{i}");
+            let req = mk_req(
+                scraper_ip,
+                "GET",
+                &path,
+                &[
+                    ("user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/126.0.0.0"),
+                    ("accept", "text/html,application/xhtml+xml"),
+                    ("accept-language", "en-US,en;q=0.9"),
+                    ("sec-fetch-mode", "navigate"),
+                    ("sec-ch-ua", "\"Chromium\";v=\"126\""),
+                ],
+            );
+            let (_, ext) = inspect_protocol_and_extract(&req, &srv_cfg, true);
+            let (cid, _, _) = engine.resolve_entity_with_canary(&req, None);
+            let ev = engine.evaluate_with_id(cid, &req, &ext, &[], &cfg, &bundle.agent_sigs);
+            if ev.findings.iter().any(|f| f.rule_id == "L2-AI-SCRAPER-BEHAVIOR") {
+                caught = true;
+            }
+        }
+        assert!(caught, "Zero-asset HTML content scraper must be detected");
+
+        // B) Real browser loads CSS/JS static assets alongside 8 distinct HTML pages -> clean!
+        let human_ip = "203.0.113.51";
+        let asset_req = mk_req(
+            human_ip,
+            "GET",
+            "/assets/app.css",
+            &[
+                ("user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/126.0.0.0"),
+                ("accept", "text/css,*/*"),
+                ("accept-language", "en-US,en;q=0.9"),
+                ("sec-fetch-mode", "no-cors"),
+                ("sec-ch-ua", "\"Chromium\";v=\"126\""),
+            ],
+        );
+        let (_, ext_a) = inspect_protocol_and_extract(&asset_req, &srv_cfg, true);
+        let (cid_a, _, _) = engine.resolve_entity_with_canary(&asset_req, None);
+        let _ = engine.evaluate_with_id(cid_a, &asset_req, &ext_a, &[], &cfg, &bundle.agent_sigs);
+
+        let mut human_flagged = false;
+        for i in 0..8 {
+            let path = format!("/articles/post-{i}");
+            let req = mk_req(
+                human_ip,
+                "GET",
+                &path,
+                &[
+                    ("user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/126.0.0.0"),
+                    ("accept", "text/html,application/xhtml+xml"),
+                    ("accept-language", "en-US,en;q=0.9"),
+                    ("sec-fetch-mode", "navigate"),
+                    ("sec-ch-ua", "\"Chromium\";v=\"126\""),
+                ],
+            );
+            let (_, ext) = inspect_protocol_and_extract(&req, &srv_cfg, true);
+            let (cid, _, _) = engine.resolve_entity_with_canary(&req, None);
+            let ev = engine.evaluate_with_id(cid, &req, &ext, &[], &cfg, &bundle.agent_sigs);
+            if ev.findings.iter().any(|f| f.rule_id == "L2-AI-SCRAPER-BEHAVIOR") {
+                human_flagged = true;
+            }
+        }
+        assert!(!human_flagged, "Normal browser loading static assets must NOT be flagged");
+    }
 }

@@ -93,6 +93,7 @@ export interface RuleBundleSummary {
   source_dir: string | null;
   web_rules_count: number;
   agent_ua_signatures_count: number;
+  ai_crawler_signatures_count?: number;
   honeypot_lures_count: number;
   honeypot_traps_count: number;
   fingerprint_chaos_enabled: boolean;
@@ -138,6 +139,8 @@ export interface SiteCaptchaConfig {
   difficulty: number;
   ttl_secs: number;
   paths: string[];
+  verify_browser_telemetry?: boolean;
+  require_browser_telemetry?: boolean;
 }
 
 export interface SiteAuthUser {
@@ -507,6 +510,7 @@ export interface RuleBundleDetail {
   writable_dir?: string | null;
   web_rules: DeclarativeRule[];
   agent_ua_signatures: AgentUaSigDef[];
+  ai_crawler_signatures?: AgentUaSigDef[];
   honeypot_lures: LureDef[];
   honeypot_traps: TrapDef[];
 }
@@ -633,6 +637,10 @@ export interface L2AgentConfig {
   profiler_quorum_clients: number;
   profiler_min_samples: number;
   profiler_anomaly_score: number;
+  ai_crawler_action?: 'deceive' | 'block' | 'challenge' | 'monitor' | 'allow' | string;
+  detect_scraper_behavior?: boolean;
+  scraper_page_threshold?: number;
+  scraper_cadence_min_samples?: number;
   honeypot_paths: string[];
 }
 

@@ -17,9 +17,9 @@ Deception only activates when a site runs in `deceive` mode (`mode = "deceive"` 
 
 ### 2. Stateless Tracking Tokens and Cross-IP Correlation
 
-Lures and decoy headers can embed `{{token}}`. NanoWAF signs a 20-byte payload containing the client's entity hash, a timestamp, and an `xxh3_64_with_secret` MAC, encoded as `nw_<base64url>`.
+Lures and decoy headers can embed `{{token}}`. NanoWAF signs a 20-byte payload containing the client's entity hash, a timestamp, and an `xxh3_64_with_secret` MAC, encoded as `<canary_prefix><base64url>` (defaults to `nw_`, customizable via `[sinkhole].canary_prefix` or `NANOWAF_CANARY_PREFIX`; legacy `nw_` tokens remain accepted when changing prefix).
 
-If an attacker rotates proxy IPs and later requests a lured URL carrying that token (in the query string, headers, or first 64 KB of body), NanoWAF verifies the signature and folds the new IP back into the original tracked entity in L2.
+If an attacker rotates proxy IPs and later requests a lured URL carrying that token (in the query string, headers, or first 64 KB of body), NanoWAF verifies the signature and folds the new IP back into the original tracked entity in L2. L2 also binds authenticated `Authorization` headers and real session `Cookie` principals, and correlates same-IP attack mutations and quarantines so header/User-Agent rotation cannot reset counters or escape active bans.
 
 By default the signing key is generated randomly at startup. For multi-node deployments, set `NANOWAF_CANARY_SECRET` to the same string on every node so tokens remain valid across instances.
 
@@ -56,7 +56,13 @@ Each trap selects an `action`:
 
 ### 5. Silent Sinkhole (`[sinkhole]`)
 
-Once an entity enters the sinkhole, subsequent requests from that entity (including rotated IPs carrying its tracking token) never touch the upstream. NanoWAF replies with a delayed synthetic JSON/HTML dead end containing paginated decoy cursors and further decoy links.
+Once an entity enters the sinkhole, subsequent requests from that entity (including rotated IPs carrying its tracking token) never touch the upstream. When `realistic_sinkhole = true` (default), NanoWAF synthesizes delayed JSON/HTML dead-end responses tailored to the requested method and route semantics (async write jobs, GraphQL, auth/users, orders/billing, or generic paginated resources) with follow-up cursors to drain AI agent reasoning steps and context budgets.
+
+### 6. AI Crawler Policy & Behavioral Scraper Defense
+
+- `rules/agent_signatures.toml` includes a hot-reloadable `[[ai_crawlers]]` section covering major AI training/RAG/search crawlers (`GPTBot`, `ClaudeBot`, `PerplexityBot`, `Bytespider`, `Firecrawl`, `Crawl4AI`, etc.), governed by `[l2_agent].ai_crawler_action` (`deceive` | `block` | `challenge` | `monitor` | `allow`).
+- When `[l2_agent].detect_scraper_behavior = true`, L2 flags stealth HTML content scrapers that fetch many distinct HTML pages with zero static sub-resources (CSS/JS/images) or with ultra-regular robotic cadence (`L2-AI-SCRAPER-BEHAVIOR`).
+- Site PoW challenges enable `verify_browser_telemetry = true` by default to inspect `navigator.webdriver`, Playwright/Puppeteer/CDP markers, `Event.isTrusted`, and viewport coherence, rejecting automated browser solvers and escalating their L2 risk score (`require_browser_telemetry = true` can also be enabled to reject raw telemetry-less solvers).
 
 ## Configuration Example
 
@@ -74,6 +80,8 @@ enabled = true
 duration_secs = 900
 tarpit_ms = 600
 context_drain_entries = 12
+canary_prefix = "nw_"
+realistic_sinkhole = true
 
 [[lures]]
 id = "LURE-4XX-SPEC"

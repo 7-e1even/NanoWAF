@@ -86,6 +86,8 @@ pub struct AgentUaSigDef {
 struct AgentSigFile {
     #[serde(default)]
     ua_signatures: Vec<AgentUaSigDef>,
+    #[serde(default)]
+    ai_crawlers: Vec<AgentUaSigDef>,
 }
 
 pub struct CompiledCondition {
@@ -102,6 +104,8 @@ pub struct CompiledWebRule {
 pub struct CompiledAgentSigs {
     pub ac: AhoCorasick,
     pub defs: Vec<AgentUaSigDef>,
+    pub ai_crawler_ac: Option<AhoCorasick>,
+    pub ai_crawler_defs: Vec<AgentUaSigDef>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -135,6 +139,7 @@ pub struct RuleBundleSummary {
     pub source_dir: Option<String>,
     pub web_rules_count: usize,
     pub agent_ua_signatures_count: usize,
+    pub ai_crawler_signatures_count: usize,
     pub honeypot_lures_count: usize,
     pub honeypot_traps_count: usize,
     pub fingerprint_chaos_enabled: bool,
@@ -178,6 +183,7 @@ impl RuleStore {
             source_dir: b.source_dir.as_ref().map(|p| p.display().to_string()),
             web_rules_count: b.web_rules.len(),
             agent_ua_signatures_count: b.agent_sigs.defs.len(),
+            ai_crawler_signatures_count: b.agent_sigs.ai_crawler_defs.len(),
             honeypot_lures_count: b.deception.lures.len(),
             honeypot_traps_count: b.deception.traps.len(),
             fingerprint_chaos_enabled: b.deception.fingerprint.enabled
@@ -191,6 +197,10 @@ impl RuleStore {
 
     pub fn list_agent_sigs(&self) -> Vec<AgentUaSigDef> {
         self.snapshot().agent_sigs.defs.clone()
+    }
+
+    pub fn list_ai_crawlers(&self) -> Vec<AgentUaSigDef> {
+        self.snapshot().agent_sigs.ai_crawler_defs.clone()
     }
 
     pub fn list_lures(&self) -> Vec<LureDef> {
@@ -247,6 +257,7 @@ impl RuleStore {
             snap.version + 1,
             all_web,
             snap.agent_sigs.defs.clone(),
+            snap.agent_sigs.ai_crawler_defs.clone(),
             snap.honeypot_pack.clone(),
             snap.dictionaries.raw.clone(),
         )?;
@@ -271,6 +282,7 @@ impl RuleStore {
             snap.version + 1,
             all_web,
             snap.agent_sigs.defs.clone(),
+            snap.agent_sigs.ai_crawler_defs.clone(),
             snap.honeypot_pack.clone(),
             snap.dictionaries.raw.clone(),
         )?;
@@ -296,6 +308,7 @@ impl RuleStore {
             snap.version + 1,
             all_web,
             snap.agent_sigs.defs.clone(),
+            snap.agent_sigs.ai_crawler_defs.clone(),
             snap.honeypot_pack.clone(),
             snap.dictionaries.raw.clone(),
         )?;
@@ -352,12 +365,14 @@ impl RuleStore {
         }
         let toml_body = toml::to_string_pretty(&AgentSigFile {
             ua_signatures: defs.clone(),
+            ai_crawlers: snap.agent_sigs.ai_crawler_defs.clone(),
         })?;
         let next_bundle = compile_from_raw(
             self.rules_dir.as_deref(),
             snap.version + 1,
             snap.all_web_rules.clone(),
             defs,
+            snap.agent_sigs.ai_crawler_defs.clone(),
             snap.honeypot_pack.clone(),
             snap.dictionaries.raw.clone(),
         )?;
@@ -378,12 +393,14 @@ impl RuleStore {
         }
         let toml_body = toml::to_string_pretty(&AgentSigFile {
             ua_signatures: defs.clone(),
+            ai_crawlers: snap.agent_sigs.ai_crawler_defs.clone(),
         })?;
         let next_bundle = compile_from_raw(
             self.rules_dir.as_deref(),
             snap.version + 1,
             snap.all_web_rules.clone(),
             defs,
+            snap.agent_sigs.ai_crawler_defs.clone(),
             snap.honeypot_pack.clone(),
             snap.dictionaries.raw.clone(),
         )?;
@@ -408,6 +425,7 @@ impl RuleStore {
             snap.version + 1,
             snap.all_web_rules.clone(),
             snap.agent_sigs.defs.clone(),
+            snap.agent_sigs.ai_crawler_defs.clone(),
             hp,
             snap.dictionaries.raw.clone(),
         )?;
@@ -429,6 +447,7 @@ impl RuleStore {
             snap.version + 1,
             snap.all_web_rules.clone(),
             snap.agent_sigs.defs.clone(),
+            snap.agent_sigs.ai_crawler_defs.clone(),
             hp,
             snap.dictionaries.raw.clone(),
         )?;
@@ -451,6 +470,7 @@ impl RuleStore {
             snap.version + 1,
             snap.all_web_rules.clone(),
             snap.agent_sigs.defs.clone(),
+            snap.agent_sigs.ai_crawler_defs.clone(),
             hp,
             snap.dictionaries.raw.clone(),
         )?;
@@ -474,6 +494,7 @@ impl RuleStore {
             snap.version + 1,
             snap.all_web_rules.clone(),
             snap.agent_sigs.defs.clone(),
+            snap.agent_sigs.ai_crawler_defs.clone(),
             hp,
             snap.dictionaries.raw.clone(),
         )?;
@@ -495,6 +516,7 @@ impl RuleStore {
             snap.version + 1,
             snap.all_web_rules.clone(),
             snap.agent_sigs.defs.clone(),
+            snap.agent_sigs.ai_crawler_defs.clone(),
             hp,
             snap.dictionaries.raw.clone(),
         )?;
@@ -517,6 +539,7 @@ impl RuleStore {
             snap.version + 1,
             snap.all_web_rules.clone(),
             snap.agent_sigs.defs.clone(),
+            snap.agent_sigs.ai_crawler_defs.clone(),
             hp,
             snap.dictionaries.raw.clone(),
         )?;
@@ -863,6 +886,7 @@ fn compile_bundle(dir: Option<&Path>, version: u64) -> Result<CompiledRuleBundle
         version,
         raw_web_rules,
         agent_file.ua_signatures,
+        agent_file.ai_crawlers,
         hp_pack,
         dict_parsed,
     )
@@ -873,6 +897,7 @@ fn compile_from_raw(
     version: u64,
     all_web_rules: Vec<DeclarativeRule>,
     agent_defs: Vec<AgentUaSigDef>,
+    ai_crawler_defs: Vec<AgentUaSigDef>,
     honeypot_pack: HoneypotPackFile,
     dict_parsed: SemanticDictionaries,
 ) -> Result<CompiledRuleBundle> {
@@ -905,9 +930,22 @@ fn compile_from_raw(
         .ascii_case_insensitive(true)
         .match_kind(MatchKind::LeftmostLongest)
         .build(ua_patterns)?;
+    let ai_crawler_ac = if ai_crawler_defs.is_empty() {
+        None
+    } else {
+        let crawler_pats: Vec<&str> = ai_crawler_defs.iter().map(|s| s.pattern.as_str()).collect();
+        Some(
+            AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(crawler_pats)?,
+        )
+    };
     let agent_sigs = CompiledAgentSigs {
         ac: ua_ac,
         defs: agent_defs,
+        ai_crawler_ac,
+        ai_crawler_defs,
     };
 
     let deception = CompiledDeceptionPack::compile(honeypot_pack.clone(), dir)?;

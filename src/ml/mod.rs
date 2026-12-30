@@ -141,7 +141,9 @@ pub fn extract_syntax_ir_features(
     let mut strong_sink = false;
 
     for fd in findings {
-        cats.insert(fd.category.as_str());
+        if fd.score >= 25 {
+            cats.insert(fd.category.as_str());
+        }
         let s = (fd.score.min(100) as f32) / 100.0;
         if primary_finding.map(|p| fd.score > p.score).unwrap_or(true) {
             primary_finding = Some(fd);
@@ -395,6 +397,7 @@ impl GbdtModel {
             (29, 0.50, 0.00, 1.10),  // attack_in_dag_nested
             (0, 0.20, 0.00, 0.65),   // evasion_rounds
             (32, 0.50, 0.00, 1.80),  // schema_violation
+            (34, 0.65, 0.00, 0.85),  // l2_prior_risk (reinforces active L2 attacker suspicion)
             (28, 0.50, 0.00, -1.20), // looks_like_code_doc (suppresses borderline prose/doc FPs)
             (27, 0.50, 0.00, -0.35), // looks_like_url_surface
         ];

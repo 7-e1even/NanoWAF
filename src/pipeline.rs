@@ -786,7 +786,8 @@ impl NanoWafCore {
             .sinkhole_duration_secs
             .max(30);
 
-        let raw_canary = signer.extract_from_request_with_ts(req);
+        let canary_prefix = bundle.deception.sinkhole.effective_canary_prefix();
+        let raw_canary = signer.extract_from_request_with_ts_and_prefix(req, &canary_prefix);
         // Any canary token issued before an explicit Unban/Clear — or carried by a loopback-exempt/auto-ban-disabled client —
         // must NEVER trigger re-banning; instead mark those cookie names for automatic browser cleanup (`Max-Age=0`).
         let canary_is_stale_or_ignored = match raw_canary {
@@ -796,7 +797,7 @@ impl NanoWafCore {
             None => false,
         };
         let clear_cookies: Vec<String> = if canary_is_stale_or_ignored {
-            signer.find_stale_canary_cookie_names(req, |eh, ts| {
+            signer.find_stale_canary_cookie_names_with_prefix(req, &canary_prefix, |eh, ts| {
                 !allow_auto_ban || self.agent.is_canary_revoked(eh, &req.client_ip, ts)
             })
         } else {
@@ -810,8 +811,12 @@ impl NanoWafCore {
 
         let (client_id, entity_hash, canary_correlated) = self
             .agent
-            .resolve_entity_with_canary(req, canary_extract.as_ref().map(|(h, _)| *h));
-        let fresh_token = signer.issue(entity_hash);
+            .resolve_entity_with_canary_and_prefix(
+                req,
+                canary_extract.as_ref().map(|(h, _)| *h),
+                &canary_prefix,
+            );
+        let fresh_token = signer.issue_with_prefix(entity_hash, &canary_prefix);
 
         let route = cfg
             .routes
@@ -960,6 +965,7 @@ impl NanoWafCore {
                 effective_sinkhole_secs,
                 format!("canary_token_replay({})", req.client_ip),
             );
+            self.agent.bind_ip_alias(&req.client_ip, &client_id);
             findings.push(Finding {
                 layer: Layer::L2AntiAgent,
                 category: "canary_correlation".into(),
@@ -998,12 +1004,14 @@ impl NanoWafCore {
                         effective_sinkhole_secs,
                         format!("trap_hit({trap_id})"),
                     );
+                    self.agent.bind_ip_alias(&req.client_ip, &client_id);
                 } else if trap_act == "quarantine" && allow_auto_ban {
                     self.agent.enter_quarantine(
                         &client_id,
                         cfg.l2_agent.quarantine_secs,
                         format!("trap_hit({trap_id})"),
                     );
+                    self.agent.bind_ip_alias(&req.client_ip, &client_id);
                 }
 
                 let rule_id = if cfg
@@ -1203,12 +1211,27 @@ impl NanoWafCore {
             &bundle.agent_sigs,
         );
         findings.extend(agent_eval.findings);
-        if agent_eval.agent_risk_score >= 25 || agent_eval.quarantined {
+        if agent_eval.agent_risk_score >= 25
+            || agent_eval.quarantined
+            || agent_eval.prefer_sinkhole_response
+        {
             scanner_or_suspect = true;
+        }
+        if forced_action.is_none()
+            && cfg.policy_modules.anti_ai_scanner != ModuleMode::Monitor
+        {
+            forced_action = agent_eval.forced_action;
         }
 
         // Apply SafeLine-style 4-tier per-module Strict / Default / Monitor / Disable adjustments
-        let monitor_indices = apply_policy_module_modes(&mut findings, &cfg.policy_modules);
+        let mut monitor_indices = apply_policy_module_modes(&mut findings, &cfg.policy_modules);
+        if cfg.l2_agent.ai_crawler_action.eq_ignore_ascii_case("monitor") {
+            for (idx, f) in findings.iter().enumerate() {
+                if f.rule_id == "L2-AI-CRAWLER" {
+                    monitor_indices.insert(idx);
+                }
+            }
+        }
         let has_blocking_pre_nanoscore = findings
             .iter()
             .enumerate()
@@ -1303,11 +1326,16 @@ impl NanoWafCore {
         let blocking_triggered = blocking_total_score >= threshold
             || blocking_max_score >= threshold
             || (agent_eval.quarantined && !anti_ai_monitor_only)
-            || forced_action.is_some();
+            || matches!(
+                forced_action,
+                Some(Action::Block | Action::Challenge | Action::Deceive | Action::Tarpit)
+            );
         let monitor_only_triggered = !blocking_triggered
-            && has_monitor_finding
-            && (monitor_total_score >= threshold || monitor_max_score >= threshold);
+            && ((has_monitor_finding
+                && (monitor_total_score >= threshold || monitor_max_score >= threshold))
+                || forced_action == Some(Action::Monitor));
 
+        let mut deception_response = None;
         let (action, status_code, tarpit_ms, reason) = if !blocking_triggered
             && !monitor_only_triggered
         {
@@ -1327,6 +1355,18 @@ impl NanoWafCore {
                 agent_eval.tarpit_ms,
                 summarize_findings(&findings),
             )
+        } else if eff_mode == GuardMode::Deceive
+            && route.deceive_enabled
+            && agent_eval.prefer_sinkhole_response
+            && !anti_ai_monitor_only
+        {
+            let sink_resp = bundle
+                .deception
+                .build_sinkhole_response(req, &fresh_token, true);
+            let st = sink_resp.status;
+            let tp = agent_eval.tarpit_ms.max(sink_resp.tarpit_ms);
+            deception_response = Some(sink_resp);
+            (Action::Deceive, st, tp, summarize_findings(&findings))
         } else if eff_mode == GuardMode::Deceive
             && route.deceive_enabled
             && agent_eval.break_feedback_loop
@@ -1374,7 +1414,7 @@ impl NanoWafCore {
             agent_risk_score: agent_eval.agent_risk_score,
             is_scanner_or_suspect: scanner_or_suspect,
             canary_token: Some(fresh_token),
-            deception_response: None,
+            deception_response,
             nanoscore: nanoscore_res,
             clear_cookies,
         };
@@ -1552,8 +1592,25 @@ fn module_mode_for_category(category: &str, pm: &PolicyModulesConfig) -> ModuleM
             pm.protocol
         }
         "response_dlp" | "info_leak" => pm.response_dlp,
-        "ai_agent_loop" | "bot_scanner" | "idor_enumeration" | "deception_trap"
-        | "canary_correlation" | "silent_sinkhole" | "rate_abuse" => pm.anti_ai_scanner,
+        "ai_agent_loop"
+        | "ai_mutation_loop"
+        | "automation_agent"
+        | "bot_scanner"
+        | "ai_crawler"
+        | "crawler_behavior"
+        | "browser_automation"
+        | "tls_ja4_spoof"
+        | "header_incoherence"
+        | "idor_enumeration"
+        | "slow_idor_enum"
+        | "probe_storm"
+        | "honeypot_trap"
+        | "agent_quarantine"
+        | "zeroday_param_anomaly"
+        | "deception_trap"
+        | "canary_correlation"
+        | "silent_sinkhole"
+        | "rate_abuse" => pm.anti_ai_scanner,
         _ => ModuleMode::Default,
     }
 }

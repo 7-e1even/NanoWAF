@@ -17,9 +17,9 @@ NanoWAF 的欺骗与反制能力通过 `rules/honeypots.toml`（以及放在 `ru
 
 ### 2. 无状态诱饵追踪令牌与跨 IP 归并
 
-诱饵和混淆响应头里可以嵌入 `{{token}}`。NanoWAF 会把当前实体哈希、时间戳以及 `xxh3_64_with_secret` 校验码打包成 20 字节载荷，编码为 `nw_<base64url>`。
+诱饵和混淆响应头里可以嵌入 `{{token}}`。NanoWAF 会把当前实体哈希、时间戳以及 `xxh3_64_with_secret` 校验码打包成 20 字节载荷，编码为 `<canary_prefix><base64url>`（默认前缀 `nw_`，可在 `[sinkhole]` 中自定义 `canary_prefix = "req_"` 等，或通过环境变量 `NANOWAF_CANARY_PREFIX` 全局覆盖；切换前缀时仍兼容验签旧 `nw_` 令牌）。
 
-即使攻击者切换代理 IP，只要后续请求在 URL、请求头或前 64 KB 请求体中带回了该令牌，NanoWAF 验签通过后就会把新 IP 合并到 L2 中的原实体名下。
+即使攻击者切换代理 IP，只要后续请求在 URL、请求头或前 64 KB 请求体中带回了该令牌，NanoWAF 验签通过后就会把新 IP 合并到 L2 中的原实体名下。此外，L2 还会优先绑定 `Authorization` 和真实会话 `Cookie` 主体，并对同 IP 攻击变异与隔离状态做 IP 级关联，避免通过轮换 Header/UA 逃逸。
 
 签名密钥默认在进程启动时随机生成。多节点部署时，请在所有节点设置相同的环境变量 `NANOWAF_CANARY_SECRET`，让令牌可以跨实例验签。
 
@@ -56,7 +56,13 @@ NanoWAF 的欺骗与反制能力通过 `rules/honeypots.toml`（以及放在 `ru
 
 ### 5. 静默黑洞（`[sinkhole]`）
 
-实体进入黑洞后，后续请求（包括携带其追踪令牌的换 IP 请求）不再转发到上游。NanoWAF 会以带延迟的伪造 JSON/HTML 死胡同响应，并在其中继续返回分页游标与新的诱饵链接。
+实体进入黑洞后，后续请求（包括携带其追踪令牌的换 IP 请求）不再转发到上游。当 `realistic_sinkhole = true`（默认）时，NanoWAF 会按请求方法与路径语义（如写操作异步任务、GraphQL、账号/权限、订单/账单、常规分页资源）动态合成带延迟的拟真 JSON 或混沌 HTML 死胡同响应，并在其中返回分页游标与后续链接，持续消耗 AI Agent 的推理步数与上下文窗口。
+
+### 6. AI 爬虫策略与隐蔽抓取行为检测
+
+- `rules/agent_signatures.toml` 中的 `[[ai_crawlers]]` 内置了主流 AI 训练/RAG/搜索爬虫特征（`GPTBot`、`ClaudeBot`、`PerplexityBot`、`Bytespider`、`Firecrawl`、`Crawl4AI` 等），由 `[l2_agent].ai_crawler_action` 控制动作（`deceive` | `block` | `challenge` | `monitor` | `allow`）。
+- 开启 `[l2_agent].detect_scraper_behavior = true` 后，L2 会识别“在时间窗内连续拉取大量独立 HTML 页面却完全不加载静态子资源（CSS/JS/图片）”或“请求间隔方差极低的机械节奏抓取”的隐蔽抓取器（`L2-AI-SCRAPER-BEHAVIOR`）。
+- 站点开启 PoW 人机验证时，默认启用 `verify_browser_telemetry = true`，会在验证页采集 `navigator.webdriver`、Playwright/Puppeteer/CDP 痕迹、`Event.isTrusted` 与视口等无感遥测信号，拦截无头/自动化点击并回写 L2 风险分（高敏站点可额外开启 `require_browser_telemetry = true`）。
 
 ## 配置示例
 
@@ -74,6 +80,8 @@ enabled = true
 duration_secs = 900
 tarpit_ms = 600
 context_drain_entries = 12
+canary_prefix = "nw_"
+realistic_sinkhole = true
 
 [[lures]]
 id = "LURE-4XX-SPEC"

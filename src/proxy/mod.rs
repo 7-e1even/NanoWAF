@@ -92,6 +92,8 @@ struct ChallengeVerifyPayload {
     solution: String,
     #[serde(default)]
     redirect: Option<String>,
+    #[serde(default)]
+    telemetry: Option<gates::ChallengeTelemetry>,
 }
 
 #[derive(Deserialize)]
@@ -532,6 +534,69 @@ async fn handle_request(
                     &client_ip,
                 ) {
                     Ok(()) => {
+                        if target_route.captcha.require_browser_telemetry
+                            && payload.telemetry.is_none()
+                        {
+                            core.agent
+                                .record_automation_signal(&client_ip, &client_ip, 50);
+                            core.telemetry.record_http_status(&target_route.name, 403);
+                            return Ok(json_response(
+                                StatusCode::FORBIDDEN,
+                                serde_json::json!({
+                                    "ok": false,
+                                    "error": "missing_browser_telemetry"
+                                }),
+                            ));
+                        }
+                        if target_route.captcha.verify_browser_telemetry {
+                            if let Some(ref tel) = payload.telemetry {
+                                let verdict = gates::evaluate_challenge_telemetry(tel, ua);
+                                if verdict.suspicious {
+                                    let tmp_ctx = RequestContext {
+                                        request_id: request_id.clone(),
+                                        client_ip: client_ip.clone(),
+                                        method: method.clone(),
+                                        raw_uri: raw_uri.clone(),
+                                        path: path.clone(),
+                                        query: query.clone(),
+                                        version: version.clone(),
+                                        headers: headers_vec.clone(),
+                                        header_map: header_map.clone(),
+                                        body: Vec::new(),
+                                        route_name: target_route.name.clone(),
+                                        upstream: String::new(),
+                                        ja4: conn_ja4.clone(),
+                                    };
+                                    let cid = core.agent.compute_client_id(&tmp_ctx);
+                                    core.agent.record_automation_signal(
+                                        &cid,
+                                        &client_ip,
+                                        verdict.risk_score,
+                                    );
+                                    core.record_gate_event(
+                                        &tmp_ctx,
+                                        Action::Block,
+                                        403,
+                                        "GATE-CAPTCHA-AUTOMATION",
+                                        "browser_automation",
+                                        format!(
+                                            "Browser automation detected during PoW verification (score={}, signals={})",
+                                            verdict.risk_score,
+                                            verdict.reasons.join(",")
+                                        ),
+                                    );
+                                    core.telemetry.record_http_status(&target_route.name, 403);
+                                    return Ok(json_response(
+                                        StatusCode::FORBIDDEN,
+                                        serde_json::json!({
+                                            "ok": false,
+                                            "error": "browser_automation_detected",
+                                            "signals": verdict.reasons,
+                                        }),
+                                    ));
+                                }
+                            }
+                        }
                         let ttl = target_route.captcha.ttl_secs.max(60);
                         let token =
                             gates::issue_captcha_cookie(&target_route.id, &client_ip, ua, ttl);

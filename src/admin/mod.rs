@@ -1933,6 +1933,7 @@ async fn rule_bundle_handler(State(state): State<AdminState>) -> impl IntoRespon
         "writable_dir": state.core.rules.rules_dir().map(|p| p.display().to_string()),
         "web_rules": state.core.rules.list_web_rules(),
         "agent_ua_signatures": state.core.rules.list_agent_sigs(),
+        "ai_crawler_signatures": state.core.rules.list_ai_crawlers(),
         "honeypot_lures": state.core.rules.list_lures(),
         "honeypot_traps": state.core.rules.list_traps(),
     }))

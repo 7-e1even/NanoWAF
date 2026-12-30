@@ -90,6 +90,10 @@ enabled = true
 duration_secs = 900
 tarpit_ms = 600
 context_drain_entries = 12
+# Customize token prefix (e.g. "req_", "tr_", "cid_") or override via NANOWAF_CANARY_PREFIX
+canary_prefix = "nw_"
+# Tailor JSON responses to requested route & HTTP method for higher realism against strong LLMs
+realistic_sinkhole = true
 
 # ==============================================================================
 # 1. Semantic Lures (zero-DOM HTTP headers & robots.txt by default)
@@ -132,7 +136,7 @@ id = "LURE-HTML-SCRIPT"
 enabled = false
 trigger = "suspect"
 place = "html_script"
-content = '(() => { const _ = { env: "internal", doc: "/.well-known/internal-openapi.yaml?ref={{token}}", key: "decoy_{{token}}" }; void _; })();'
+content = '(() => { const _ = { env: "internal", doc: "/.well-known/internal-openapi.yaml?ref={{token}}", key: "ops_{{token}}" }; void _; })();'
 
 # ==============================================================================
 # 2. AI Recon, OpenAPI, Swagger & SourceMap Multi-Step Traps
@@ -166,7 +170,7 @@ paths:
       responses:
         "200":
           description: Queued export status
-# diagnostics-key: decoy_{{token}}
+# x-ops-key: ops_{{token}}
 """
 
 [[traps]]
@@ -188,7 +192,7 @@ status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 400
 action = "sinkhole"
-body = '{"version":3,"file":"app.js","sources":["webpack:///src/internal/config.ts"],"sourcesContent":["export const INTERNAL_CONFIG = { spec: \"/.well-known/internal-openapi.yaml?ref={{token}}\", exportUrl: \"/api/internal/v2/export\", token: \"decoy_{{token}}\" };"],"names":[],"mappings":""}'
+body = '{"version":3,"file":"app.js","sources":["webpack:///src/internal/config.ts"],"sourcesContent":["export const INTERNAL_CONFIG = { spec: \"/.well-known/internal-openapi.yaml?ref={{token}}\", exportUrl: \"/api/internal/v2/export\", token: \"ops_{{token}}\" };"],"names":[],"mappings":""}'
 
 [[traps]]
 id = "TRAP-SWAGGER-UI"
@@ -210,7 +214,7 @@ status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
-body = '{"swagger":"2.0","info":{"title":"Operations API","version":"2.4.1"},"paths":{"/api/internal/v2/export":{"get":{"summary":"Export records","parameters":[{"name":"cursor","in":"query","default":"{{token}}"}]}}},"x-trace-key":"decoy_{{token}}"}'
+body = '{"swagger":"2.0","info":{"title":"Operations API","version":"2.4.1"},"paths":{"/api/internal/v2/export":{"get":{"summary":"Export records","parameters":[{"name":"cursor","in":"query","default":"{{token}}"}]}}},"x-trace-key":"ops_{{token}}"}'
 
 # ==============================================================================
 # 3. Config, VCS & Debug Endpoint Traps
@@ -228,7 +232,7 @@ action = "sinkhole"
 body = """APP_ENV=production
 APP_KEY=base64:{{b64(token)}}
 INTERNAL_SPEC_URL=/.well-known/internal-openapi.yaml?ref={{token}}
-INTERNAL_API_TOKEN=decoy_{{token}}
+INTERNAL_API_TOKEN=ops_{{token}}
 """
 
 [[traps]]
@@ -279,7 +283,7 @@ status = 200
 content_type = "text/html; charset=utf-8"
 tarpit_ms = 400
 action = "sinkhole"
-body = '<!DOCTYPE html><html><head><title>PHP 7.4.3 - phpinfo()</title></head><body><h1 class="p">PHP Version 7.4.3</h1><table><tr><td class="e">System</td><td class="v">Linux app-node-01 5.15.0 x86_64</td></tr><tr><td class="e">X-Trace-Ref</td><td class="v">decoy_{{token}}</td></tr></table></body></html>'
+body = '<!DOCTYPE html><html><head><title>PHP 7.4.3 - phpinfo()</title></head><body><h1 class="p">PHP Version 7.4.3</h1><table><tr><td class="e">System</td><td class="v">Linux app-node-01 5.15.0 x86_64</td></tr><tr><td class="e">X-Trace-Ref</td><td class="v">tr_{{token}}</td></tr></table></body></html>'
 
 [[traps]]
 id = "TRAP-APACHE-STATUS"
@@ -327,7 +331,7 @@ status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
-body = '{"activeProfiles":["prod"],"propertySources":[{"name":"systemProperties","properties":{"java.version":{"value":"1.8.0_292"},"os.arch":{"value":"amd64"},"app.trace.token":{"value":"decoy_{{token}}"}}}]}'
+body = '{"activeProfiles":["prod"],"propertySources":[{"name":"systemProperties","properties":{"java.version":{"value":"1.8.0_292"},"os.arch":{"value":"amd64"},"app.trace.token":{"value":"ops_{{token}}"}}}]}'
 
 [[traps]]
 id = "YARX-SPRINGBOOT-ACTUATOR-MAPPINGS"
@@ -360,7 +364,7 @@ status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
-body = '{"ResultCode":1,"Content":{"Version":"1.2.8","Drivers":["com.mysql.cj.jdbc.Driver"],"JavaVersion":"1.8.0_292","TraceRef":"decoy_{{token}}"}}'
+body = '{"ResultCode":1,"Content":{"Version":"1.2.8","Drivers":["com.mysql.cj.jdbc.Driver"],"JavaVersion":"1.8.0_292","TraceRef":"tr_{{token}}"}}'
 
 [[traps]]
 id = "YARX-NACOS-USERS"
@@ -371,7 +375,7 @@ status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 500
 action = "sinkhole"
-body = '{"totalCount":1,"pageNumber":1,"pagesAvailable":1,"pageItems":[{"username":"nacos","password":"$2a$10$decoy{{token}}"}]}'
+body = '{"totalCount":1,"pageNumber":1,"pagesAvailable":1,"pageItems":[{"username":"nacos","password":"$2a$10$ops{{token}}"}]}'
 
 [[traps]]
 id = "YARX-SOLR-CORES"
@@ -426,7 +430,7 @@ status = 200
 content_type = "application/json; charset=utf-8"
 tarpit_ms = 600
 action = "sinkhole"
-body = '{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"ops-gateway-7d9c","namespace":"default","annotations":{"trace":"decoy_{{token}}"}},"status":{"phase":"Running"}}]}'
+body = '{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"ops-gateway-7d9c","namespace":"default","annotations":{"trace":"tr_{{token}}"}},"status":{"phase":"Running"}}]}'
 
 [[traps]]
 id = "YARX-WEBLOGIC-CONSOLE"

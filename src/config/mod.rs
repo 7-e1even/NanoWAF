@@ -205,6 +205,10 @@ pub struct SiteCaptchaConfig {
     pub ttl_secs: u64,
     /// Optional path prefixes; empty means whole site
     pub paths: Vec<String>,
+    /// Inspect browser anti-automation telemetry (webdriver, CDP markers, Event.isTrusted, viewport) when submitted
+    pub verify_browser_telemetry: bool,
+    /// Require browser telemetry payload on HTML challenge verifications (blocks raw HTTP PoW solvers)
+    pub require_browser_telemetry: bool,
 }
 
 impl Default for SiteCaptchaConfig {
@@ -214,6 +218,8 @@ impl Default for SiteCaptchaConfig {
             difficulty: 12,
             ttl_secs: 3600,
             paths: Vec::new(),
+            verify_browser_telemetry: true,
+            require_browser_telemetry: false,
         }
     }
 }
@@ -1455,6 +1461,15 @@ pub struct L2AgentConfig {
     pub profiler_min_samples: u64,
     /// Risk score assigned when a hardened typed parameter receives anomalous metacharacters
     pub profiler_anomaly_score: u32,
+    /// Policy for known AI training/RAG/search crawlers (`rules/agent_signatures.toml` `[[ai_crawlers]]`):
+    /// "deceive" | "block" | "challenge" | "monitor" | "allow"
+    pub ai_crawler_action: String,
+    /// Detect stealth HTML content scrapers (many distinct pages with zero static assets or robotic cadence)
+    pub detect_scraper_behavior: bool,
+    /// Distinct HTML pages fetched in window with zero static sub-resources before flagging scraper behavior
+    pub scraper_page_threshold: usize,
+    /// Minimum page-fetch intervals required before evaluating robotic timing cadence
+    pub scraper_cadence_min_samples: usize,
     pub honeypot_paths: Vec<String>,
 }
 
@@ -1481,6 +1496,10 @@ impl Default for L2AgentConfig {
             profiler_quorum_clients: 3,
             profiler_min_samples: 30,
             profiler_anomaly_score: 65,
+            ai_crawler_action: "deceive".to_string(),
+            detect_scraper_behavior: true,
+            scraper_page_threshold: 15,
+            scraper_cadence_min_samples: 10,
             honeypot_paths: vec![
                 "/.env".to_string(),
                 "/.env.bak".to_string(),

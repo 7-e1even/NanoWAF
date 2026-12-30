@@ -582,6 +582,29 @@ pub fn train_nanoscore_from_corpus(
         }
     }
 
+    // 1.5 Add L2 behavioral-context samples so GBDT learns to fuse `l2_prior_risk` (f[34]) & `route_is_hot` (f[35])
+    // with evasion/anomaly signals while staying zero-FP on clean benign traffic hitting hot routes.
+    for (_, req) in &synth_attacks {
+        let mut fv_pos = core.extract_ir_features(req);
+        fv_pos.values[34] = 0.85;
+        fv_pos.values[35] = 1.0;
+        train_samples.push(TrainingSample {
+            features: fv_pos,
+            label: true,
+            group_id: 0,
+        });
+    }
+    for (_, req) in &synth_benign {
+        let mut fv_neg_hot = core.extract_ir_features(req);
+        fv_neg_hot.values[34] = 0.0;
+        fv_neg_hot.values[35] = 1.0;
+        train_samples.push(TrainingSample {
+            features: fv_neg_hot,
+            label: false,
+            group_id: 0,
+        });
+    }
+
     // 2. Load BlazeHTTP corpus (if provided) with STRICT Host-Grouped 80/20 OOD Hold-Out split!
     let mut host_groups_train = std::collections::HashSet::new();
     let mut host_groups_holdout = std::collections::HashSet::new();
