@@ -111,6 +111,13 @@ pub fn build_admin_router(core: Arc<NanoWafCore>) -> Router {
             get(get_storage_handler).put(update_storage_handler),
         )
         .route("/api/system/storage/cleanup", post(cleanup_storage_handler))
+        // One-Click Self-Upgrade (GitHub Releases + SHA-256 + atomic in-place restart)
+        .route("/api/system/version/check", get(version_check_handler))
+        .route("/api/system/version/upgrade", post(version_upgrade_handler))
+        .route(
+            "/api/system/version/upgrade/status",
+            get(version_upgrade_status_handler),
+        )
         // Waiting Room (Unlimited Concurrency)
         .route("/api/waiting-room/status", get(waiting_room_status_handler))
         .route("/api/waiting-room/clear", post(waiting_room_clear_handler))
@@ -5173,6 +5180,78 @@ async fn open_health_handler(State(state): State<AdminState>) -> impl IntoRespon
     }))
 }
 
+#[derive(Debug, Deserialize)]
+struct VersionCheckQuery {
+    #[serde(default)]
+    force: bool,
+    tag: Option<String>,
+}
+
+async fn version_check_handler(
+    State(state): State<AdminState>,
+    Query(q): Query<VersionCheckQuery>,
+) -> Response {
+    let tag = q
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match state.core.updater.check_for_updates(q.force, tag).await {
+        Ok(info) => (StatusCode::OK, Json(json!({ "ok": true, "info": info }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "error": e.to_string(),
+                "current_version": env!("CARGO_PKG_VERSION"),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct VersionUpgradeRequest {
+    tag: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn version_upgrade_handler(
+    State(state): State<AdminState>,
+    body: Option<Json<VersionUpgradeRequest>>,
+) -> Response {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let tag = req
+        .tag
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match state
+        .core
+        .updater
+        .start_console_upgrade(state.core.clone(), tag, req.force)
+    {
+        Ok(progress) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "ok": true, "progress": progress })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": e.to_string(),
+                "progress": state.core.updater.progress(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn version_upgrade_status_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.core.updater.progress())
+}
+
 pub(crate) async fn fetch_url_text(raw_url: &str, max_bytes: usize) -> Result<(u16, String, String)> {
     use http_body_util::{BodyExt, Full};
     use hyper::body::Bytes;
@@ -6369,5 +6448,148 @@ mod tests {
         assert_eq!(reloaded.api_tokens.len(), 1);
         assert!(!reloaded.ja4_blacklist.is_empty());
         let _ = std::fs::remove_file(&tmp_toml);
+    }
+
+    #[tokio::test]
+    async fn test_self_upgrade_api_and_rbac() {
+        use crate::admin::rbac::role_allows;
+
+        // 1. Verify RBAC matrix for upgrade endpoints
+        assert!(role_allows("super_admin", "POST", "/api/system/version/upgrade"));
+        assert!(role_allows("admin", "POST", "/api/system/version/upgrade"));
+        assert!(!role_allows("operator", "POST", "/api/system/version/upgrade"));
+        assert!(!role_allows("auditor", "POST", "/api/system/version/upgrade"));
+        assert!(!role_allows("read_only", "POST", "/api/system/version/upgrade"));
+        assert!(role_allows("read_only", "GET", "/api/system/version/check"));
+        assert!(role_allows("read_only", "GET", "/api/system/version/upgrade/status"));
+
+        // 2. Spin up local mock GitHub Releases API server
+        let target = crate::updater::current_target_triple();
+        let asset_name = if target.contains("windows") {
+            format!("nanowaf-v9.9.9-{target}.zip")
+        } else {
+            format!("nanowaf-v9.9.9-{target}.tar.gz")
+        };
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_base = format!("http://{mock_addr}");
+        let release_payload = json!({
+            "tag_name": "v9.9.9",
+            "name": "NanoWAF v9.9.9",
+            "body": "### Highlights\n- One-click self-upgrade verified",
+            "html_url": format!("{mock_base}/releases/v9.9.9"),
+            "published_at": "2026-12-30T12:00:00Z",
+            "assets": [
+                {
+                    "name": asset_name,
+                    "size": 1024,
+                    "browser_download_url": format!("{mock_base}/download/{asset_name}")
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "size": 128,
+                    "browser_download_url": format!("{mock_base}/download/SHA256SUMS.txt")
+                }
+            ]
+        });
+        let mock_app = Router::new().route(
+            "/repos/7-e1even/NanoWAF/releases/latest",
+            get(move || {
+                let p = release_payload.clone();
+                async move { Json(p) }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe { std::env::remove_var("NANOWAF_UPDATE_API_BASE") };
+            }
+        }
+        unsafe { std::env::set_var("NANOWAF_UPDATE_API_BASE", &mock_base) };
+        let _guard = EnvGuard;
+
+        // 3. Boot Admin server with auth enabled & create a read_only console user
+        let mut cfg = AppConfig::default();
+        cfg.server.admin_no_auth = false;
+        cfg.server.admin_password_hash = Some(crate::config::hash_password("admin-pass-123"));
+        let (addr, core) = spawn_test_admin(cfg).await;
+        core.storage
+            .upsert_user(&crate::storage::ConsoleUserRecord {
+                id: "u-viewer".into(),
+                username: "viewer".into(),
+                password_hash: crate::config::hash_password("viewer-pass-123"),
+                role: "read_only".into(),
+                enabled: true,
+                totp_secret: None,
+                totp_enabled: false,
+                must_change_password: false,
+                created_at: "2026-12-30T00:00:00Z".into(),
+                last_login_at: None,
+            })
+            .unwrap();
+
+        // Login as read_only user
+        let (st, headers, _) = send_http(
+            addr,
+            "POST",
+            "/api/auth/login",
+            &[("Content-Type", "application/json")],
+            r#"{"username":"viewer","password":"viewer-pass-123"}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let viewer_cookie = headers
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.split(';').next().unwrap().to_string())
+            .expect("session cookie");
+
+        // read_only can check version & inspect upgrade status
+        let (st, _, chk_body) = send_http(
+            addr,
+            "GET",
+            "/api/system/version/check?force=true",
+            &[("Cookie", &viewer_cookie)],
+            "",
+        )
+        .await;
+        assert_eq!(st, 200, "version check failed: {chk_body}");
+        let chk: Value = serde_json::from_str(&chk_body).unwrap();
+        assert_eq!(chk["ok"], true);
+        assert_eq!(chk["info"]["has_update"], true);
+        assert_eq!(chk["info"]["latest_tag"], "v9.9.9");
+        assert_eq!(chk["info"]["asset_name"], asset_name);
+        assert!(chk["info"]["checksums_url"].as_str().unwrap().ends_with("SHA256SUMS.txt"));
+
+        let (st, _, status_body) = send_http(
+            addr,
+            "GET",
+            "/api/system/version/upgrade/status",
+            &[("Cookie", &viewer_cookie)],
+            "",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let status_json: Value = serde_json::from_str(&status_body).unwrap();
+        assert_eq!(status_json["state"], "idle");
+
+        // read_only MUST receive 403 when attempting to trigger upgrade
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/system/version/upgrade",
+            &[
+                ("Cookie", &viewer_cookie),
+                ("Content-Type", "application/json"),
+            ],
+            "{}",
+        )
+        .await;
+        assert_eq!(st, 403);
     }
 }

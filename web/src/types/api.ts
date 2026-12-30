@@ -1149,3 +1149,45 @@ export interface AiEventAnalysis {
   false_positive_assessment: string;
   recommended_actions: string[];
 }
+
+export interface VersionCheckInfo {
+  current_version: string;
+  latest_version: string;
+  latest_tag: string;
+  has_update: boolean;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  published_at: string;
+  target: string;
+  asset_name?: string | null;
+  asset_url?: string | null;
+  asset_size: number;
+  checksums_url?: string | null;
+  deployment_mode: 'docker' | 'binary' | string;
+  can_self_update: boolean;
+  self_update_note: string;
+  checked_at: string;
+}
+
+export interface UpgradeProgress {
+  state:
+    | 'idle'
+    | 'checking'
+    | 'downloading'
+    | 'verifying'
+    | 'extracting'
+    | 'smoke_testing'
+    | 'installing'
+    | 'restarting'
+    | 'completed'
+    | 'failed'
+    | string;
+  target_version?: string | null;
+  downloaded_bytes: number;
+  total_bytes: number;
+  message: string;
+  error?: string | null;
+  started_at?: string | null;
+  updated_at: string;
+}

@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-# Allow running explicit subcommands (e.g. `bench`, `export-rules`, `test-payload`, `serve`, `--help`)
+# Allow running explicit subcommands (e.g. `bench`, `export-rules`, `test-payload`, `serve`, `mcp`, `upgrade`, `--help`)
 case "${1:-}" in
-  serve|bench|export-rules|import-yarx|train-model|test-payload|check-config|-h|--help|-V|--version)
+  serve|bench|export-rules|import-yarx|train-model|test-payload|check-config|mcp|upgrade|-h|--help|-V|--version)
     exec nanowaf "$@"
     ;;
 esac

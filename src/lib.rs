@@ -17,3 +17,4 @@ pub mod schema;
 pub mod storage;
 pub mod telemetry;
 pub mod types;
+pub mod updater;

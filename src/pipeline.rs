@@ -29,6 +29,7 @@ use crate::telemetry::{SavedReport, TelemetryStore};
 use crate::types::{
     Action, Finding, InspectionDecision, Layer, RequestContext, SecurityEvent, Severity,
 };
+use crate::updater::UpgradeManager;
 use anyhow::Result;
 use chrono::Utc;
 use parking_lot::RwLock;
@@ -65,6 +66,7 @@ pub struct NanoWafCore {
     pub telemetry: TelemetryStore,
     pub storage: Arc<dyn StorageBackend>,
     pub cluster: Arc<ClusterRegistry>,
+    pub updater: Arc<UpgradeManager>,
     /// Last observed tampered response per `(site_id, normalized_path) -> (actual_sha256, body, observed_at)`
     pub tamper_last_observed: dashmap::DashMap<(String, String), (String, String, String)>,
     pub listeners_notify: Arc<tokio::sync::Notify>,
@@ -193,6 +195,7 @@ impl NanoWafCore {
             telemetry,
             storage,
             cluster: Arc::new(ClusterRegistry::new()),
+            updater: Arc::new(UpgradeManager::new()),
             tamper_last_observed: dashmap::DashMap::new(),
             listeners_notify: Arc::new(tokio::sync::Notify::new()),
             listener_statuses: RwLock::new(Vec::new()),

@@ -29,7 +29,7 @@ docker run -d --name nanowaf --restart unless-stopped \
 docker compose up -d
 ```
 
-`8080` 为反代端口，`9090` 为管理控制台（支持顶栏一键切换英文 / 中文），配置与规则持久化在 `/data`。首次启动会自动生成随机管理员密码并输出到日志（`docker logs nanowaf`），也可以通过 `NANOWAF_ADMIN_PASSWORD` 指定。
+`8080` 为反代端口，`9090` 为管理控制台（支持顶栏一键切换英文 / 中文），配置与规则持久化在 `/data`。
 
 ### 预编译二进制或源码编译
 
@@ -42,7 +42,13 @@ cargo build --release
 ./target/release/nanowaf serve --config nanowaf.example.toml --rules-dir ./rules
 ```
 
-本地调试可以加 `--no-auth` 跳过控制台登录。
+### 管理控制台登录
+
+NanoWAF **没有固定默认密码**，默认用户名为 `admin`（默认监听 `http://127.0.0.1:9090`，Docker 容器中监听 `0.0.0.0:9090`）：
+
+- **自动生成初始密码**：未设置密码时，启动会自动生成形如 `nw-xxxxxxxxxx` 的随机密码并打印到日志（二进制运行直接查看终端输出，Docker 执行 `docker logs nanowaf`）。在控制台修改密码后会自动写入配置文件的 `server.admin_password_hash` 持久化（需通过 `--config` 启动，Docker 默认已启用）。
+- **自定义初始密码**：通过环境变量 `NANOWAF_ADMIN_PASSWORD` 指定（如 `-e NANOWAF_ADMIN_PASSWORD=your_password` 或 `NANOWAF_ADMIN_PASSWORD=your_password ./target/release/nanowaf serve ...`），优先级高于配置文件。
+- **免登录调试**：仅限受信任的本地环境，启动 `serve` 时可加 `--no-auth` 关闭控制台鉴权。
 
 ## 功能概览
 

@@ -100,6 +100,18 @@ enum Commands {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
+    /// Check for or install the latest NanoWAF release from GitHub (SHA-256 verified)
+    Upgrade {
+        /// Only check whether a newer release is available without installing
+        #[arg(long, default_value_t = false)]
+        check: bool,
+        /// Install or switch to a specific release tag (e.g. v0.2.1)
+        #[arg(long)]
+        version: Option<String>,
+        /// Reinstall even if already running the latest version
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
 }
 
 #[tokio::main]
@@ -270,6 +282,13 @@ async fn main() -> Result<()> {
             };
             let core = NanoWafCore::with_config_path(cfg, config);
             nanowaf::mcp::run_mcp_stdio_server(core).await?;
+        }
+        Commands::Upgrade {
+            check,
+            version,
+            force,
+        } => {
+            nanowaf::updater::run_cli_upgrade(check, version, force).await?;
         }
     }
 

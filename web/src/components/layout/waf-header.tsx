@@ -18,6 +18,7 @@ import {
 import { LanguageSwitch } from '@/components/language-switch'
 import { Header } from '@/components/layout/header'
 import { ThemeSwitch } from '@/components/theme-switch'
+import { HeaderUpgradePill } from '@/components/upgrade-button'
 
 export interface BreadcrumbItem {
   label: string
@@ -168,6 +169,8 @@ export function WafHeader({ breadcrumbs }: { breadcrumbs?: BreadcrumbItem[] }) {
 
       {/* Right: Quiet compact utilities */}
       <div className='ms-auto flex items-center gap-2'>
+        <HeaderUpgradePill />
+
         <Button
           variant='outline'
           size='sm'

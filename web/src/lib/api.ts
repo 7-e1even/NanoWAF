@@ -56,7 +56,9 @@ import type {
   SystemSettingsResponse,
   TrapDef,
   UnifiedBansResponse,
+  UpgradeProgress,
   UpstreamHealthStatus,
+  VersionCheckInfo,
   WaitingRoomSiteStatus,
 } from '@/types/api'
 import { tr } from './i18n'
@@ -1004,4 +1006,25 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(ai),
     }),
+
+  // --- Self-Upgrade (GitHub Releases + SHA-256) ---
+  checkVersionUpdate: (force = false, tag?: string) => {
+    const params = new URLSearchParams()
+    if (force) params.set('force', 'true')
+    if (tag) params.set('tag', tag)
+    const qs = params.toString()
+    return request<{ ok: boolean; info: VersionCheckInfo }>(
+      `/api/system/version/check${qs ? `?${qs}` : ''}`
+    )
+  },
+  triggerUpgrade: (payload?: { tag?: string; force?: boolean }) =>
+    request<{ ok: boolean; progress: UpgradeProgress }>(
+      '/api/system/version/upgrade',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      }
+    ),
+  getUpgradeStatus: () =>
+    request<UpgradeProgress>('/api/system/version/upgrade/status'),
 }

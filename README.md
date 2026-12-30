@@ -29,7 +29,7 @@ Or with Docker Compose:
 docker compose up -d
 ```
 
-Port `8080` serves the reverse proxy and `9090` serves the admin console. Configuration and rule files are stored under `/data`. On first boot, NanoWAF generates a random admin password and prints it to stdout (`docker logs nanowaf`); set `NANOWAF_ADMIN_PASSWORD` to provide your own.
+Port `8080` serves the reverse proxy and `9090` serves the admin console. Configuration and rule files are stored under `/data`.
 
 ### Prebuilt Binaries or Source
 
@@ -42,7 +42,13 @@ cargo build --release
 ./target/release/nanowaf serve --config nanowaf.example.toml --rules-dir ./rules
 ```
 
-Pass `--no-auth` when testing locally to skip console login.
+### Admin Console Login
+
+NanoWAF has **no fixed default password**. The default username is `admin` (listens on `http://127.0.0.1:9090` by default, or `0.0.0.0:9090` in Docker):
+
+- **Auto-generated initial password**: If no password is configured, NanoWAF generates a random password (`nw-xxxxxxxxxx`) on startup and prints it to stdout (check terminal output or run `docker logs nanowaf`). Changing the password in the UI persists `server.admin_password_hash` to the config file (when started with `--config`, enabled by default in Docker).
+- **Custom password**: Set the `NANOWAF_ADMIN_PASSWORD` environment variable (e.g. `-e NANOWAF_ADMIN_PASSWORD=your_password` or `NANOWAF_ADMIN_PASSWORD=your_password ./target/release/nanowaf serve ...`), which takes precedence over the config file.
+- **Local debugging without auth**: Pass `--no-auth` to `serve` to disable console authentication in trusted local environments.
 
 ## What It Includes
 

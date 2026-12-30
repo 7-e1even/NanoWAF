@@ -61,6 +61,7 @@ import {
 } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { CopyButton } from '@/components/copy-button'
+import { SoftwareUpdateCard } from '@/components/upgrade-button'
 
 // ---------------------------------------------------------------------------
 // 1. DNS-01 Provider Manager (Cloudflare / Aliyun / DNSPod)
@@ -529,6 +530,9 @@ export function EnterpriseConsolePanels() {
 
   return (
     <div className='space-y-5'>
+      {/* 0. Software Version & One-Click Self-Upgrade */}
+      <SoftwareUpdateCard />
+
       {/* A. Multi-User RBAC & TOTP 2FA */}
       <Card className='rounded-xl border-border/70 shadow-2xs'>
         <CardHeader>
