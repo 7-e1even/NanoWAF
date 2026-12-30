@@ -33,21 +33,35 @@ interface RuleDialogProps {
 const KEY_OPTIONS = [
   { value: 'path', label: 'Request Path', labelZh: '请求路径' },
   { value: 'src_ip', label: 'Source IP', labelZh: '来源 IP' },
+  { value: 'geo', label: 'GeoIP (Country/City)', labelZh: '地理位置 (国家/省市)' },
+  { value: 'asn', label: 'ASN Number', labelZh: 'ASN 自治系统号' },
+  { value: 'ip_group', label: 'IP Group', labelZh: 'IP 组' },
+  { value: 'ja4', label: 'TLS JA4 Fingerprint', labelZh: 'TLS JA4 指纹' },
   { value: 'host', label: 'Host', labelZh: '域名 Host' },
   { value: 'query', label: 'Query String', labelZh: '查询参数' },
   { value: 'method', label: 'HTTP Method', labelZh: 'HTTP 方法' },
-  { value: 'header', label: 'Header', labelZh: '指定请求头' },
+  { value: 'header', label: 'Request Header', labelZh: '指定请求头' },
+  { value: 'full_req_headers', label: 'Full Request Headers', labelZh: '完整请求头' },
+  { value: 'cookie', label: 'Cookie', labelZh: 'Cookie' },
   { value: 'user_agent', label: 'User-Agent', labelZh: 'User-Agent' },
+  { value: 'referer', label: 'Referer', labelZh: 'Referer' },
   { value: 'body', label: 'Request Body', labelZh: '请求体' },
+  { value: 'status_code', label: 'Response Status Code', labelZh: '响应状态码' },
+  { value: 'resp_header', label: 'Response Header', labelZh: '指定响应头' },
+  { value: 'full_resp_headers', label: 'Full Response Headers', labelZh: '完整响应头' },
+  { value: 'resp_body', label: 'Response Body', labelZh: '响应体' },
   { value: 'any', label: 'Any Field', labelZh: '任意位置' },
 ]
 
 const OP_OPTIONS = [
   { value: 'contains', label: 'Contains', labelZh: '包含' },
+  { value: 'not_contains', label: 'Not Contains', labelZh: '不包含' },
   { value: 'eq', label: 'Equals', labelZh: '等于' },
   { value: 'neq', label: 'Not Equals', labelZh: '不等于' },
   { value: 'prefix', label: 'Prefix', labelZh: '前缀' },
   { value: 'cidr', label: 'CIDR Range', labelZh: 'CIDR 网段' },
+  { value: 'in_group', label: 'In IP Group', labelZh: '属于 IP 组' },
+  { value: 'not_in_group', label: 'Not In IP Group', labelZh: '不属于 IP 组' },
   { value: 'regex', label: 'Regex', labelZh: '正则' },
 ]
 
@@ -130,6 +144,11 @@ export function RuleDialog({
     const payload: CustomRule = {
       ...rule,
       name: rule.name.trim(),
+      phase: validConds.some((c) =>
+        ['status_code', 'resp_header', 'full_resp_headers', 'resp_body'].includes(c.key)
+      )
+        ? 'response'
+        : rule.phase || 'request',
       conditions: validConds,
       target: first.key,
       match_type: first.op === 'eq' ? 'exact' : first.op,
@@ -250,21 +269,27 @@ export function RuleDialog({
                     </SelectContent>
                   </Select>
                 </div>
-                {cond.key === 'header' && (
+                {(cond.key === 'header' || cond.key === 'resp_header' || cond.key === 'cookie') && (
                   <div className='sm:col-span-2'>
                     <Input
                       value={cond.header_name ?? ''}
                       onChange={(e) =>
                         updateCond(idx, { header_name: e.target.value })
                       }
-                      placeholder={t('Header name', 'Header 名')}
+                      placeholder={
+                        cond.key === 'cookie'
+                          ? t('Cookie name', 'Cookie 名')
+                          : t('Header name', 'Header 名')
+                      }
                       className='h-8 font-mono text-xs'
                     />
                   </div>
                 )}
                 <div
                   className={
-                    cond.key === 'header' ? 'sm:col-span-2' : 'sm:col-span-3'
+                    cond.key === 'header' || cond.key === 'resp_header' || cond.key === 'cookie'
+                      ? 'sm:col-span-2'
+                      : 'sm:col-span-3'
                   }
                 >
                   <Select
@@ -285,7 +310,9 @@ export function RuleDialog({
                 </div>
                 <div
                   className={
-                    cond.key === 'header' ? 'sm:col-span-4' : 'sm:col-span-5'
+                    cond.key === 'header' || cond.key === 'resp_header' || cond.key === 'cookie'
+                      ? 'sm:col-span-4'
+                      : 'sm:col-span-5'
                   }
                 >
                   <Input

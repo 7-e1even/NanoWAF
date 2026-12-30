@@ -7,7 +7,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import type { SavedReport } from '@/types/api'
+import type { ReportSchedule, SavedReport } from '@/types/api'
 import { api } from '@/lib/api'
 import { formatDateTimeFull, formatNumber } from '@/lib/format'
 import { tr, useI18n } from '@/lib/i18n'
@@ -41,6 +41,9 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 export function ReportsView({ siteNames }: { siteNames: string[] }) {
   const { t } = useI18n()
   const [reports, setReports] = useState<SavedReport[]>([])
+  const [schedules, setSchedules] = useState<ReportSchedule[]>([])
+  const [schedFreq, setSchedFreq] = useState<'daily' | 'weekly' | 'monthly'>('daily')
+  const [schedHour, setSchedHour] = useState('8')
   const [name, setName] = useState('')
   const [siteFilter, setSiteFilter] = useState('__all__')
   const [windowMins, setWindowMins] = useState('1440')
@@ -50,8 +53,12 @@ export function ReportsView({ siteNames }: { siteNames: string[] }) {
 
   const load = useCallback(async () => {
     try {
-      const res = await api.getReports()
+      const [res, sRes] = await Promise.all([
+        api.getReports(),
+        api.getReportSchedules().catch(() => ({ schedules: [] })),
+      ])
       setReports(res.reports || [])
+      setSchedules(sRes.schedules || [])
     } catch (err) {
       toast.error(
         err instanceof Error
@@ -330,6 +337,98 @@ export function ReportsView({ siteNames }: { siteNames: string[] }) {
         isLoading={deleting}
         handleConfirm={handleConfirmDelete}
       />
+
+      {/* Scheduled Automatic Reports */}
+      <Card className='rounded-xl border-border/70 shadow-2xs'>
+        <CardHeader className='pb-3'>
+          <CardTitle className='text-sm font-semibold'>
+            {t('Scheduled Reports (Daily / Weekly / Monthly)', '定时自动生成报告（日报 / 周报 / 月报）')}
+          </CardTitle>
+          <CardDescription className='text-xs'>
+            {t(
+              'Automatically archive reports on schedule and optionally push summary notifications to enabled Alert channels.',
+              '按周期自动归档防护报告，并自动推送摘要至已启用的告警通知通道'
+            )}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className='space-y-3'>
+          <form
+            className='flex flex-wrap items-center gap-2'
+            onSubmit={async (e) => {
+              e.preventDefault()
+              try {
+                await api.upsertReportSchedule({
+                  id: '',
+                  name: `${schedFreq.toUpperCase()} Security Report`,
+                  enabled: true,
+                  frequency: schedFreq,
+                  hour_utc: Number(schedHour) || 8,
+                  site_filter: siteFilter === '__all__' ? null : siteFilter,
+                  notify_alerts: true,
+                  last_run_at: null,
+                })
+                toast.success(t('Report schedule created', '定时报告计划已创建'))
+                load()
+              } catch (err) {
+                toast.error(err instanceof Error ? err.message : 'Failed')
+              }
+            }}
+          >
+            <Select
+              value={schedFreq}
+              onValueChange={(v) => setSchedFreq(v as 'daily' | 'weekly' | 'monthly')}
+            >
+              <SelectTrigger className='h-8 w-36 text-xs'>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value='daily'>{t('Daily', '每日 (日报)')}</SelectItem>
+                <SelectItem value='weekly'>{t('Weekly (Mon)', '每周一 (周报)')}</SelectItem>
+                <SelectItem value='monthly'>{t('Monthly (1st)', '每月1日 (月报)')}</SelectItem>
+              </SelectContent>
+            </Select>
+            <Input
+              type='number'
+              min={0}
+              max={23}
+              value={schedHour}
+              onChange={(e) => setSchedHour(e.target.value)}
+              className='h-8 w-28 text-xs'
+              placeholder='UTC Hour'
+            />
+            <Button type='submit' size='sm' className='h-8 text-xs'>
+              <Plus className='size-3.5' />
+              {t('Add Schedule', '新增计划')}
+            </Button>
+          </form>
+          {schedules.length > 0 && (
+            <div className='divide-y rounded-lg border text-xs'>
+              {schedules.map((s) => (
+                <div key={s.id} className='flex items-center justify-between px-3 py-2'>
+                  <div className='flex items-center gap-2'>
+                    <Badge variant='outline'>{s.frequency}</Badge>
+                    <span className='font-medium'>{s.name}</span>
+                    <span className='text-muted-foreground'>
+                      UTC {String(s.hour_utc).padStart(2, '0')}:00 · {s.site_filter || t('All Sites', '全站')}
+                    </span>
+                  </div>
+                  <Button
+                    variant='ghost'
+                    size='icon'
+                    className='size-7 text-muted-foreground hover:text-destructive'
+                    onClick={async () => {
+                      await api.deleteReportSchedule(s.id)
+                      load()
+                    }}
+                  >
+                    <Trash2 className='size-3.5' />
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
     </div>
   )
 }

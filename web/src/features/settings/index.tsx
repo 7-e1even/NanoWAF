@@ -60,11 +60,17 @@ import { Main } from '@/components/layout/main'
 import { PageHeader } from '@/components/layout/page-header'
 import { WafHeader } from '@/components/layout/waf-header'
 import {
+  AcmeCertDialog,
   SelfSignedCertDialog,
   UploadCertDialog,
 } from '@/features/sites/cert-dialogs'
 import { NanoScoreModelPage } from '@/features/deception/model-page'
 import { OpenApiSchemaPage } from '@/features/deception/schema-page'
+import {
+  DnsProvidersPanel,
+  EnterpriseConsolePanels,
+  GeoAndSubscriptionsPanel,
+} from './enterprise-panels'
 import { VipConsolePanels } from './vip-console-panels'
 import { VipProtectionPanels } from './vip-protection-panels'
 
@@ -97,9 +103,12 @@ export function Settings() {
 
   // --- SSL Certs State ---
   const [certs, setCerts] = useState<SslCertConfig[]>([])
+  const [relatedSites, setRelatedSites] = useState<Record<string, string[]>>({})
   const [tlsActive, setTlsActive] = useState(false)
   const [uploadCertOpen, setUploadCertOpen] = useState(false)
   const [selfSignedOpen, setSelfSignedOpen] = useState(false)
+  const [acmeOpen, setAcmeOpen] = useState(false)
+  const [renewingId, setRenewingId] = useState<string | null>(null)
   const [deleteCertTarget, setDeleteCertTarget] =
     useState<SslCertConfig | null>(null)
   const [deletingCert, setDeletingCert] = useState(false)
@@ -125,6 +134,7 @@ export function Settings() {
       setRespGuard(sys.response_guard)
       setTrustedProxiesText((sys.server.trusted_proxies || []).join('\n'))
       setCerts(certRes.certs || [])
+      setRelatedSites(certRes.related_sites || {})
       setTlsActive(Boolean(certRes.tls_active))
     } catch (err) {
       toast.error(
@@ -145,6 +155,7 @@ export function Settings() {
   const reloadCerts = async () => {
     const res = await api.getCerts()
     setCerts(res.certs || [])
+    setRelatedSites(res.related_sites || {})
     setTlsActive(Boolean(res.tls_active))
   }
 
@@ -241,6 +252,9 @@ export function Settings() {
           src_ip_header: server.src_ip_header.trim() || 'X-Forwarded-For',
           trusted_proxies,
           strict_path_forwarding: server.strict_path_forwarding,
+          ssl_protocols: server.ssl_protocols ?? ['TLSv1.2', 'TLSv1.3'],
+          ssl_cipher_profile: server.ssl_cipher_profile ?? 'intermediate',
+          proxy_protocol_enabled: Boolean(server.proxy_protocol_enabled),
         },
       })
       toast.success(
@@ -537,7 +551,16 @@ export function Settings() {
                     </span>
                   </CardDescription>
                 </div>
-                <div className='flex items-center gap-2'>
+                <div className='flex flex-wrap items-center gap-2'>
+                  <Button
+                    variant='outline'
+                    size='sm'
+                    className='h-8 text-xs'
+                    onClick={() => setAcmeOpen(true)}
+                  >
+                    <ShieldCheck className='size-3.5' />
+                    {t('Free ACME Cert', '免费申请 ACME')}
+                  </Button>
                   <Button
                     variant='outline'
                     size='sm'
@@ -592,7 +615,13 @@ export function Settings() {
                         certs.map((c) => (
                           <TableRow key={c.id}>
                             <TableCell className='text-xs font-medium'>
-                              {c.name}
+                              <div>{c.name}</div>
+                              <div className='font-mono text-[11px] text-muted-foreground'>
+                                {c.key_algorithm || 'TLS'}{c.issuer ? ` · ${c.issuer}` : ''}
+                                {(relatedSites[c.id]?.length ?? 0) > 0
+                                  ? ` · ${relatedSites[c.id].join(', ')}`
+                                  : ''}
+                              </div>
                             </TableCell>
                             <TableCell>
                               <div className='flex flex-wrap gap-1'>
@@ -609,26 +638,53 @@ export function Settings() {
                             </TableCell>
                             <TableCell>
                               <Badge
-                                variant={c.self_signed ? 'outline' : 'default'}
+                                variant={c.source === 'acme' ? 'default' : c.self_signed ? 'outline' : 'secondary'}
                               >
-                                {c.self_signed
-                                  ? t('Self-Signed', '自签名')
-                                  : t('Uploaded CA', 'CA 上传')}
+                                {c.source === 'acme'
+                                  ? `ACME (${c.challenge_type || 'http-01'})`
+                                  : c.self_signed
+                                    ? t('Self-Signed', '自签名')
+                                    : t('Uploaded CA', 'CA 上传')}
                               </Badge>
                             </TableCell>
                             <TableCell className='text-xs text-muted-foreground tabular-nums'>
                               {formatDateTimeFull(c.expires_at)}
                             </TableCell>
                             <TableCell className='text-right'>
-                              <Button
-                                variant='ghost'
-                                size='sm'
-                                className='h-7 text-xs text-muted-foreground hover:text-destructive'
-                                onClick={() => setDeleteCertTarget(c)}
-                              >
-                                <Trash2 className='size-3.5' />
-                                {t('Delete', '删除')}
-                              </Button>
+                              <div className='inline-flex items-center gap-1'>
+                                {c.source === 'acme' && (
+                                  <Button
+                                    variant='outline'
+                                    size='sm'
+                                    className='h-7 text-xs'
+                                    disabled={renewingId === c.id}
+                                    onClick={async () => {
+                                      setRenewingId(c.id)
+                                      try {
+                                        await api.renewAcmeCert(c.id)
+                                        toast.success(t('Certificate renewed', '证书续期成功'))
+                                        reloadCerts()
+                                      } catch (err) {
+                                        toast.error(err instanceof Error ? err.message : 'Renew failed')
+                                      } finally {
+                                        setRenewingId(null)
+                                      }
+                                    }}
+                                  >
+                                    <RefreshCw className={`size-3 ${renewingId === c.id ? 'animate-spin' : ''}`} />
+                                    {t('Renew', '续期')}
+                                  </Button>
+                                )}
+                                <Button
+                                  variant='ghost'
+                                  size='sm'
+                                  className='h-7 text-xs text-muted-foreground hover:text-destructive'
+                                  onClick={() => setDeleteCertTarget(c)}
+                                >
+                                  <Trash2 className='size-3.5' />
+                                  {t('Delete', '删除')}
+                                </Button>
+                              </div>
                             </TableCell>
                           </TableRow>
                         ))
@@ -638,6 +694,8 @@ export function Settings() {
                 </div>
               </CardContent>
             </Card>
+
+            <DnsProvidersPanel />
 
             {/* Card 3: Proxy & Client IP */}
             {server && (
@@ -757,6 +815,62 @@ export function Settings() {
                         placeholder={'127.0.0.1/32\n::1/128\n10.0.0.0/8'}
                         className='font-mono text-xs'
                       />
+                    </div>
+                    <div className='grid gap-4 border-t pt-4 sm:grid-cols-2'>
+                      <div className='grid gap-1.5'>
+                        <Label className='text-xs'>
+                          {t('Global SSL Protocols (Hot-Reload)', '全局 TLS 合规协议（热生效）')}
+                        </Label>
+                        <Select
+                          value={
+                            (server.ssl_protocols ?? ['TLSv1.2', 'TLSv1.3']).includes(
+                              'TLSv1.2'
+                            )
+                              ? 'tls12_13'
+                              : 'tls13_only'
+                          }
+                          onValueChange={(v) =>
+                            setServer({
+                              ...server,
+                              ssl_protocols:
+                                v === 'tls13_only'
+                                  ? ['TLSv1.3']
+                                  : ['TLSv1.2', 'TLSv1.3'],
+                            })
+                          }
+                        >
+                          <SelectTrigger className='h-9 text-xs'>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value='tls12_13'>
+                              TLS 1.2 + TLS 1.3 ({t('Recommended', '推荐')})
+                            </SelectItem>
+                            <SelectItem value='tls13_only'>
+                              TLS 1.3 Only ({t('Strict', '严格')})
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className='flex items-center justify-between self-end rounded-lg border px-3.5 py-2.5'>
+                        <div className='pe-3'>
+                          <div className='text-sm font-medium'>
+                            {t('Global PROXY Protocol v1/v2', '全局启用 PROXY Protocol')}
+                          </div>
+                          <div className='text-xs text-muted-foreground'>
+                            {t(
+                              'Parse client IP from HAProxy/NLB PROXY headers on default listener',
+                              '在默认监听端口解析前置四层 LB 传入的 PROXY 协议头'
+                            )}
+                          </div>
+                        </div>
+                        <Switch
+                          checked={Boolean(server.proxy_protocol_enabled)}
+                          onCheckedChange={(v) =>
+                            setServer({ ...server, proxy_protocol_enabled: v })
+                          }
+                        />
+                      </div>
                     </div>
                   </CardContent>
                   <CardFooter className='justify-end border-t pt-4'>
@@ -1256,15 +1370,22 @@ export function Settings() {
             </form>
 
             <VipConsolePanels />
+            <EnterpriseConsolePanels />
           </TabsContent>
 
           {/* TAB 4: Engines (OpenAPI / NanoScore) */}
           <TabsContent value='engine' className='space-y-6'>
+            <GeoAndSubscriptionsPanel />
             <OpenApiSchemaPage embedded />
             <NanoScoreModelPage embedded />
           </TabsContent>
         </Tabs>
 
+        <AcmeCertDialog
+          open={acmeOpen}
+          onOpenChange={setAcmeOpen}
+          onCreated={reloadCerts}
+        />
         <UploadCertDialog
           open={uploadCertOpen}
           onOpenChange={setUploadCertOpen}

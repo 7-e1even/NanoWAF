@@ -1,3 +1,4 @@
+use crate::storage::{PersistedMinuteMetric, StorageBackend};
 use crate::types::{Action, Layer, SecurityEvent};
 use chrono::{TimeZone, Utc};
 use parking_lot::RwLock;
@@ -7,6 +8,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_RECENT_EVENTS: usize = 1000;
@@ -84,6 +86,7 @@ pub struct TelemetryStore {
     recent_events: RwLock<VecDeque<SecurityEvent>>,
     audit_log_path: RwLock<Option<PathBuf>>,
     analytics: RwLock<AnalyticsInner>,
+    storage: RwLock<Option<Arc<dyn StorageBackend>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -262,7 +265,23 @@ impl TelemetryStore {
             recent_events: RwLock::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
             audit_log_path: RwLock::new(None),
             analytics: RwLock::new(AnalyticsInner::default()),
+            storage: RwLock::new(None),
         }
+    }
+
+    pub fn attach_storage(&self, store: Arc<dyn StorageBackend>) {
+        // Hydrate recent events ring buffer from persistent SQLite so restarts preserve recent visibility
+        let recent = store.load_recent_security_events(MAX_RECENT_EVENTS);
+        if !recent.is_empty() {
+            let mut evs = self.recent_events.write();
+            for ev in recent {
+                if evs.len() >= MAX_RECENT_EVENTS {
+                    evs.pop_front();
+                }
+                evs.push_back(ev);
+            }
+        }
+        *self.storage.write() = Some(store);
     }
 
     pub fn set_audit_log_path(&self, path: Option<PathBuf>) {
@@ -464,6 +483,49 @@ impl TelemetryStore {
             }
         }
 
+        let now_min_i64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| (d.as_secs() / 60) as i64)
+            .unwrap_or(0);
+        let scope_label = classify_event_scope(&event);
+
+        // Persist minute metrics delta asynchronously to SQLite WAL
+        if let Some(ref store) = *self.storage.read() {
+            let is_sec = is_blocked || is_deceived || !event.findings.is_empty();
+            let mut delta = PersistedMinuteMetric {
+                minute_bucket: now_min_i64,
+                route_name: event.route_name.clone(),
+                requests: 1,
+                blocked: u64::from(is_blocked),
+                deceived: u64::from(is_deceived),
+                waf_4xx: u64::from((is_blocked || is_deceived) && (400..500).contains(&event.status_code)),
+                origin_4xx: 0,
+                origin_5xx: 0,
+                attack: u64::from(is_sec && scope_label == "attack"),
+                acl: u64::from(is_sec && scope_label == "acl"),
+                cc: u64::from(is_sec && scope_label == "cc"),
+                waiting_room: u64::from(is_sec && scope_label == "waiting_room"),
+                captcha: u64::from(is_sec && scope_label == "captcha"),
+                auth: u64::from(is_sec && scope_label == "auth"),
+                tamper: u64::from(is_sec && scope_label == "tamper"),
+            };
+            if event.action == Action::Allow && (400..500).contains(&event.status_code) {
+                delta.origin_4xx = 1;
+            } else if event.action == Action::Allow && event.status_code >= 500 {
+                delta.origin_5xx = 1;
+            }
+            store.enqueue_minute_metric(delta);
+
+            for f in &event.findings {
+                if f.rule_id.starts_with("CUSTOM-") || f.rule_id.starts_with("VP-") {
+                    store.enqueue_rule_hit(&f.rule_id);
+                }
+            }
+            if !event.findings.is_empty() || event.action != Action::Allow {
+                store.enqueue_security_event(event.clone(), scope_label);
+            }
+        }
+
         if !event.findings.is_empty() || event.action != Action::Allow {
             self.append_audit_jsonl(&event);
             let mut evs = self.recent_events.write();
@@ -513,7 +575,7 @@ impl TelemetryStore {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let now_min = now_sec / 60;
-        let win = window_mins.clamp(15, 1440) as u64;
+        let win = window_mins.clamp(15, 43_200) as u64;
         let total = self.total_requests.load(Ordering::Relaxed);
         let blocked = self.blocked_requests.load(Ordering::Relaxed);
         let deceived = self.deceived_requests.load(Ordering::Relaxed);
@@ -533,26 +595,43 @@ impl TelemetryStore {
         }
         let current_qps = qps_series.last().map(|p| p.value).unwrap_or(0);
 
-        // Downsample minute buckets cleanly to <= 48 chart points
+        // Downsample minute buckets cleanly to <= 48 chart points (uses SQLite for multi-day 7d/30d windows!)
         let step = (win / 48).max(1);
         let mut traffic_series = Vec::new();
         let start_min = now_min.saturating_sub(win);
+        let persisted_map: Option<HashMap<u64, PersistedMinuteMetric>> = if win > 1440 {
+            self.storage.read().as_ref().map(|s| {
+                s.query_minute_metrics(start_min as i64, now_min as i64, None)
+                    .into_iter()
+                    .map(|m| (m.minute_bucket.max(0) as u64, m))
+                    .collect()
+            })
+        } else {
+            None
+        };
         let mut m = start_min;
         while m <= now_min {
             let mut reqs = 0u64;
             let mut blks = 0u64;
             let mut decs = 0u64;
             for k in m..(m + step).min(now_min + 1) {
-                if let Some(b) = a.minute_buckets.get(&k) {
+                if let Some(ref pm) = persisted_map {
+                    if let Some(b) = pm.get(&k) {
+                        reqs += b.requests;
+                        blks += b.blocked;
+                        decs += b.deceived;
+                    }
+                } else if let Some(b) = a.minute_buckets.get(&k) {
                     reqs += b.requests;
                     blks += b.blocked;
                     decs += b.deceived;
                 }
             }
+            let fmt = if win > 1440 { "%m-%d %H:%M" } else { "%H:%M" };
             let label = Utc
                 .timestamp_opt((m * 60) as i64, 0)
                 .single()
-                .map(|dt| dt.format("%H:%M").to_string())
+                .map(|dt| dt.format(fmt).to_string())
                 .unwrap_or_default();
             traffic_series.push(SeriesPoint {
                 label,
@@ -990,6 +1069,24 @@ fn is_waiting_room_finding(f: &crate::types::Finding) -> bool {
 
 fn is_tamper_finding(f: &crate::types::Finding) -> bool {
     f.category == "web_tamper" || f.rule_id == "GATE-TAMPER"
+}
+
+pub fn classify_event_scope(event: &SecurityEvent) -> &'static str {
+    if matches_scope(event, Some("tamper")) {
+        "tamper"
+    } else if matches_scope(event, Some("waiting_room")) {
+        "waiting_room"
+    } else if matches_scope(event, Some("auth")) {
+        "auth"
+    } else if matches_scope(event, Some("cc")) {
+        "cc"
+    } else if matches_scope(event, Some("captcha")) {
+        "captcha"
+    } else if matches_scope(event, Some("acl")) {
+        "acl"
+    } else {
+        "attack"
+    }
 }
 
 pub fn matches_scope(event: &SecurityEvent, scope: Option<&str>) -> bool {

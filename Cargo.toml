@@ -28,6 +28,7 @@ aho-corasick = "1"
 regex = "1"
 base64 = "0.22"
 flate2 = "1"
+brotli = { version = "7", default-features = false, features = ["std"] }
 brotli-decompressor = "6"
 ruzstd = "0.9"
 unicode-normalization = "0.1"
@@ -47,7 +48,12 @@ webpki-roots = "0.26"
 rust-embed = "8"
 mime_guess = "2"
 sha2 = "0.10"
-rcgen = "0.13"
+ring = "0.17"
+rcgen = { version = "0.13", features = ["crypto", "ring", "pem"] }
+rsa = { version = "0.9", features = ["sha2"] }
+x509-parser = "0.16"
+maxminddb = "0.24"
+rusqlite = { version = "0.32", features = ["bundled"] }
 oxc_allocator = "0.165.1"
 oxc_ast = "0.165.1"
 oxc_ast_visit = "0.165.1"

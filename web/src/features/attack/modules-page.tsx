@@ -60,13 +60,40 @@ const MODULES_META: ModuleMeta[] = [
     descZh: '防御 Shell 变量拆分、管道拼接、反引号与脚本后门',
   },
   {
+    key: 'code_injection',
+    name: 'Code / Expression Injection',
+    nameZh: '代码注入检测',
+    layer: 'L1 Code',
+    layerZh: 'L1 代码层',
+    desc: 'Blocks PHP/Java/OGNL/SpEL dynamic code and expression evaluation payloads',
+    descZh: '拦截 PHP / Java / OGNL / SpEL 动态代码与表达式注入',
+  },
+  {
     key: 'path_traversal',
-    name: 'Path Traversal / LFI',
-    nameZh: '路径穿越 / 文件包含检测',
+    name: 'Path Traversal',
+    nameZh: '路径穿越检测',
     layer: 'L1 Path',
-    layerZh: 'L1 Path',
-    desc: 'Blocks multi-encoded directory traversal, wrapper protocols, and sensitive file probes',
-    descZh: '拦截多层编码目录穿越、伪协议读取与敏感文件探测',
+    layerZh: 'L1 路径层',
+    desc: 'Blocks multi-encoded directory traversal and sensitive file probes',
+    descZh: '拦截多层编码目录穿越与敏感文件探测',
+  },
+  {
+    key: 'file_include',
+    name: 'File Inclusion (LFI / RFI)',
+    nameZh: '文件包含检测',
+    layer: 'L1 Include',
+    layerZh: 'L1 包含层',
+    desc: 'Blocks stream wrapper protocols (php://, phar://, expect://, jar:) and remote inclusion',
+    descZh: '拦截伪协议流包装器与本地/远程文件包含',
+  },
+  {
+    key: 'file_upload',
+    name: 'Malicious File Upload',
+    nameZh: '文件上传检测',
+    layer: 'L1 Upload',
+    layerZh: 'L1 上传层',
+    desc: 'Blocks executable script extensions, double-extension bypasses, and webshell uploads',
+    descZh: '拦截可执行脚本后缀、双后缀绕过与 WebShell 文件上传',
   },
   {
     key: 'ssti',
@@ -97,12 +124,30 @@ const MODULES_META: ModuleMeta[] = [
   },
   {
     key: 'deserialization',
-    name: 'Deserialization Attacks',
-    nameZh: '反序列化检测',
+    name: 'Java / PHP / YAML Deserialization',
+    nameZh: 'Java / PHP / YAML 反序列化',
     layer: 'L1 Gadget',
     layerZh: 'L1 Gadget',
-    desc: 'Detects Fastjson @type, native Java serialization, and dangerous YAML gadget chains',
-    descZh: '检测 Fastjson @type、Java 原生序列化与危险 YAML 链',
+    desc: 'Detects Fastjson @type, native Java serialization, PHP objects, and YAML chains',
+    descZh: '检测 Fastjson @type、Java 原生序列化、PHP 对象与危险 YAML 链',
+  },
+  {
+    key: 'dotnet_deser',
+    name: '.NET Deserialization',
+    nameZh: '.NET 反序列化检测',
+    layer: 'L1 .NET',
+    layerZh: 'L1 .NET',
+    desc: 'Detects BinaryFormatter streams and Json.NET / XAML / SOAP unsafe type bindings',
+    descZh: '检测 .NET BinaryFormatter 与 Json.NET / XAML / SOAP 不安全类型绑定',
+  },
+  {
+    key: 'csrf',
+    name: 'Cross-Site Request Forgery (CSRF)',
+    nameZh: 'CSRF 跨站伪造检测',
+    layer: 'L1 CSRF',
+    layerZh: 'L1 CSRF',
+    desc: 'Optional Origin/Referer host validation on cookie-authenticated state-changing requests',
+    descZh: '对携带 Cookie 的写操作请求校验 Origin / Referer 来源一致性（默认按需开启）',
   },
   {
     key: 'graphql',
@@ -215,8 +260,8 @@ export function AttackModulesPage({
       setDraft(persisted)
       toast.success(
         t(
-          'All 12 detection modules saved and hot-reloaded',
-          '12 项语义分析模块配置已保存并热生效'
+          `All ${MODULES_META.length} detection modules saved and hot-reloaded`,
+          `${MODULES_META.length} 项语义分析模块配置已保存并热生效`
         )
       )
     } catch (err) {

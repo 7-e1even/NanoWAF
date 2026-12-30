@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import {
+  Activity,
   ArrowRight,
   ChevronLeft,
   ChevronRight,
+  FolderTree,
   Globe,
+  Layers,
   LayoutGrid,
   List,
   MoreHorizontal,
@@ -25,8 +28,10 @@ import type {
   ListenerStatus,
   RouteConfig,
   SecurityEvent,
+  SiteGroup,
   SiteTrafficCounter,
   SslCertConfig,
+  UpstreamHealthStatus,
 } from '@/types/api'
 import { api } from '@/lib/api'
 import { formatNumber } from '@/lib/format'
@@ -71,6 +76,7 @@ import { NginxDialog } from './nginx-dialog'
 import { SiteControlsInline } from './site-controls-popover'
 import { SiteEditorDialog } from './site-editor-dialog'
 import { SiteVipDialog, type SiteVipTab } from './site-vip-dialog'
+import { SiteGroupsDialog, StreamRoutesPanel } from './stream-routes-panel'
 
 type SitesViewMode = 'table' | 'cards'
 type StatusFilter = 'all' | 'active' | 'disabled' | 'maintenance'
@@ -110,6 +116,11 @@ export function SitesListPage() {
   const [recentEvents, setRecentEvents] = useState<SecurityEvent[]>([])
   const [proxyListen, setProxyListen] = useState<string | undefined>(undefined)
   const [listeners, setListeners] = useState<ListenerStatus[]>([])
+  const [siteGroups, setSiteGroups] = useState<SiteGroup[]>([])
+  const [upstreamHealth, setUpstreamHealth] = useState<UpstreamHealthStatus[]>([])
+  const [groupFilter, setGroupFilter] = useState<string | null>(null)
+  const [groupsDialogOpen, setGroupsDialogOpen] = useState(false)
+  const [showStreams, setShowStreams] = useState(false)
 
   // Layout, filtering & pagination state
   const [viewMode, setViewMode] = useState<SitesViewMode>(readStoredView)
@@ -172,6 +183,8 @@ export function SitesListPage() {
       ])
       setSites(sRes.sites || [])
       if (sRes.listeners) setListeners(sRes.listeners)
+      if (sRes.site_groups) setSiteGroups(sRes.site_groups)
+      if (sRes.upstream_health) setUpstreamHealth(sRes.upstream_health)
       setSiteStats({
         ...(sRes.site_stats || {}),
         ...(dashRes?.analytics?.site_stats || {}),
@@ -257,6 +270,9 @@ export function SitesListPage() {
       if (portFilter !== null && !getSitePorts(s).includes(portFilter)) {
         return false
       }
+      if (groupFilter !== null && (s.group_id ?? '') !== groupFilter) {
+        return false
+      }
       if (!q) return true
       const portsText = getSitePorts(s)
         .map((p) => `:${p}`)
@@ -271,7 +287,7 @@ export function SitesListPage() {
         (s.hosts || []).some((h) => h.toLowerCase().includes(q))
       )
     })
-  }, [sites, statusFilter, portFilter, search, getSitePorts])
+  }, [sites, statusFilter, portFilter, groupFilter, search, getSitePorts])
 
   const totalPages = Math.max(1, Math.ceil(filteredSites.length / pageSize))
   const safePage = Math.min(page, totalPages)
@@ -682,6 +698,51 @@ export function SitesListPage() {
               </button>
             </div>
 
+            {/* Group Filter Select (when groups exist) */}
+            {siteGroups.length > 0 && (
+              <Select
+                value={groupFilter ?? '__all__'}
+                onValueChange={(v) => {
+                  setGroupFilter(v === '__all__' ? null : v)
+                  setPage(1)
+                }}
+              >
+                <SelectTrigger size='sm' className='h-8 w-[124px] text-xs'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='__all__'>
+                    {t('All Groups', '全部分组')}
+                  </SelectItem>
+                  {siteGroups.map((g) => (
+                    <SelectItem key={g.id} value={g.id}>
+                      {g.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+
+            <Button
+              variant='outline'
+              size='sm'
+              className='h-8 gap-1.5 text-xs'
+              onClick={() => setGroupsDialogOpen(true)}
+            >
+              <FolderTree className='size-3.5' />
+              <span className='hidden sm:inline'>{t('Groups', '分组')}</span>
+            </Button>
+
+            <Button
+              variant={showStreams ? 'secondary' : 'outline'}
+              size='sm'
+              className='h-8 gap-1.5 text-xs'
+              onClick={() => setShowStreams((v) => !v)}
+            >
+              <Layers className='size-3.5' />
+              {t('L4 Stream', '四层转发')}
+            </Button>
+
             <Button
               variant={showTopology ? 'secondary' : 'outline'}
               size='sm'
@@ -732,6 +793,9 @@ export function SitesListPage() {
             </Button>
           </div>
         </div>
+
+        {/* Optional L4 TCP Stream Forwarding Panel */}
+        {showStreams && <StreamRoutesPanel />}
 
         {/* Optional Live Topology (collapsed by default) */}
         {showTopology && (
@@ -907,11 +971,15 @@ export function SitesListPage() {
                               variant={isHttps ? 'outline' : 'secondary'}
                               className='h-4 px-1 font-mono text-[10px] font-normal'
                             >
-                              {certObj
-                                ? 'SNI'
-                                : isHttps
-                                  ? 'HTTPS'
-                                  : 'HTTP'}
+                              {site.site_type === 'static'
+                                ? 'STATIC'
+                                : site.site_type === 'redirect'
+                                  ? `REDIR ${site.redirect_code ?? 301}`
+                                  : certObj
+                                    ? 'SNI'
+                                    : isHttps
+                                      ? 'HTTPS'
+                                      : 'HTTP'}
                             </Badge>
                           </div>
                           {site.comment && (
@@ -952,29 +1020,64 @@ export function SitesListPage() {
                         </TableCell>
 
                         <TableCell>
-                          <div className='flex items-center gap-1.5 font-mono text-xs text-muted-foreground'>
-                            <span
-                              className='max-w-[190px] truncate text-foreground/85'
-                              title={upstreams.join('\n')}
-                            >
-                              {upstreams[0]}
+                          {site.site_type === 'static' ? (
+                            <span className='font-mono text-xs text-muted-foreground'>
+                              {site.static_root || '(static)'}
                             </span>
-                            {upstreams.length > 1 && (
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <Badge
-                                    variant='secondary'
-                                    className='h-4 px-1 font-mono text-[10px]'
-                                  >
-                                    +{upstreams.length - 1}
-                                  </Badge>
-                                </TooltipTrigger>
-                                <TooltipContent>
-                                  {upstreams.join(', ')}
-                                </TooltipContent>
-                              </Tooltip>
-                            )}
-                          </div>
+                          ) : site.site_type === 'redirect' ? (
+                            <span className='font-mono text-xs text-muted-foreground'>
+                              → {site.redirect_url}
+                            </span>
+                          ) : (
+                            <div className='flex items-center gap-1.5 font-mono text-xs text-muted-foreground'>
+                              {(() => {
+                                const hItems = upstreamHealth.filter(
+                                  (h) => h.site_id === site.id
+                                )
+                                const unhealthy = hItems.filter(
+                                  (h) => !h.healthy
+                                ).length
+                                const dotColor =
+                                  unhealthy > 0
+                                    ? 'bg-destructive'
+                                    : 'bg-emerald-500'
+                                return (
+                                  <span
+                                    className={`size-2 shrink-0 rounded-full ${dotColor}`}
+                                    title={
+                                      unhealthy > 0
+                                        ? t(
+                                            `${unhealthy} upstream unhealthy`,
+                                            `${unhealthy} 个上游异常`
+                                          )
+                                        : t('Upstream healthy', '上游健康')
+                                    }
+                                  />
+                                )
+                              })()}
+                              <span
+                                className='max-w-[180px] truncate text-foreground/85'
+                                title={upstreams.join('\n')}
+                              >
+                                {upstreams[0]}
+                              </span>
+                              {upstreams.length > 1 && (
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <Badge
+                                      variant='secondary'
+                                      className='h-4 px-1 font-mono text-[10px]'
+                                    >
+                                      +{upstreams.length - 1}
+                                    </Badge>
+                                  </TooltipTrigger>
+                                  <TooltipContent>
+                                    {upstreams.join(', ')}
+                                  </TooltipContent>
+                                </Tooltip>
+                              )}
+                            </div>
+                          )}
                         </TableCell>
 
                         <TableCell>{renderModeSelect(site)}</TableCell>
@@ -1043,6 +1146,29 @@ export function SitesListPage() {
                                 >
                                   <Pencil className='size-3.5' />
                                   {t('Edit Site & Ports', '编辑站点与端口')}
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  onClick={async () => {
+                                    try {
+                                      await api.probeSiteHealth(site.id)
+                                      toast.success(
+                                        t(
+                                          `Health check completed for ${site.name}`,
+                                          `已完成「${site.name}」上游健康探测`
+                                        )
+                                      )
+                                      await loadData(true)
+                                    } catch (err) {
+                                      toast.error(
+                                        err instanceof Error
+                                          ? err.message
+                                          : t('Health probe failed', '健康探测失败')
+                                      )
+                                    }
+                                  }}
+                                >
+                                  <Activity className='size-3.5' />
+                                  {t('Probe Health Now', '立即健康探测')}
                                 </DropdownMenuItem>
                                 <DropdownMenuItem
                                   onClick={() =>
@@ -1331,8 +1457,15 @@ export function SitesListPage() {
           onOpenChange={setEditorOpen}
           initialSite={editingSite}
           certs={certs}
+          groups={siteGroups}
           defaultPort={defaultPort}
           onSave={handleSaveSite}
+        />
+        <SiteGroupsDialog
+          open={groupsDialogOpen}
+          onOpenChange={setGroupsDialogOpen}
+          groups={siteGroups}
+          onChanged={() => loadData(true)}
         />
         <GateQuickDialog
           site={gateModal?.site ?? null}

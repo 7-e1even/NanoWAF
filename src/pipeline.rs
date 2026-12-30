@@ -1,21 +1,30 @@
 use crate::agent::AgentDefenseEngine;
 use crate::alerts::{AlertDispatcher, AlertMessage};
+use crate::cluster::ClusterRegistry;
 use crate::config::{
     hash_password, is_loopback_ip, strip_host_port, verify_password, AlertConfig, ApiTokenConfig,
-    AppConfig, CcRule, ConsoleSecurityConfig, CustomErrorPagesConfig, CustomRule, GlobalSsoConfig,
-    GuardMode, IpFeedGroup, IpListEntry, Ja4BlacklistEntry, ModuleMode, PolicyModulesConfig,
-    RouteConfig, RuleCondition, SslCertConfig, TamperBaseline,
+    AppConfig, CcRule, ConsoleSecurityConfig, CustomErrorPagesConfig, CustomRule,
+    DnsProviderConfig, GlobalSsoConfig, GuardMode, IpFeedGroup, IpListEntry, Ja4BlacklistEntry,
+    ModuleMode, PolicyModulesConfig, ReportSchedule, RouteConfig, RuleCondition, RuleSubscription,
+    SiteGroup, SslCertConfig, StorageConfig, StreamRouteConfig, TamperBaseline,
 };
 use crate::deception::{is_recon_or_scanner_ua, CanarySigner, DeceptionResponse};
 use crate::engine::inspect_web_request;
 use crate::engine::response::{inspect_response_body, ResponseInspection};
+use crate::geo::{asn_matches, geo_matches, GeoStore};
 use crate::ml::{extract_syntax_ir_features, FeatureVector, ModelStore, NanoScoreResult};
 use crate::normalize::{inspect_protocol_and_extract, ip_matches_any_cidr, truncate};
+use crate::proxy::acme::AcmeChallengeStore;
 use crate::proxy::gates::CcLimiter;
 use crate::proxy::sni::DynamicCertResolver;
+use crate::proxy::stream::StreamListenerStatus;
+use crate::proxy::upstream::UpstreamManager;
 use crate::proxy::vip::{normalize_tamper_path, sha256_hex, WaitingRoomManager};
 use crate::rules::{evaluate_web_rules, RuleStore};
 use crate::schema::SchemaStore;
+use crate::storage::{
+    now_unix_i64, AccessLogEntry, AuditLogEntry, ChallengeLogEntry, SqliteStorage, StorageBackend,
+};
 use crate::telemetry::{SavedReport, TelemetryStore};
 use crate::types::{
     Action, Finding, InspectionDecision, Layer, RequestContext, SecurityEvent, Severity,
@@ -46,13 +55,23 @@ pub struct NanoWafCore {
     pub schemas: Arc<SchemaStore>,
     pub model: Arc<ModelStore>,
     pub cert_resolver: Arc<DynamicCertResolver>,
+    pub acme_challenges: Arc<AcmeChallengeStore>,
+    pub geo: Arc<GeoStore>,
+    pub upstreams: Arc<UpstreamManager>,
     pub cc_limiter: CcLimiter,
     pub waiting_room: WaitingRoomManager,
     pub alerts: Arc<AlertDispatcher>,
     pub agent: AgentDefenseEngine,
     pub telemetry: TelemetryStore,
+    pub storage: Arc<dyn StorageBackend>,
+    pub cluster: Arc<ClusterRegistry>,
+    /// Last observed tampered response per `(site_id, normalized_path) -> (actual_sha256, body, observed_at)`
+    pub tamper_last_observed: dashmap::DashMap<(String, String), (String, String, String)>,
     pub listeners_notify: Arc<tokio::sync::Notify>,
     pub listener_statuses: RwLock<Vec<ListenerStatus>>,
+    pub stream_listeners_notify: Arc<tokio::sync::Notify>,
+    pub stream_listener_statuses: RwLock<Vec<StreamListenerStatus>>,
+    pub tls_reload_notify: Arc<tokio::sync::Notify>,
     reports: RwLock<Vec<SavedReport>>,
     admin_password_hash: RwLock<String>,
     generated_admin_password: RwLock<Option<String>>,
@@ -90,9 +109,37 @@ impl NanoWafCore {
             config.server.tls_key_path.as_deref(),
             &config.certs,
         );
+        let geo = GeoStore::new();
+        geo.load_from_paths(
+            config.geo.city_db_path.as_deref(),
+            config.geo.asn_db_path.as_deref(),
+        );
+
+        let env_db_path = std::env::var("NANOWAF_DB_PATH")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let use_file_db = config.storage.enabled
+            && (env_db_path.is_some()
+                || (config_path.is_some() && !config.storage.db_path.trim().is_empty()));
+        let storage: Arc<dyn StorageBackend> = if use_file_db {
+            let db_p = PathBuf::from(
+                env_db_path.unwrap_or_else(|| config.storage.db_path.clone()),
+            );
+            match SqliteStorage::open_file(&db_p) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!("Failed to open SQLite DB `{}` ({e}); falling back to in-memory SQLite", db_p.display());
+                    SqliteStorage::open_in_memory().expect("in-memory sqlite")
+                }
+            }
+        } else {
+            SqliteStorage::open_in_memory().expect("in-memory sqlite")
+        };
 
         let telemetry = TelemetryStore::new();
         telemetry.set_audit_log_path(config.server.audit_log_path.as_ref().map(PathBuf::from));
+        telemetry.attach_storage(Arc::clone(&storage));
 
         let (pw_hash, gen_pw) = if let Ok(env_pw) = std::env::var("NANOWAF_ADMIN_PASSWORD") {
             if !env_pw.trim().is_empty() {
@@ -113,6 +160,22 @@ impl NanoWafCore {
             (hash_password(&g), Some(g))
         };
 
+        // Seed default super_admin user into SQLite RBAC `users` table if absent
+        if storage.get_user_by_username("admin").is_none() {
+            let _ = storage.upsert_user(&crate::storage::ConsoleUserRecord {
+                id: "user-admin".to_string(),
+                username: "admin".to_string(),
+                password_hash: pw_hash.clone(),
+                role: "super_admin".to_string(),
+                enabled: true,
+                totp_secret: None,
+                totp_enabled: false,
+                must_change_password: false,
+                created_at: Utc::now().to_rfc3339(),
+                last_login_at: None,
+            });
+        }
+
         Arc::new(Self {
             config: RwLock::new(config),
             config_path: RwLock::new(config_path),
@@ -120,13 +183,22 @@ impl NanoWafCore {
             schemas,
             model,
             cert_resolver,
+            acme_challenges: Arc::new(AcmeChallengeStore::new()),
+            geo,
+            upstreams: Arc::new(UpstreamManager::new()),
             cc_limiter: CcLimiter::new(),
             waiting_room: WaitingRoomManager::new(),
             alerts: Arc::new(AlertDispatcher::new()),
             agent: AgentDefenseEngine::new(),
             telemetry,
+            storage,
+            cluster: Arc::new(ClusterRegistry::new()),
+            tamper_last_observed: dashmap::DashMap::new(),
             listeners_notify: Arc::new(tokio::sync::Notify::new()),
             listener_statuses: RwLock::new(Vec::new()),
+            stream_listeners_notify: Arc::new(tokio::sync::Notify::new()),
+            stream_listener_statuses: RwLock::new(Vec::new()),
+            tls_reload_notify: Arc::new(tokio::sync::Notify::new()),
             reports: RwLock::new(Vec::new()),
             admin_password_hash: RwLock::new(pw_hash),
             generated_admin_password: RwLock::new(gen_pw),
@@ -163,6 +235,104 @@ impl NanoWafCore {
         *self.listener_statuses.write() = statuses;
     }
 
+    pub fn notify_stream_listeners_changed(&self) {
+        self.stream_listeners_notify.notify_one();
+    }
+
+    pub fn get_stream_listener_statuses(&self) -> Vec<StreamListenerStatus> {
+        self.stream_listener_statuses.read().clone()
+    }
+
+    pub fn set_stream_listener_statuses(&self, statuses: Vec<StreamListenerStatus>) {
+        *self.stream_listener_statuses.write() = statuses;
+    }
+
+    pub fn notify_tls_config_changed(&self) {
+        self.tls_reload_notify.notify_one();
+    }
+
+    pub fn pick_upstream_candidates(&self, route: &RouteConfig, client_ip: &str) -> Vec<String> {
+        self.upstreams.select_candidates(route, client_ip)
+    }
+
+    pub fn upsert_site_group(&self, mut group: SiteGroup) -> SiteGroup {
+        if group.id.trim().is_empty() {
+            group.id = format!("grp-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        }
+        group.name = group.name.trim().to_string();
+        {
+            let mut cfg = self.config.write();
+            if let Some(pos) = cfg.site_groups.iter().position(|g| g.id == group.id) {
+                cfg.site_groups[pos] = group.clone();
+            } else {
+                cfg.site_groups.push(group.clone());
+            }
+            cfg.site_groups.sort_by_key(|g| g.sort_order);
+        }
+        let _ = self.persist_config();
+        group
+    }
+
+    pub fn delete_site_group(&self, id: &str) -> bool {
+        let deleted = {
+            let mut cfg = self.config.write();
+            let before = cfg.site_groups.len();
+            cfg.site_groups.retain(|g| g.id != id);
+            for r in &mut cfg.routes {
+                if r.group_id.as_deref() == Some(id) {
+                    r.group_id = None;
+                }
+            }
+            cfg.site_groups.len() < before
+        };
+        if deleted {
+            let _ = self.persist_config();
+        }
+        deleted
+    }
+
+    pub fn upsert_stream_route(&self, mut route: StreamRouteConfig) -> StreamRouteConfig {
+        if route.id.trim().is_empty() {
+            route.id = format!("stream-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        }
+        route.name = route.name.trim().to_string();
+        if route.name.is_empty() {
+            route.name = format!("tcp-{}", route.listen_port);
+        }
+        route.upstreams = route
+            .upstreams
+            .into_iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        route.connect_timeout_secs = route.connect_timeout_secs.clamp(1, 60);
+        {
+            let mut cfg = self.config.write();
+            if let Some(pos) = cfg.stream_routes.iter().position(|s| s.id == route.id) {
+                cfg.stream_routes[pos] = route.clone();
+            } else {
+                cfg.stream_routes.push(route.clone());
+            }
+        }
+        let _ = self.persist_config();
+        self.notify_stream_listeners_changed();
+        route
+    }
+
+    pub fn delete_stream_route(&self, id: &str) -> bool {
+        let deleted = {
+            let mut cfg = self.config.write();
+            let before = cfg.stream_routes.len();
+            cfg.stream_routes.retain(|s| s.id != id);
+            cfg.stream_routes.len() < before
+        };
+        if deleted {
+            let _ = self.persist_config();
+            self.notify_stream_listeners_changed();
+        }
+        deleted
+    }
+
     pub fn total_active_bans(&self) -> usize {
         self.agent.active_quarantine_count() + self.cc_limiter.active_ban_count()
     }
@@ -179,7 +349,11 @@ impl NanoWafCore {
         let hashed = hash_password(new_plain);
         *self.admin_password_hash.write() = hashed.clone();
         *self.generated_admin_password.write() = None;
-        self.config.write().server.admin_password_hash = Some(hashed);
+        self.config.write().server.admin_password_hash = Some(hashed.clone());
+        if let Some(mut admin_user) = self.storage.get_user_by_username("admin") {
+            admin_user.password_hash = hashed;
+            let _ = self.storage.upsert_user(&admin_user);
+        }
         self.persist_config()
     }
 
@@ -253,7 +427,12 @@ impl NanoWafCore {
     }
 
     pub fn list_reports(&self) -> Vec<SavedReport> {
-        self.reports.read().clone()
+        let mut from_db = self.storage.list_reports();
+        if !from_db.is_empty() {
+            return from_db;
+        }
+        from_db.extend(self.reports.read().clone());
+        from_db
     }
 
     pub fn generate_report(
@@ -263,6 +442,7 @@ impl NanoWafCore {
         window_mins: usize,
     ) -> SavedReport {
         let report = self.telemetry.build_report(name, site_filter, window_mins);
+        self.storage.save_report(report.clone());
         let mut list = self.reports.write();
         list.insert(0, report.clone());
         if list.len() > 50 {
@@ -272,14 +452,385 @@ impl NanoWafCore {
     }
 
     pub fn get_report(&self, id: &str) -> Option<SavedReport> {
-        self.reports.read().iter().find(|r| r.id == id).cloned()
+        if let Some(r) = self.reports.read().iter().find(|r| r.id == id).cloned() {
+            return Some(r);
+        }
+        self.storage.get_report(id)
     }
 
     pub fn delete_report(&self, id: &str) -> bool {
-        let mut list = self.reports.write();
-        let before = list.len();
-        list.retain(|r| r.id != id);
-        list.len() < before
+        let mem_deleted = {
+            let mut list = self.reports.write();
+            let before = list.len();
+            list.retain(|r| r.id != id);
+            list.len() < before
+        };
+        let existed_in_db = self.storage.get_report(id).is_some();
+        self.storage.delete_report(id);
+        mem_deleted || existed_in_db
+    }
+
+    pub fn upsert_report_schedule(&self, mut sched: ReportSchedule) -> ReportSchedule {
+        if sched.id.trim().is_empty() {
+            sched.id = format!("rsched-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        }
+        sched.hour_utc = sched.hour_utc.min(23);
+        if !matches!(sched.frequency.as_str(), "daily" | "weekly" | "monthly") {
+            sched.frequency = "daily".to_string();
+        }
+        {
+            let mut cfg = self.config.write();
+            if let Some(pos) = cfg.report_schedules.iter().position(|s| s.id == sched.id) {
+                cfg.report_schedules[pos] = sched.clone();
+            } else {
+                cfg.report_schedules.push(sched.clone());
+            }
+        }
+        let _ = self.persist_config();
+        sched
+    }
+
+    pub fn delete_report_schedule(&self, id: &str) -> bool {
+        let deleted = {
+            let mut cfg = self.config.write();
+            let before = cfg.report_schedules.len();
+            cfg.report_schedules.retain(|s| s.id != id);
+            cfg.report_schedules.len() < before
+        };
+        if deleted {
+            let _ = self.persist_config();
+        }
+        deleted
+    }
+
+    pub fn update_storage_config(&self, mut sc: StorageConfig) {
+        sc.retention_days = sc.retention_days.clamp(1, 365);
+        sc.access_log_retention_days = sc.access_log_retention_days.clamp(1, 90);
+        sc.max_db_mb = sc.max_db_mb.clamp(64, 100_000);
+        self.config.write().storage = sc;
+        let _ = self.persist_config();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_access_log(
+        &self,
+        route: &RouteConfig,
+        ctx: &RequestContext,
+        status_code: u16,
+        is_waf_response: bool,
+        bytes_sent: u64,
+        latency_ms: u64,
+    ) {
+        let cfg = self.config.read();
+        let enabled = route
+            .access_log_enabled
+            .unwrap_or(cfg.storage.access_log_enabled);
+        if !cfg.storage.enabled || !enabled {
+            return;
+        }
+        drop(cfg);
+        let g = self.geo.lookup(&ctx.client_ip);
+        self.storage.enqueue_access_log(AccessLogEntry {
+            id: 0,
+            ts_unix: now_unix_i64(),
+            timestamp: Utc::now().to_rfc3339(),
+            request_id: ctx.request_id.clone(),
+            client_ip: ctx.client_ip.clone(),
+            country: g.country_code.or(g.country_name),
+            asn: g.asn,
+            method: ctx.method.clone(),
+            host: ctx.header("host").unwrap_or("").to_string(),
+            path: ctx.path.clone(),
+            query: ctx.query.clone(),
+            route_name: route.name.clone(),
+            status_code,
+            is_waf_response,
+            bytes_sent,
+            latency_ms,
+            user_agent: ctx.header("user-agent").unwrap_or("").to_string(),
+            referer: ctx.header("referer").unwrap_or("").to_string(),
+            protocol: ctx.version.clone(),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_challenge_log(
+        &self,
+        request_id: &str,
+        kind: &str,
+        client_ip: &str,
+        route_name: &str,
+        host: &str,
+        path: &str,
+        username: &str,
+        outcome: &str,
+        detail: String,
+    ) {
+        self.storage.enqueue_challenge_log(ChallengeLogEntry {
+            id: 0,
+            ts_unix: now_unix_i64(),
+            timestamp: Utc::now().to_rfc3339(),
+            request_id: request_id.to_string(),
+            kind: kind.to_string(),
+            client_ip: client_ip.to_string(),
+            route_name: route_name.to_string(),
+            host: host.to_string(),
+            path: path.to_string(),
+            username: username.to_string(),
+            outcome: outcome.to_string(),
+            detail,
+        });
+    }
+
+    pub fn record_audit_log(
+        &self,
+        actor: &str,
+        actor_role: &str,
+        client_ip: &str,
+        action: &str,
+        resource: &str,
+        detail: String,
+        status: &str,
+    ) {
+        self.storage.enqueue_audit_log(AuditLogEntry {
+            id: 0,
+            ts_unix: now_unix_i64(),
+            timestamp: Utc::now().to_rfc3339(),
+            actor: actor.to_string(),
+            actor_role: actor_role.to_string(),
+            client_ip: client_ip.to_string(),
+            action: action.to_string(),
+            resource: resource.to_string(),
+            detail,
+            status: status.to_string(),
+        });
+    }
+
+    pub fn record_tamper_observed(
+        &self,
+        site_id: &str,
+        path: &str,
+        actual_sha256: String,
+        body: String,
+    ) {
+        let norm = normalize_tamper_path(path);
+        let preview = if body.len() > 256 * 1024 {
+            body.chars().take(256 * 1024).collect()
+        } else {
+            body
+        };
+        self.tamper_last_observed.insert(
+            (site_id.to_string(), norm),
+            (actual_sha256, preview, Utc::now().to_rfc3339()),
+        );
+    }
+
+    pub fn eval_rule_conditions(
+        &self,
+        req: &RequestContext,
+        conditions: &[RuleCondition],
+        match_mode: &str,
+    ) -> bool {
+        if conditions.is_empty() {
+            return false;
+        }
+        let ip_groups = self.config.read().ip_groups.clone();
+        let is_any = match_mode.eq_ignore_ascii_case("any");
+        let mut all_ok = true;
+        let mut any_ok = false;
+        for c in conditions {
+            let (ok, _) = eval_single_condition(req, c, &self.geo, &ip_groups);
+            if ok {
+                any_ok = true;
+            } else {
+                all_ok = false;
+            }
+        }
+        if is_any {
+            any_ok
+        } else {
+            all_ok
+        }
+    }
+
+    /// Spawn background retention cleanup and scheduled daily/weekly/monthly report generator.
+    pub fn spawn_background_schedulers(self: &Arc<Self>) {
+        let core = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut ticks: u64 = 0;
+            let mut tamper_last_poll: std::collections::HashMap<String, Instant> =
+                std::collections::HashMap::new();
+            loop {
+                tick.tick().await;
+                ticks += 1;
+
+                // Hourly retention cleanup
+                if ticks % 60 == 1 {
+                    let st = core.config.read().storage.clone();
+                    if st.enabled {
+                        core.storage
+                            .cleanup_expired(st.retention_days, st.access_log_retention_days);
+                    }
+                }
+
+                // Scheduled reports (daily / weekly / monthly)
+                let now = Utc::now();
+                let schedules = core.config.read().report_schedules.clone();
+                let mut ran_ids = Vec::new();
+                for s in schedules {
+                    if !s.enabled {
+                        continue;
+                    }
+                    use chrono::{Datelike, Timelike};
+                    if now.hour() as u8 != s.hour_utc {
+                        continue;
+                    }
+                    let due_period = match s.frequency.as_str() {
+                        "weekly" => now.weekday() == chrono::Weekday::Mon,
+                        "monthly" => now.day() == 1,
+                        _ => true,
+                    };
+                    if !due_period {
+                        continue;
+                    }
+                    let already_ran_today = s
+                        .last_run_at
+                        .as_deref()
+                        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                        .map(|prev| prev.date_naive() == now.date_naive())
+                        .unwrap_or(false);
+                    if already_ran_today {
+                        continue;
+                    }
+                    let win_mins = match s.frequency.as_str() {
+                        "weekly" => 7 * 1440,
+                        "monthly" => 30 * 1440,
+                        _ => 1440,
+                    };
+                    let title = format!("{} ({})", s.name, now.format("%Y-%m-%d"));
+                    let rpt = core.generate_report(title.clone(), s.site_filter.clone(), win_mins);
+                    if s.notify_alerts {
+                        core.notify_alert(AlertMessage {
+                            category: "report".into(),
+                            severity: "info".into(),
+                            title: format!("Scheduled Report Ready · {title}"),
+                            site: s.site_filter.clone().unwrap_or_else(|| "All Sites".into()),
+                            client_ip: "system".into(),
+                            path: format!("/api/reports/{}/export?format=html", rpt.id),
+                            reason: "SCHEDULED-REPORT".into(),
+                            details: format!(
+                                "Total: {}, Blocked: {}, Deceived: {}, Attack IPs: {}",
+                                rpt.total_requests,
+                                rpt.blocked_total,
+                                rpt.deceived_total,
+                                rpt.attack_ips
+                            ),
+                        });
+                    }
+                    ran_ids.push(s.id);
+                }
+                if !ran_ids.is_empty() {
+                    let ts = now.to_rfc3339();
+                    {
+                        let mut cfg = core.config.write();
+                        for s in &mut cfg.report_schedules {
+                            if ran_ids.contains(&s.id) {
+                                s.last_run_at = Some(ts.clone());
+                            }
+                        }
+                    }
+                    let _ = core.persist_config();
+                }
+
+                // Periodic rule subscription sync
+                let subs = core.config.read().rule_subscriptions.clone();
+                for sub in subs {
+                    if !sub.enabled || sub.url.trim().is_empty() {
+                        continue;
+                    }
+                    let interval = sub.interval_mins.clamp(5, 10_080);
+                    let due = match sub
+                        .last_sync_at
+                        .as_deref()
+                        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                    {
+                        None => true,
+                        Some(prev) => (now - prev.with_timezone(&Utc)).num_minutes() >= interval as i64,
+                    };
+                    if due {
+                        let _ = core.sync_rule_subscription(&sub.id).await;
+                    }
+                }
+
+                // Active background Web Anti-Tamper polling for routes with `check_interval_secs > 0`
+                let routes = core.config.read().routes.clone();
+                let now_inst = Instant::now();
+                for r in routes {
+                    if !r.enabled
+                        || !r.tamper.enabled
+                        || r.tamper.check_interval_secs == 0
+                        || r.tamper.baselines.is_empty()
+                    {
+                        continue;
+                    }
+                    let interval =
+                        std::time::Duration::from_secs(r.tamper.check_interval_secs.clamp(30, 86_400));
+                    let due = tamper_last_poll
+                        .get(&r.id)
+                        .map(|prev| now_inst.duration_since(*prev) >= interval)
+                        .unwrap_or(true);
+                    if !due {
+                        continue;
+                    }
+                    tamper_last_poll.insert(r.id.clone(), now_inst);
+                    let base_up = r.upstream.trim_end_matches('/').to_string();
+                    if base_up.is_empty() {
+                        continue;
+                    }
+                    for b in &r.tamper.baselines {
+                        let p = normalize_tamper_path(&b.path);
+                        let url = format!("{base_up}{p}");
+                        if let Ok((st, _, body)) =
+                            crate::admin::fetch_url_text(&url, 512 * 1024).await
+                        {
+                            if let crate::proxy::vip::TamperCheckResult::Tampered {
+                                path: t_path,
+                                expected_sha256,
+                                actual_sha256,
+                                ..
+                            } = crate::proxy::vip::check_response_tamper(
+                                &r.tamper,
+                                &p,
+                                st,
+                                body.as_bytes(),
+                            ) {
+                                core.record_tamper_observed(
+                                    &r.id,
+                                    &t_path,
+                                    actual_sha256.clone(),
+                                    body,
+                                );
+                                core.notify_alert(AlertMessage {
+                                    category: "tamper".into(),
+                                    severity: "critical".into(),
+                                    title: format!("Active tamper probe mismatch · {}", r.name),
+                                    site: r.name.clone(),
+                                    client_ip: "active-probe".into(),
+                                    path: t_path.clone(),
+                                    reason: "ACTIVE-TAMPER-PROBE".into(),
+                                    details: format!(
+                                        "Active integrity probe detected hash change on `{t_path}` ({}.. -> {}..)",
+                                        &expected_sha256[..expected_sha256.len().min(12)],
+                                        &actual_sha256[..actual_sha256.len().min(12)]
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     pub fn update_sso(&self, mut sso: GlobalSsoConfig) {
@@ -594,6 +1145,48 @@ impl NanoWafCore {
         deleted
     }
 
+    pub fn upsert_dns_provider(&self, mut prov: DnsProviderConfig) -> DnsProviderConfig {
+        if prov.id.trim().is_empty() {
+            prov.id = format!("dns-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        }
+        if prov.created_at.trim().is_empty() {
+            prov.created_at = Utc::now().to_rfc3339();
+        }
+        prov.name = prov.name.trim().to_string();
+        prov.provider = prov.provider.trim().to_ascii_lowercase();
+        {
+            let mut cfg = self.config.write();
+            if let Some(pos) = cfg.dns_providers.iter().position(|p| p.id == prov.id) {
+                // Preserve existing secrets if client submitted redacted empty strings
+                let prev = cfg.dns_providers[pos].clone();
+                if prov.api_token.trim().is_empty() {
+                    prov.api_token = prev.api_token;
+                }
+                if prov.access_key_secret.trim().is_empty() {
+                    prov.access_key_secret = prev.access_key_secret;
+                }
+                cfg.dns_providers[pos] = prov.clone();
+            } else {
+                cfg.dns_providers.push(prov.clone());
+            }
+        }
+        let _ = self.persist_config();
+        prov
+    }
+
+    pub fn delete_dns_provider(&self, id: &str) -> bool {
+        let deleted = {
+            let mut cfg = self.config.write();
+            let before = cfg.dns_providers.len();
+            cfg.dns_providers.retain(|p| p.id != id);
+            cfg.dns_providers.len() < before
+        };
+        if deleted {
+            let _ = self.persist_config();
+        }
+        deleted
+    }
+
     pub fn add_cert(&self, cert: SslCertConfig) {
         {
             let mut cfg = self.config.write();
@@ -627,15 +1220,231 @@ impl NanoWafCore {
         if rule.id.trim().is_empty() {
             rule.id = format!("rule-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         }
+        if rule.author.trim().is_empty() {
+            rule.author = "admin".to_string();
+        }
+        if rule.phase.trim().is_empty() {
+            rule.phase = "request".to_string();
+        }
         {
             let mut cfg = self.config.write();
             if let Some(pos) = cfg.custom_rules.iter().position(|r| r.id == rule.id) {
                 cfg.custom_rules[pos] = rule;
             } else {
+                if rule.priority == 0 && !cfg.custom_rules.is_empty() {
+                    let max_p = cfg
+                        .custom_rules
+                        .iter()
+                        .map(|r| r.priority)
+                        .max()
+                        .unwrap_or(0);
+                    rule.priority = max_p + 10;
+                }
                 cfg.custom_rules.push(rule);
+            }
+            cfg.custom_rules.sort_by_key(|r| r.priority);
+        }
+        let _ = self.persist_config();
+    }
+
+    pub fn reorder_custom_rules(&self, ordered_ids: &[String]) {
+        {
+            let mut cfg = self.config.write();
+            let mut rank: std::collections::HashMap<&str, i32> = std::collections::HashMap::new();
+            for (idx, id) in ordered_ids.iter().enumerate() {
+                rank.insert(id.as_str(), (idx as i32 + 1) * 10);
+            }
+            let tail_base = (ordered_ids.len() as i32 + 1) * 10;
+            for (idx, r) in cfg.custom_rules.iter_mut().enumerate() {
+                if let Some(&p) = rank.get(r.id.as_str()) {
+                    r.priority = p;
+                } else {
+                    r.priority = tail_base + (idx as i32 + 1) * 10;
+                }
+            }
+            cfg.custom_rules.sort_by_key(|r| r.priority);
+        }
+        let _ = self.persist_config();
+    }
+
+    pub fn import_custom_rules(&self, rules: Vec<CustomRule>, replace: bool) -> usize {
+        let mut count = 0usize;
+        {
+            let mut cfg = self.config.write();
+            if replace {
+                cfg.custom_rules.clear();
+            }
+            for mut r in rules {
+                if r.id.trim().is_empty() {
+                    r.id = format!("rule-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                }
+                if let Some(pos) = cfg.custom_rules.iter().position(|x| x.id == r.id) {
+                    cfg.custom_rules[pos] = r;
+                } else {
+                    cfg.custom_rules.push(r);
+                }
+                count += 1;
+            }
+            cfg.custom_rules.sort_by_key(|r| r.priority);
+        }
+        let _ = self.persist_config();
+        count
+    }
+
+    pub fn upsert_rule_subscription(&self, mut sub: RuleSubscription) -> RuleSubscription {
+        if sub.id.trim().is_empty() {
+            sub.id = format!("sub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        }
+        sub.interval_mins = sub.interval_mins.clamp(5, 10_080);
+        if !matches!(sub.kind.as_str(), "ip_group" | "ja4" | "web_rules") {
+            sub.kind = "ip_group".to_string();
+        }
+        {
+            let mut cfg = self.config.write();
+            if let Some(pos) = cfg.rule_subscriptions.iter().position(|s| s.id == sub.id) {
+                cfg.rule_subscriptions[pos] = sub.clone();
+            } else {
+                cfg.rule_subscriptions.push(sub.clone());
             }
         }
         let _ = self.persist_config();
+        sub
+    }
+
+    pub fn delete_rule_subscription(&self, id: &str) -> bool {
+        let deleted = {
+            let mut cfg = self.config.write();
+            let before = cfg.rule_subscriptions.len();
+            cfg.rule_subscriptions.retain(|s| s.id != id);
+            cfg.rule_subscriptions.len() < before
+        };
+        if deleted {
+            let _ = self.persist_config();
+        }
+        deleted
+    }
+
+    pub async fn sync_rule_subscription(&self, id: &str) -> Result<RuleSubscription> {
+        let sub = {
+            let cfg = self.config.read();
+            cfg.rule_subscriptions
+                .iter()
+                .find(|s| s.id == id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("rule subscription `{id}` not found"))?
+        };
+        let fetch_res = crate::admin::fetch_url_text(&sub.url, 4 * 1024 * 1024).await;
+        let now_str = Utc::now().to_rfc3339();
+        match fetch_res {
+            Ok((status, _, body)) if (200..300).contains(&status) => {
+                let mut item_count = 0usize;
+                match sub.kind.as_str() {
+                    "ip_group" => {
+                        let cidrs: Vec<String> = body
+                            .lines()
+                            .map(|l| l.split('#').next().unwrap_or("").trim())
+                            .filter(|l| {
+                                !l.is_empty()
+                                    && (l.parse::<std::net::IpAddr>().is_ok()
+                                        || l.split_once('/')
+                                            .map(|(ip, p)| {
+                                                ip.parse::<std::net::IpAddr>().is_ok()
+                                                    && p.parse::<u8>().is_ok()
+                                            })
+                                            .unwrap_or(false))
+                            })
+                            .take(20_000)
+                            .map(|s| s.to_string())
+                            .collect();
+                        item_count = cidrs.len();
+                        self.upsert_ip_group(IpFeedGroup {
+                            id: format!("sub-{}", sub.id),
+                            name: format!("Sub: {}", sub.name),
+                            list_type: "deny".to_string(),
+                            source_url: Some(sub.url.clone()),
+                            enabled: true,
+                            updated_at: now_str.clone(),
+                            comment: format!("Synced from subscription {}", sub.name),
+                            cidrs,
+                        });
+                    }
+                    "ja4" => {
+                        for line in body.lines().take(2000) {
+                            let clean = line.split('#').next().unwrap_or("").trim();
+                            if clean.is_empty() {
+                                continue;
+                            }
+                            let (fp, label) = clean
+                                .split_once(',')
+                                .map(|(a, b)| (a.trim(), b.trim()))
+                                .unwrap_or((clean, sub.name.as_str()));
+                            if fp.len() >= 10 {
+                                self.upsert_ja4_entry(Ja4BlacklistEntry {
+                                    id: format!("sub-{}-{}", sub.id, item_count),
+                                    ja4: fp.to_string(),
+                                    label: label.to_string(),
+                                    action: "block".to_string(),
+                                    enabled: true,
+                                    created_at: now_str.clone(),
+                                });
+                                item_count += 1;
+                            }
+                        }
+                    }
+                    "web_rules" => {
+                        if let Ok(rules) = serde_json::from_str::<Vec<CustomRule>>(&body) {
+                            item_count = self.import_custom_rules(rules, false);
+                        } else {
+                            // Try TOML `{ custom_rules = [...] }`
+                            #[derive(serde::Deserialize)]
+                            struct TomlRules {
+                                #[serde(default)]
+                                custom_rules: Vec<CustomRule>,
+                            }
+                            if let Ok(parsed) = toml::from_str::<TomlRules>(&body) {
+                                item_count = self.import_custom_rules(parsed.custom_rules, false);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let updated = {
+                    let mut cfg = self.config.write();
+                    if let Some(s) = cfg.rule_subscriptions.iter_mut().find(|s| s.id == id) {
+                        s.last_sync_at = Some(now_str);
+                        s.last_error = None;
+                        s.item_count = item_count;
+                        s.clone()
+                    } else {
+                        sub
+                    }
+                };
+                let _ = self.persist_config();
+                Ok(updated)
+            }
+            Ok((status, _, _)) => {
+                let err_msg = format!("Remote subscription returned HTTP {status}");
+                {
+                    let mut cfg = self.config.write();
+                    if let Some(s) = cfg.rule_subscriptions.iter_mut().find(|s| s.id == id) {
+                        s.last_error = Some(err_msg.clone());
+                    }
+                }
+                let _ = self.persist_config();
+                Err(anyhow::anyhow!(err_msg))
+            }
+            Err(e) => {
+                let err_msg = format!("Subscription fetch failed: {e}");
+                {
+                    let mut cfg = self.config.write();
+                    if let Some(s) = cfg.rule_subscriptions.iter_mut().find(|s| s.id == id) {
+                        s.last_error = Some(err_msg.clone());
+                    }
+                }
+                let _ = self.persist_config();
+                Err(anyhow::anyhow!(err_msg))
+            }
+        }
     }
 
     pub fn toggle_custom_rule(&self, id: &str, enabled: bool) -> bool {
@@ -756,17 +1565,23 @@ impl NanoWafCore {
     }
 
     pub fn update_config<F: FnOnce(&mut AppConfig)>(&self, f: F) {
-        let prev_listen = self.config.read().server.proxy_listen.clone();
-        let next_listen = {
+        let (prev_listen, prev_ssl_protos) = {
+            let cfg = self.config.read();
+            (cfg.server.proxy_listen.clone(), cfg.server.ssl_protocols.clone())
+        };
+        let (next_listen, next_ssl_protos) = {
             let mut cfg = self.config.write();
             f(&mut cfg);
             self.telemetry
                 .set_audit_log_path(cfg.server.audit_log_path.as_ref().map(PathBuf::from));
-            cfg.server.proxy_listen.clone()
+            (cfg.server.proxy_listen.clone(), cfg.server.ssl_protocols.clone())
         };
         let _ = self.persist_config();
         if prev_listen != next_listen {
             self.notify_listeners_changed();
+        }
+        if prev_ssl_protos != next_ssl_protos {
+            self.notify_tls_config_changed();
         }
     }
 
@@ -934,9 +1749,9 @@ impl NanoWafCore {
             }
         }
 
-        // 0. Live runtime custom rules (API/config override)
+        // 0. Live runtime custom rules (API/config override, priority-ordered, Geo/ASN/JA4/IP-Group aware)
         let (custom_allow, custom_findings, mut forced_action) =
-            evaluate_custom_rules(req, &cfg.custom_rules);
+            evaluate_custom_rules(req, &cfg.custom_rules, &self.geo, &cfg.ip_groups);
         if custom_allow {
             let latency_us = start.elapsed().as_micros() as u64;
             let mut decision =
@@ -947,10 +1762,46 @@ impl NanoWafCore {
         }
 
         // 1-2. Single-pass L0 Protocol Checks + Surface Extraction & Recursive Canonicalization DAG
-        let check_protocol = cfg.policy_modules.protocol != ModuleMode::Disable;
+        let eff_modules = route
+            .policy_modules
+            .as_ref()
+            .unwrap_or(&cfg.policy_modules);
+        let check_protocol = eff_modules.protocol != ModuleMode::Disable;
         let (mut findings, extraction) =
             inspect_protocol_and_extract(req, &cfg.server, check_protocol);
         findings.extend(custom_findings);
+
+        // Optional CSRF Origin/Referer vs Host verification on cookie-bearing state-changing requests
+        if eff_modules.csrf != ModuleMode::Disable
+            && matches!(req.method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH")
+            && req.header("cookie").is_some()
+        {
+            let host_clean = req.header("host").map(strip_host_port).unwrap_or_default();
+            let src_hdr = req.header("origin").or_else(|| req.header("referer"));
+            if !host_clean.is_empty() {
+                if let Some(src) = src_hdr {
+                    if let Ok(src_uri) = src.parse::<http::Uri>() {
+                        if let Some(src_host) = src_uri.host() {
+                            if !src_host.eq_ignore_ascii_case(&host_clean) {
+                                findings.push(Finding {
+                                    layer: Layer::L1WebSemantic,
+                                    category: "csrf".into(),
+                                    rule_id: "L1-CSRF-ORIGIN-MISMATCH".into(),
+                                    severity: Severity::High,
+                                    score: 85,
+                                    location: "header.origin".into(),
+                                    matched_sample: truncate(src, 120),
+                                    explanation: format!(
+                                        "Cross-site state-changing request origin `{src_host}` does not match target host `{host_clean}`"
+                                    ),
+                                    token_trace: Some(format!("origin={src_host} host={host_clean}")),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // 2.1 Stateless Canary Token cross-IP correlation -> immediately escalate into Silent Sinkhole!
         let mut scanner_or_suspect =
@@ -1189,14 +2040,14 @@ impl NanoWafCore {
 
         // 4. L2 Stateful Anti-AI-Agent Engine & Quorum-Hardened 0-Day Parameter Profiler
         let mut eff_l2_cfg = cfg.l2_agent.clone();
-        if cfg.policy_modules.anti_ai_scanner == ModuleMode::Disable {
+        if eff_modules.anti_ai_scanner == ModuleMode::Disable {
             eff_l2_cfg.enabled = false;
         }
         let agent_input_findings: Vec<Finding> = findings
             .iter()
             .filter(|f| {
                 !matches!(
-                    module_mode_for_category(&f.category, &cfg.policy_modules),
+                    module_mode_for_category(&f.category, eff_modules),
                     ModuleMode::Disable | ModuleMode::Monitor
                 )
             })
@@ -1218,13 +2069,13 @@ impl NanoWafCore {
             scanner_or_suspect = true;
         }
         if forced_action.is_none()
-            && cfg.policy_modules.anti_ai_scanner != ModuleMode::Monitor
+            && eff_modules.anti_ai_scanner != ModuleMode::Monitor
         {
             forced_action = agent_eval.forced_action;
         }
 
         // Apply SafeLine-style 4-tier per-module Strict / Default / Monitor / Disable adjustments
-        let mut monitor_indices = apply_policy_module_modes(&mut findings, &cfg.policy_modules);
+        let mut monitor_indices = apply_policy_module_modes(&mut findings, eff_modules);
         if cfg.l2_agent.ai_crawler_action.eq_ignore_ascii_case("monitor") {
             for (idx, f) in findings.iter().enumerate() {
                 if f.rule_id == "L2-AI-CRAWLER" {
@@ -1423,6 +2274,141 @@ impl NanoWafCore {
         decision
     }
 
+    /// Evaluate response-phase custom rules (`phase == "response"` or matching `resp_header`, `full_resp_headers`, `resp_body`, `status_code`).
+    pub fn evaluate_response_custom_rules(
+        &self,
+        req: &RequestContext,
+        status_code: u16,
+        resp_headers: &http::HeaderMap,
+        resp_body: &[u8],
+    ) -> Option<(Action, Finding)> {
+        let cfg = self.config.read().clone();
+        let mut resp_rules: Vec<&CustomRule> = cfg
+            .custom_rules
+            .iter()
+            .filter(|r| r.enabled && r.is_response_phase())
+            .collect();
+        if resp_rules.is_empty() {
+            return None;
+        }
+        resp_rules.sort_by_key(|r| r.priority);
+
+        let full_resp_hdrs = {
+            let mut s = String::new();
+            for (k, v) in resp_headers {
+                s.push_str(k.as_str());
+                s.push_str(": ");
+                s.push_str(&String::from_utf8_lossy(v.as_bytes()));
+                s.push('\n');
+            }
+            s
+        };
+        let resp_body_str = String::from_utf8_lossy(resp_body);
+
+        for rule in resp_rules {
+            let (matched, sample) = if !rule.conditions.is_empty() {
+                let is_any = rule.match_mode.eq_ignore_ascii_case("any");
+                let mut all_ok = true;
+                let mut any_ok = false;
+                let mut last_sample = String::new();
+                for cond in &rule.conditions {
+                    let (ok, val) = eval_response_or_req_condition(
+                        req,
+                        status_code,
+                        resp_headers,
+                        &full_resp_hdrs,
+                        &resp_body_str,
+                        cond,
+                        &self.geo,
+                        &cfg.ip_groups,
+                    );
+                    if ok {
+                        any_ok = true;
+                        last_sample = val;
+                    } else {
+                        all_ok = false;
+                    }
+                }
+                (if is_any { any_ok } else { all_ok }, last_sample)
+            } else if !rule.pattern.is_empty() {
+                let cond = RuleCondition {
+                    key: rule.target.clone(),
+                    op: rule.match_type.clone(),
+                    value: rule.pattern.clone(),
+                    header_name: rule.header_name.clone(),
+                };
+                eval_response_or_req_condition(
+                    req,
+                    status_code,
+                    resp_headers,
+                    &full_resp_hdrs,
+                    &resp_body_str,
+                    &cond,
+                    &self.geo,
+                    &cfg.ip_groups,
+                )
+            } else {
+                (false, String::new())
+            };
+
+            if matched {
+                if rule.action.eq_ignore_ascii_case("allow") {
+                    return None;
+                }
+                let act = match rule.action.to_ascii_lowercase().as_str() {
+                    "monitor" => Action::Monitor,
+                    "deceive" => Action::Deceive,
+                    "challenge" => Action::Challenge,
+                    _ => Action::Block,
+                };
+                let finding = Finding {
+                    layer: Layer::L3ResponseGuard,
+                    category: "custom_response_rule".into(),
+                    rule_id: format!("CUSTOM-{}", rule.id),
+                    severity: Severity::High,
+                    score: rule.score.max(70),
+                    location: "custom.response".into(),
+                    matched_sample: truncate(&sample, 120),
+                    explanation: format!("Matched response-phase custom rule `{}`", rule.name),
+                    token_trace: Some(format!("status={status_code}")),
+                };
+                let g = self.geo.lookup(&req.client_ip);
+                self.telemetry.record(SecurityEvent {
+                    timestamp: Utc::now().to_rfc3339(),
+                    request_id: req.request_id.clone(),
+                    client_ip: req.client_ip.clone(),
+                    client_id: req.client_ip.clone(),
+                    method: req.method.clone(),
+                    path: req.path.clone(),
+                    route_name: req.route_name.clone(),
+                    action: act,
+                    status_code: if act == Action::Block { 403 } else { status_code },
+                    total_score: finding.score,
+                    agent_risk_score: 0,
+                    latency_us: 0,
+                    reason: format!("{}(custom_response_rule)", finding.rule_id),
+                    findings: vec![finding.clone()],
+                    host: req.header("host").unwrap_or("").to_string(),
+                    query: req.query.clone(),
+                    user_agent: req.header("user-agent").unwrap_or("").to_string(),
+                    referer: req.header("referer").unwrap_or("").to_string(),
+                    req_headers: req.headers.iter().take(40).cloned().collect(),
+                    req_body_preview: truncate(&req.body_str(), 4096),
+                    ja4: req.ja4.clone(),
+                    nanoscore: None,
+                    nanoscore_top: Vec::new(),
+                    country: g.country_code.or(g.country_name),
+                    province: g.province,
+                    city: g.city,
+                    asn: g.asn,
+                    asn_org: g.asn_org,
+                });
+                return Some((act, finding));
+            }
+        }
+        None
+    }
+
     /// L3 Response Guard: inspect upstream response header/body chunk for sensitive leaks or error oracles.
     pub fn inspect_upstream_response(
         &self,
@@ -1448,6 +2434,7 @@ impl NanoWafCore {
             } else {
                 Action::Monitor
             };
+            let g = self.geo.lookup(&req.client_ip);
             self.telemetry.record(SecurityEvent {
                 timestamp: Utc::now().to_rfc3339(),
                 request_id: req.request_id.clone(),
@@ -1472,6 +2459,11 @@ impl NanoWafCore {
                 ja4: req.ja4.clone(),
                 nanoscore: None,
                 nanoscore_top: Vec::new(),
+                country: g.country_code.or(g.country_name),
+                province: g.province,
+                city: g.city,
+                asn: g.asn,
+                asn_org: g.asn_org,
             });
         }
         res
@@ -1497,6 +2489,7 @@ impl NanoWafCore {
             explanation,
             token_trace: None,
         };
+        let g = self.geo.lookup(&req.client_ip);
         self.telemetry.record(SecurityEvent {
             timestamp: Utc::now().to_rfc3339(),
             request_id: req.request_id.clone(),
@@ -1521,6 +2514,11 @@ impl NanoWafCore {
             ja4: req.ja4.clone(),
             nanoscore: None,
             nanoscore_top: Vec::new(),
+            country: g.country_code.or(g.country_name),
+            province: g.province,
+            city: g.city,
+            asn: g.asn,
+            asn_org: g.asn_org,
         });
     }
 
@@ -1529,6 +2527,7 @@ impl NanoWafCore {
             Some(ns) => (Some(ns.global_score), ns.top_contributors.clone()),
             None => (None, Vec::new()),
         };
+        let g = self.geo.lookup(&req.client_ip);
         self.telemetry.record(SecurityEvent {
             timestamp: Utc::now().to_rfc3339(),
             request_id: d.request_id.clone(),
@@ -1553,6 +2552,11 @@ impl NanoWafCore {
             ja4: req.ja4.clone(),
             nanoscore: ns_score,
             nanoscore_top: ns_top,
+            country: g.country_code.or(g.country_name),
+            province: g.province,
+            city: g.city,
+            asn: g.asn,
+            asn_org: g.asn_org,
         });
     }
 }
@@ -1576,13 +2580,18 @@ fn module_mode_for_category(category: &str, pm: &PolicyModulesConfig) -> ModuleM
     match category {
         "sqli" => pm.sqli,
         "xss" => pm.xss,
-        "rce" | "command_injection" | "code_injection" => pm.rce,
-        "path_traversal" | "lfi" => pm.path_traversal,
+        "rce" | "command_injection" => pm.rce,
+        "code_injection" | "expression_injection" => pm.code_injection,
+        "path_traversal" => pm.path_traversal,
+        "lfi" | "file_include" => pm.file_include,
+        "file_upload" | "webshell" | "webshell_bypass" => pm.file_upload,
         "ssti" | "el_injection" | "log4shell" => pm.ssti,
         "ssrf" => pm.ssrf,
         "xxe" => pm.xxe,
         "deserialization" => pm.deserialization,
+        "dotnet_deser" => pm.dotnet_deser,
         "graphql_abuse" => pm.graphql,
+        "csrf" => pm.csrf,
         "http_smuggling"
         | "protocol_limit"
         | "protocol_anomaly"
@@ -1650,7 +2659,71 @@ fn summarize_findings(findings: &[Finding]) -> String {
     parts.join(", ")
 }
 
-fn eval_single_condition(req: &RequestContext, cond: &RuleCondition) -> (bool, String) {
+fn match_string_op(op: &str, target_text: &str, value: &str) -> bool {
+    match op {
+        "eq" | "exact" => target_text.eq_ignore_ascii_case(value),
+        "neq" => !target_text.eq_ignore_ascii_case(value),
+        "prefix" => target_text
+            .to_ascii_lowercase()
+            .starts_with(&value.to_ascii_lowercase()),
+        "contains" | "has" | "match" => target_text
+            .to_ascii_lowercase()
+            .contains(&value.to_ascii_lowercase()),
+        "not_contains" => !target_text
+            .to_ascii_lowercase()
+            .contains(&value.to_ascii_lowercase()),
+        "cidr" => ip_matches_any_cidr(target_text, std::slice::from_ref(&value.to_string())),
+        "regex" | "re" => Regex::new(value)
+            .map(|re| re.is_match(target_text))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn eval_single_condition(
+    req: &RequestContext,
+    cond: &RuleCondition,
+    geo: &GeoStore,
+    ip_groups: &[IpFeedGroup],
+) -> (bool, String) {
+    match cond.key.as_str() {
+        "geo" | "country" => {
+            let info = geo.lookup(&req.client_ip);
+            let sample = format!(
+                "{}/{}/{}",
+                info.country_code.as_deref().unwrap_or("-"),
+                info.province.as_deref().unwrap_or("-"),
+                info.city.as_deref().unwrap_or("-")
+            );
+            let hit = geo_matches(&info, &cond.value);
+            let negated = matches!(cond.op.as_str(), "neq" | "not_contains" | "geo_not_eq");
+            return (if negated { !hit } else { hit }, sample);
+        }
+        "asn" => {
+            let info = geo.lookup(&req.client_ip);
+            let sample = info
+                .asn
+                .map(|a| format!("AS{a} {}", info.asn_org.as_deref().unwrap_or("")))
+                .unwrap_or_else(|| "AS-".to_string());
+            let hit = asn_matches(&info, &cond.value);
+            let negated = matches!(cond.op.as_str(), "neq" | "not_contains" | "asn_not_eq");
+            return (if negated { !hit } else { hit }, sample);
+        }
+        "ip_group" => {
+            let in_grp = cond.value.split([',', ';']).any(|gid| {
+                let gclean = gid.trim();
+                ip_groups.iter().any(|g| {
+                    g.enabled
+                        && (g.id == gclean || g.name.eq_ignore_ascii_case(gclean))
+                        && ip_matches_any_cidr(&req.client_ip, &g.cidrs)
+                })
+            });
+            let negated = matches!(cond.op.as_str(), "neq" | "not_in_group" | "not_contains");
+            return (if negated { !in_grp } else { in_grp }, req.client_ip.clone());
+        }
+        _ => {}
+    }
+
     let body_cow = req.body_str();
     let host_clean = req.header("host").map(strip_host_port).unwrap_or_default();
     let target_text: String = match cond.key.as_str() {
@@ -1660,6 +2733,28 @@ fn eval_single_condition(req: &RequestContext, cond: &RuleCondition) -> (bool, S
         "query" => req.query.clone(),
         "method" => req.method.clone(),
         "user_agent" => req.header("user-agent").unwrap_or("").to_string(),
+        "referer" => req.header("referer").unwrap_or("").to_string(),
+        "ja4" => req.ja4.clone().unwrap_or_default(),
+        "cookie" => {
+            let raw_ck = req.header("cookie").unwrap_or("");
+            if let Some(ref cname) = cond.header_name {
+                if !cname.trim().is_empty() {
+                    crate::proxy::gates::extract_cookie(Some(raw_ck), cname.trim())
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    raw_ck.to_string()
+                }
+            } else {
+                raw_ck.to_string()
+            }
+        }
+        "full_req_headers" => req
+            .headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
         "body" => body_cow.into_owned(),
         "header" => cond
             .header_name
@@ -1670,42 +2765,71 @@ fn eval_single_condition(req: &RequestContext, cond: &RuleCondition) -> (bool, S
         _ => format!("{} {}", req.raw_uri, body_cow),
     };
 
-    let matched = match cond.op.as_str() {
-        "eq" | "exact" => target_text.eq_ignore_ascii_case(&cond.value),
-        "neq" => !target_text.eq_ignore_ascii_case(&cond.value),
-        "prefix" => target_text
-            .to_ascii_lowercase()
-            .starts_with(&cond.value.to_ascii_lowercase()),
-        "contains" | "has" | "match" => target_text
-            .to_ascii_lowercase()
-            .contains(&cond.value.to_ascii_lowercase()),
-        "cidr" => ip_matches_any_cidr(&target_text, std::slice::from_ref(&cond.value)),
-        "regex" | "re" => Regex::new(&cond.value)
-            .map(|re| re.is_match(&target_text))
-            .unwrap_or(false),
-        _ => false,
-    };
+    let matched = match_string_op(cond.op.as_str(), &target_text, &cond.value);
     (matched, target_text)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_response_or_req_condition(
+    req: &RequestContext,
+    status_code: u16,
+    resp_headers: &http::HeaderMap,
+    full_resp_hdrs: &str,
+    resp_body: &str,
+    cond: &RuleCondition,
+    geo: &GeoStore,
+    ip_groups: &[IpFeedGroup],
+) -> (bool, String) {
+    match cond.key.as_str() {
+        "status_code" => {
+            let sc = status_code.to_string();
+            (match_string_op(cond.op.as_str(), &sc, &cond.value), sc)
+        }
+        "resp_header" => {
+            let val = cond
+                .header_name
+                .as_deref()
+                .and_then(|name| resp_headers.get(name.trim().to_ascii_lowercase()))
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            (match_string_op(cond.op.as_str(), &val, &cond.value), val)
+        }
+        "full_resp_headers" => (
+            match_string_op(cond.op.as_str(), full_resp_hdrs, &cond.value),
+            truncate(full_resp_hdrs, 120),
+        ),
+        "resp_body" => (
+            match_string_op(cond.op.as_str(), resp_body, &cond.value),
+            truncate(resp_body, 120),
+        ),
+        _ => eval_single_condition(req, cond, geo, ip_groups),
+    }
 }
 
 fn evaluate_custom_rules(
     req: &RequestContext,
     rules: &[CustomRule],
+    geo: &GeoStore,
+    ip_groups: &[IpFeedGroup],
 ) -> (bool, Vec<Finding>, Option<Action>) {
     let mut findings = Vec::new();
     let mut forced_action: Option<Action> = None;
 
-    for rule in rules {
-        if !rule.enabled {
-            continue;
-        }
+    let mut ordered: Vec<&CustomRule> = rules
+        .iter()
+        .filter(|r| r.enabled && !r.is_response_phase())
+        .collect();
+    ordered.sort_by_key(|r| r.priority);
+
+    for rule in ordered {
         let (matched, sample, loc) = if !rule.conditions.is_empty() {
             let is_any = rule.match_mode.eq_ignore_ascii_case("any");
             let mut last_sample = String::new();
             let mut all_ok = true;
             let mut any_ok = false;
             for cond in &rule.conditions {
-                let (ok, val) = eval_single_condition(req, cond);
+                let (ok, val) = eval_single_condition(req, cond, geo, ip_groups);
                 if ok {
                     any_ok = true;
                     last_sample = val;
@@ -1725,7 +2849,7 @@ fn evaluate_custom_rules(
                 value: rule.pattern.clone(),
                 header_name: rule.header_name.clone(),
             };
-            let (ok, val) = eval_single_condition(req, &cond);
+            let (ok, val) = eval_single_condition(req, &cond, geo, ip_groups);
             (ok, val, format!("custom.{}", rule.target))
         };
 
@@ -1771,12 +2895,7 @@ fn normalize_route_upstreams(site: &mut RouteConfig) {
     if site.path_prefix.trim().is_empty() {
         site.path_prefix = "/".to_string();
     }
-    site.upstreams.retain(|u| !u.trim().is_empty());
-    if site.upstreams.is_empty() && !site.upstream.trim().is_empty() {
-        site.upstreams.push(site.upstream.trim().to_string());
-    } else if !site.upstreams.is_empty() {
-        site.upstream = site.upstreams[0].clone();
-    }
+    site.sync_upstreams();
 }
 
 fn generate_unique_site_id(existing: &[RouteConfig]) -> String {

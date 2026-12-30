@@ -2136,6 +2136,7 @@ console.log(runDemo(10));
             paths: Vec::new(),
             exclude_paths: vec!["/vendor/".into()],
             max_body_bytes: 2 * 1024 * 1024,
+            ..Default::default()
         },
         ..Default::default()
     }];
@@ -2283,6 +2284,594 @@ console.log(runDemo(10));
     assert!(!html_obf.contains("INLINE_SECRET_TOKEN"));
     assert!(!html_obf.contains("sha384-localhash"), "Same-origin SRI must be stripped");
     assert!(html_obf.contains("sha384-cdnhash"), "Third-party CDN SRI must be preserved");
+}
+
+#[tokio::test]
+async fn test_phase1_websocket_http2_hsts_redirect_compression_static_and_health_failover() {
+    use flate2::read::GzDecoder;
+    use nanowaf::config::{HealthCheckConfig, LoadBalanceStrategy, SiteType, UpstreamTarget};
+    use std::io::Read;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Raw HTTP/1.1 WebSocket echo upstream (handles 101 Switching Protocols + echoes raw bytes)
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = ws_listener.accept().await {
+            tokio::spawn(async move {
+                let mut hdr_buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut hdr_buf).await else {
+                    return;
+                };
+                let req_text = String::from_utf8_lossy(&hdr_buf[..n]);
+                if req_text.to_ascii_lowercase().contains("upgrade: websocket") {
+                    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+                    if sock.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut buf = [0u8; 1024];
+                    if let Ok(m) = sock.read(&mut buf).await {
+                        if m > 0 {
+                            let _ = sock.write_all(&buf[..m]).await;
+                        }
+                    }
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                        .await;
+                }
+            });
+        }
+    });
+
+    // 2. Primary upstream (health fails 500) + Backup upstream (healthy 200 + large compressible body)
+    let big_text = "NanoWAF Phase-1 Production Reverse Proxy Compression Payload! ".repeat(60);
+    let big_for_up = big_text.clone();
+
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    let primary_app = Router::new()
+        .route("/healthz", get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "DOWN") }))
+        .route("/which", get(|| async { "PRIMARY" }));
+    tokio::spawn(async move {
+        axum::serve(primary_listener, primary_app).await.unwrap();
+    });
+
+    let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_addr = backup_listener.local_addr().unwrap();
+    let backup_app = Router::new()
+        .route("/healthz", get(|| async { "HEALTHY" }))
+        .route("/which", get(|| async { "BACKUP" }))
+        .route("/.well-known/acme-challenge/tok123", get(|| async { "acme-key-auth-ok" }))
+        .route(
+            "/big",
+            get(move || {
+                let b = big_for_up.clone();
+                async move {
+                    (
+                        [(
+                            HeaderName::from_static("content-type"),
+                            HeaderValue::from_static("text/plain; charset=utf-8"),
+                        )],
+                        b,
+                    )
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(backup_listener, backup_app).await.unwrap();
+    });
+
+    // 3. Temp static files directory
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nanowaf_phase1_static_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(tmp_dir.join("index.html"), "<h1>NanoWAF Static OK</h1>").unwrap();
+    std::fs::write(tmp_dir.join("hello.txt"), "static-file-body").unwrap();
+
+    // 4. Temp self-signed cert for HTTPS / HTTP/2 ALPN + HSTS test
+    let cert_dir = std::env::temp_dir().join(format!(
+        "nanowaf_phase1_certs_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cert_cfg = nanowaf::proxy::sni::generate_self_signed_cert(
+        cert_dir.to_str().unwrap(),
+        "phase1-h2",
+        &["h2.example.com".into(), "localhost".into()],
+    )
+    .unwrap();
+
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+
+    let mut cfg = AppConfig::default();
+    cfg.server.proxy_listen = proxy_addr.clone();
+    cfg.server.mode = GuardMode::Block;
+    cfg.server.admin_no_auth = true;
+    cfg.certs = vec![cert_cfg.clone()];
+    cfg.routes = vec![
+        RouteConfig {
+            id: "site-ws".into(),
+            name: "WS Site".into(),
+            hosts: vec!["ws.example.com".into()],
+            upstream: format!("http://{ws_addr}"),
+            upstreams: vec![format!("http://{ws_addr}")],
+            websocket_enabled: true,
+            ..Default::default()
+        },
+        RouteConfig {
+            id: "site-ha".into(),
+            name: "HA & Compress Site".into(),
+            hosts: vec!["ha.example.com".into()],
+            lb_strategy: LoadBalanceStrategy::ActiveStandby,
+            upstream_targets: vec![
+                UpstreamTarget {
+                    url: format!("http://{primary_addr}"),
+                    weight: 1,
+                    backup: false,
+                    enabled: true,
+                },
+                UpstreamTarget {
+                    url: format!("http://{backup_addr}"),
+                    weight: 1,
+                    backup: true,
+                    enabled: true,
+                },
+            ],
+            health_check: HealthCheckConfig {
+                enabled: true,
+                path: "/healthz".into(),
+                interval_secs: 30,
+                timeout_secs: 3,
+                rise: 1,
+                fall: 1,
+                expected_statuses: vec![200],
+            },
+            gzip_enabled: true,
+            brotli_enabled: true,
+            compress_min_bytes: 256,
+            ..Default::default()
+        },
+        RouteConfig {
+            id: "site-h2".into(),
+            name: "H2 HTTPS Site".into(),
+            hosts: vec!["h2.example.com".into()],
+            upstream: format!("http://{backup_addr}"),
+            upstreams: vec![format!("http://{backup_addr}")],
+            cert_id: Some(cert_cfg.id.clone()),
+            force_https: true,
+            hsts_enabled: true,
+            hsts_max_age: 63072000,
+            hsts_include_subdomains: true,
+            http2_enabled: true,
+            ..Default::default()
+        },
+        RouteConfig {
+            id: "site-static".into(),
+            name: "Static Site".into(),
+            site_type: SiteType::Static,
+            hosts: vec!["static.example.com".into()],
+            static_root: tmp_dir.to_string_lossy().into_owned(),
+            spa_fallback: true,
+            ..Default::default()
+        },
+        RouteConfig {
+            id: "site-redir".into(),
+            name: "Redirect Site".into(),
+            site_type: SiteType::Redirect,
+            hosts: vec!["old.example.com".into()],
+            redirect_url: "https://new.example.com$request_uri".into(),
+            redirect_code: 301,
+            ..Default::default()
+        },
+    ];
+
+    let core = NanoWafCore::new(cfg);
+    let proxy_core = core.clone();
+    tokio::spawn(async move {
+        let _ = run_proxy_server(proxy_core).await;
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // A) WebSocket bidirectional tunnel works through NanoWAF
+    {
+        let mut ws_sock = TcpStream::connect(&proxy_addr).await.unwrap();
+        let req = "GET /chat HTTP/1.1\r\nHost: ws.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        ws_sock.write_all(req.as_bytes()).await.unwrap();
+        let mut resp_buf = [0u8; 512];
+        let n = ws_sock.read(&mut resp_buf).await.unwrap();
+        let head = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(head.contains("101 Switching Protocols"), "WS handshake failed: {head}");
+        ws_sock.write_all(b"PING_NANOWAF_WS").await.unwrap();
+        let mut echo = [0u8; 64];
+        let m = ws_sock.read(&mut echo).await.unwrap();
+        assert_eq!(&echo[..m], b"PING_NANOWAF_WS");
+    }
+
+    // A2) WAF still blocks SQLi inside a WebSocket upgrade request BEFORE tunnel opens!
+    {
+        let (st_ws_sqli, _, _) = send_http_full(
+            &proxy_addr,
+            "GET",
+            "/chat?room=1'%20OR%201=1--",
+            &[
+                ("host", "ws.example.com"),
+                ("upgrade", "websocket"),
+                ("connection", "Upgrade"),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ("sec-websocket-version", "13"),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(st_ws_sqli, 403, "Malicious WS upgrade must be blocked by WAF");
+    }
+
+    // B) Active Health Check detects primary 500 and fails over seamlessly to Backup!
+    {
+        let ha_route = core
+            .get_config()
+            .routes
+            .into_iter()
+            .find(|r| r.id == "site-ha")
+            .unwrap();
+        core.upstreams.probe_route_now(&ha_route).await;
+
+        let (st_ha, _, body_ha) = send_http_full(
+            &proxy_addr,
+            "GET",
+            "/which",
+            &[("host", "ha.example.com")],
+            "",
+        )
+        .await;
+        assert_eq!(st_ha, 200);
+        assert_eq!(String::from_utf8_lossy(&body_ha), "BACKUP");
+    }
+
+    // C) Brotli & Gzip response compression
+    {
+        let (st_br, hdrs_br, body_br) = send_http_full(
+            &proxy_addr,
+            "GET",
+            "/big",
+            &[
+                ("host", "ha.example.com"),
+                ("accept-encoding", "gzip, deflate, br"),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(st_br, 200);
+        assert!(
+            hdrs_br.iter().any(|(k, v)| k == "content-encoding" && v == "br"),
+            "Expected br content-encoding, got {hdrs_br:?}"
+        );
+        let mut decomp = Vec::new();
+        brotli::Decompressor::new(body_br.as_slice(), 4096)
+            .read_to_end(&mut decomp)
+            .unwrap();
+        assert_eq!(String::from_utf8(decomp).unwrap(), big_text);
+
+        let (st_gz, hdrs_gz, body_gz) = send_http_full(
+            &proxy_addr,
+            "GET",
+            "/big",
+            &[("host", "ha.example.com"), ("accept-encoding", "gzip")],
+            "",
+        )
+        .await;
+        assert_eq!(st_gz, 200);
+        assert!(
+            hdrs_gz
+                .iter()
+                .any(|(k, v)| k == "content-encoding" && v == "gzip"),
+            "Expected gzip content-encoding, got {hdrs_gz:?}"
+        );
+        let mut gz_out = String::new();
+        GzDecoder::new(body_gz.as_slice())
+            .read_to_string(&mut gz_out)
+            .unwrap();
+        assert_eq!(gz_out, big_text);
+    }
+
+    // D) Force HTTP -> HTTPS redirect (308), skipping ACME HTTP-01 challenge path
+    {
+        let (st_r, hdrs_r, _) = send_http_full(
+            &proxy_addr,
+            "GET",
+            "/dashboard?tab=1",
+            &[("host", "h2.example.com")],
+            "",
+        )
+        .await;
+        assert_eq!(st_r, 308);
+        let loc = hdrs_r
+            .iter()
+            .find(|(k, _)| k == "location")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert_eq!(loc, "https://h2.example.com/dashboard?tab=1");
+
+        let (st_acme, _, body_acme) = send_http_full(
+            &proxy_addr,
+            "GET",
+            "/.well-known/acme-challenge/tok123",
+            &[("host", "h2.example.com")],
+            "",
+        )
+        .await;
+        assert_eq!(st_acme, 200);
+        assert_eq!(String::from_utf8_lossy(&body_acme), "acme-key-auth-ok");
+    }
+
+    // E) Real HTTP/2 over TLS (ALPN `h2`) + HSTS header!
+    {
+        #[derive(Debug)]
+        struct NoVerify;
+        impl tokio_rustls::rustls::client::danger::ServerCertVerifier for NoVerify {
+            fn verify_server_cert(
+                &self,
+                _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+                _: &[tokio_rustls::rustls::pki_types::CertificateDer<'_>],
+                _: &tokio_rustls::rustls::pki_types::ServerName<'_>,
+                _: &[u8],
+                _: tokio_rustls::rustls::pki_types::UnixTime,
+            ) -> Result<tokio_rustls::rustls::client::danger::ServerCertVerified, tokio_rustls::rustls::Error> {
+                Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _: &[u8],
+                _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+                _: &tokio_rustls::rustls::DigitallySignedStruct,
+            ) -> Result<tokio_rustls::rustls::client::danger::HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+                Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _: &[u8],
+                _: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+                _: &tokio_rustls::rustls::DigitallySignedStruct,
+            ) -> Result<tokio_rustls::rustls::client::danger::HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+                Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            #[allow(deprecated)]
+            fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
+                tokio_rustls::rustls::crypto::ring::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        #[allow(deprecated)]
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        #[allow(deprecated)]
+        let mut client_tls = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls));
+
+        let tcp = TcpStream::connect(&proxy_addr).await.unwrap();
+        let sni = tokio_rustls::rustls::pki_types::ServerName::try_from("h2.example.com".to_string()).unwrap();
+        let tls_stream = connector.connect(sni, tcp).await.unwrap();
+        assert_eq!(
+            tls_stream.get_ref().1.alpn_protocol(),
+            Some(b"h2".as_slice()),
+            "NanoWAF TLS acceptor must negotiate HTTP/2 ALPN"
+        );
+        let (mut h2_sender, h2_conn) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            TokioIo::new(tls_stream),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = h2_conn.await;
+        });
+        let h2_req = Request::builder()
+            .method("GET")
+            .uri("https://h2.example.com/which")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let h2_resp = h2_sender.send_request(h2_req).await.unwrap();
+        assert_eq!(h2_resp.status(), StatusCode::OK);
+        assert_eq!(h2_resp.version(), hyper::Version::HTTP_2);
+        let hsts = h2_resp
+            .headers()
+            .get("strict-transport-security")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(hsts, "max-age=63072000; includeSubDomains");
+        let h2_body = h2_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&h2_body[..], b"BACKUP");
+    }
+
+    // F) Static Site hosting + SPA fallback + traversal rejection
+    {
+        let (st_idx, _, body_idx) = send_http_full(
+            &proxy_addr,
+            "GET",
+            "/",
+            &[("host", "static.example.com")],
+            "",
+        )
+        .await;
+        assert_eq!(st_idx, 200);
+        assert_eq!(String::from_utf8_lossy(&body_idx), "<h1>NanoWAF Static OK</h1>");
+
+        let (st_spa, _, body_spa) = send_http_full(
+            &proxy_addr,
+            "GET",
+            "/dashboard/analytics",
+            &[("host", "static.example.com")],
+            "",
+        )
+        .await;
+        assert_eq!(st_spa, 200);
+        assert_eq!(String::from_utf8_lossy(&body_spa), "<h1>NanoWAF Static OK</h1>");
+
+        let (st_trav, _, _) = send_http_full(
+            &proxy_addr,
+            "GET",
+            "/../../etc/passwd",
+            &[("host", "static.example.com")],
+            "",
+        )
+        .await;
+        assert_eq!(st_trav, 403);
+    }
+
+    // G) Redirect Site with `$request_uri` substitution
+    {
+        let (st_rd, hdrs_rd, _) = send_http_full(
+            &proxy_addr,
+            "GET",
+            "/docs/start?lang=zh",
+            &[("host", "old.example.com")],
+            "",
+        )
+        .await;
+        assert_eq!(st_rd, 301);
+        let loc = hdrs_rd
+            .iter()
+            .find(|(k, _)| k == "location")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert_eq!(loc, "https://new.example.com/docs/start?lang=zh");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::remove_dir_all(&cert_dir);
+}
+
+#[tokio::test]
+async fn test_phase1_proxy_protocol_and_l4_stream_forwarding() {
+    use nanowaf::config::StreamRouteConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Upstream HTTP server for PROXY Protocol test
+    let up_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_http_addr = up_http.local_addr().unwrap();
+    let app = Router::new().route("/ping", get(|| async { "PONG_PP" }));
+    tokio::spawn(async move {
+        axum::serve(up_http, app).await.unwrap();
+    });
+
+    // 2. Upstream TCP echo server for L4 Stream test
+    let up_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_tcp_addr = up_tcp.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = up_tcp.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = s.read(&mut buf).await {
+                    if n > 0 {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let p_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_http_addr = p_http.local_addr().unwrap().to_string();
+    drop(p_http);
+
+    let p_stream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stream_port = p_stream.local_addr().unwrap().port();
+    let stream_addr = p_stream.local_addr().unwrap().to_string();
+    drop(p_stream);
+
+    let mut cfg = AppConfig::default();
+    cfg.server.proxy_listen = proxy_http_addr.clone();
+    cfg.server.proxy_protocol_enabled = true;
+    cfg.server.mode = GuardMode::Block;
+    cfg.server.ip_denylist = vec!["198.51.100.0/24".into()];
+    cfg.routes = vec![RouteConfig {
+        id: "pp-site".into(),
+        name: "PROXY Proto Site".into(),
+        upstream: format!("http://{up_http_addr}"),
+        upstreams: vec![format!("http://{up_http_addr}")],
+        proxy_protocol: true,
+        ..Default::default()
+    }];
+    cfg.stream_routes = vec![StreamRouteConfig {
+        id: "tcp-echo".into(),
+        name: "TCP Echo".into(),
+        enabled: true,
+        listen_port: stream_port,
+        upstreams: vec![up_tcp_addr.to_string()],
+        proxy_protocol: true,
+        ..Default::default()
+    }];
+
+    let core = NanoWafCore::new(cfg);
+    let proxy_core = core.clone();
+    tokio::spawn(async move {
+        let _ = run_proxy_server(proxy_core).await;
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // A) PROXY Protocol v1: denylisted real IP `198.51.100.77` is blocked 403!
+    {
+        let mut s = TcpStream::connect(&proxy_http_addr).await.unwrap();
+        s.write_all(
+            b"PROXY TCP4 198.51.100.77 10.0.0.1 55555 80\r\nGET /ping HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        let resp = String::from_utf8_lossy(&out);
+        assert!(resp.contains("403 Forbidden"), "Expected 403 for PROXY denylisted IP, got: {resp}");
+    }
+
+    // B) PROXY Protocol v1: clean real IP `203.0.113.5` passes 200!
+    {
+        let mut s = TcpStream::connect(&proxy_http_addr).await.unwrap();
+        s.write_all(
+            b"PROXY TCP4 203.0.113.5 10.0.0.1 55556 80\r\nGET /ping HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        let resp = String::from_utf8_lossy(&out);
+        assert!(resp.contains("200 OK") && resp.contains("PONG_PP"), "Unexpected resp: {resp}");
+    }
+
+    // C) L4 TCP Stream forwarding: clean IP echoes bytes end-to-end
+    {
+        let mut s = TcpStream::connect(&stream_addr).await.unwrap();
+        s.write_all(b"PROXY TCP4 203.0.113.9 10.0.0.1 50001 9000\r\nHELLO_L4_STREAM")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"HELLO_L4_STREAM");
+    }
+
+    // D) L4 TCP Stream forwarding: denylisted IP is dropped immediately at TCP edge (0 bytes returned)
+    {
+        let mut s = TcpStream::connect(&stream_addr).await.unwrap();
+        s.write_all(b"PROXY TCP4 198.51.100.88 10.0.0.1 50002 9000\r\nSHOULD_DROP")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(n, 0, "Denylisted IP on L4 stream must be dropped immediately");
+    }
 }
 
 #[tokio::test]
@@ -2446,6 +3035,7 @@ async fn test_e2e_anti_ai_hardening_evasion_crawlers_telemetry_and_monitor_mode(
     assert_eq!(st_esc, 429, "Header/UA rotation on same IP must NOT escape quarantine");
 
     // 2. Known AI crawler (GPTBot) obeys `ai_crawler_action`:
+    // (a) default "deceive" -> realistic orders sinkhole without hitting upstream!
     let hits_before_ai = upstream_hits.load(Ordering::Relaxed);
     let (st_gpt_dec, _, body_gpt_dec) = send_http_full(
         &proxy_addr,
@@ -2467,6 +3057,7 @@ async fn test_e2e_anti_ai_hardening_evasion_crawlers_telemetry_and_monitor_mode(
     );
     assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_before_ai);
 
+    // (b) "block" -> 403
     core.config.write().l2_agent.ai_crawler_action = "block".into();
     let (st_gpt_blk, _, _) = send_http(
         &proxy_addr,
@@ -2482,6 +3073,7 @@ async fn test_e2e_anti_ai_hardening_evasion_crawlers_telemetry_and_monitor_mode(
     .await;
     assert_eq!(st_gpt_blk, 403);
 
+    // (c) "monitor" -> clean ClaudeBot reaches upstream 200, BUT SQLi from ClaudeBot is STILL blocked!
     core.config.write().l2_agent.ai_crawler_action = "monitor".into();
     let (st_gpt_mon, body_gpt_mon, _) = send_http(
         &proxy_addr,
@@ -2564,6 +3156,7 @@ async fn test_e2e_anti_ai_hardening_evasion_crawlers_telemetry_and_monitor_mode(
         sol += 1;
     }
 
+    // (a) Missing telemetry when require_browser_telemetry=true -> rejected 403
     let (st_no_tel, _, body_no_tel) = send_http_full(
         &proxy_addr,
         "POST",
@@ -2585,6 +3178,7 @@ async fn test_e2e_anti_ai_hardening_evasion_crawlers_telemetry_and_monitor_mode(
     assert_eq!(st_no_tel, 403);
     assert!(String::from_utf8_lossy(&body_no_tel).contains("missing_browser_telemetry"));
 
+    // (b) Headless Playwright telemetry (webdriver=true) -> rejected 403 browser_automation_detected
     let (st_bot_tel, _, body_bot_tel) = send_http_full(
         &proxy_addr,
         "POST",
@@ -2612,6 +3206,7 @@ async fn test_e2e_anti_ai_hardening_evasion_crawlers_telemetry_and_monitor_mode(
     assert_eq!(st_bot_tel, 403);
     assert!(String::from_utf8_lossy(&body_bot_tel).contains("browser_automation_detected"));
 
+    // (c) Real human telemetry -> passes 200 and issues cookie!
     let (st_hum_tel, hdrs_hum_tel, _) = send_http_full(
         &proxy_addr,
         "POST",
@@ -2647,4 +3242,475 @@ async fn test_e2e_anti_ai_hardening_evasion_crawlers_telemetry_and_monitor_mode(
     assert_eq!(st_hum_tel, 200);
     let cap_cookie = extract_set_cookie_pair(&hdrs_hum_tel, CAPTCHA_COOKIE_NAME);
     assert!(!cap_cookie.is_empty());
+
+    // (d) Replaying the already-redeemed challenge ticket is rejected with `ticket_replayed`
+    let (st_replay, _, body_replay) = send_http_full(
+        &proxy_addr,
+        "POST",
+        CHALLENGE_VERIFY_PATH,
+        &[
+            ("host", "cap.example.test"),
+            ("content-type", "application/json"),
+            ("user-agent", cap_ua),
+            ("x-forwarded-for", "203.0.113.20"),
+        ],
+        &serde_json::json!({
+            "ticket": ticket,
+            "solution": sol.to_string(),
+            "redirect": "/protected",
+            "telemetry": {
+                "webdriver": false,
+                "trusted_click": true,
+                "pointer_events": 12,
+                "click_coords_nonzero": true,
+                "dwell_ms": 720
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st_replay, 403);
+    assert!(String::from_utf8_lossy(&body_replay).contains("ticket_replayed"));
+}
+
+#[tokio::test]
+async fn test_phases_2_to_6_complete_safeline_replacement_e2e() {
+    use axum::routing::get;
+    use axum::Router;
+    use nanowaf::admin::rbac::totp_code_for_time;
+    use nanowaf::admin::run_admin_server;
+    use nanowaf::config::{
+        CcAction, CcRule, CustomRule, GuardMode, RouteConfig, RuleCondition, SiteDynamicConfig,
+        SiteTamperConfig, TamperBaseline,
+    };
+    use nanowaf::geo::GeoInfo;
+    use nanowaf::proxy::vip::sha256_hex;
+
+    // 1. Start mock upstream returning 200 HTML, 404 errors, and leaked response body
+    let upstream_app = Router::new()
+        .route(
+            "/index.html",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<html><body><h1>Clean Page</h1></body></html>",
+                )
+            }),
+        )
+        .route(
+            "/secret-leak",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                    "INTERNAL_SECRET_CANARY_TOKEN_9988",
+                )
+            }),
+        )
+        .route(
+            "/missing",
+            get(|| async { (axum::http::StatusCode::NOT_FOUND, "not found") }),
+        );
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(up_listener, upstream_app).await.unwrap();
+    });
+
+    let proxy_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let admin_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let proxy_addr = format!("127.0.0.1:{proxy_port}");
+    let admin_addr = format!("127.0.0.1:{admin_port}");
+
+    let mut cfg = AppConfig::default();
+    cfg.server.proxy_listen = proxy_addr.clone();
+    cfg.server.admin_listen = admin_addr.clone();
+    cfg.server.mode = GuardMode::Block;
+    cfg.server.admin_no_auth = false;
+    cfg.server.admin_password_hash = Some(nanowaf::config::hash_password("master-pass-123"));
+    cfg.l2_agent.enabled = false;
+    cfg.cluster.role = "master".to_string();
+    cfg.cluster.pairing_token = "cluster-e2e-secret-token".to_string();
+
+    let clean_html = "<html><body><h1>Expected Baseline</h1></body></html>";
+    let mut route = RouteConfig::default();
+    route.id = "site-e2e".into();
+    route.name = "site-e2e".into();
+    route.hosts = vec!["e2e.local".into()];
+    route.upstream = format!("http://{up_addr}");
+    route.upstreams = vec![format!("http://{up_addr}")];
+    route.force_https = false;
+    route.dynamic_protect = SiteDynamicConfig {
+        enabled: false,
+        watermark_enabled: true,
+        watermark_text: "CONFIDENTIAL {{site}} {{client_ip}}".into(),
+        ..SiteDynamicConfig::default()
+    };
+    route.tamper = SiteTamperConfig {
+        enabled: true,
+        auto_restore: false,
+        alert_only: true,
+        check_interval_secs: 0,
+        paths: vec!["/index.html".into()],
+        baselines: vec![TamperBaseline {
+            path: "/index.html".into(),
+            sha256: sha256_hex(clean_html.as_bytes()),
+            content_type: "text/html; charset=utf-8".into(),
+            snapshot_body: clean_html.into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }],
+    };
+    cfg.routes = vec![route];
+
+    // Phase 4 rules: GeoIP block for "KP", Response-body block for secret canary, Session-cookie CC & Error-rate 404 CC
+    cfg.custom_rules = vec![
+        CustomRule {
+            id: "r-geo".into(),
+            name: "Block Geo KP".into(),
+            priority: 10,
+            conditions: vec![RuleCondition {
+                key: "geo".into(),
+                op: "eq".into(),
+                value: "KP".into(),
+                header_name: None,
+            }],
+            action: "block".into(),
+            ..CustomRule::default()
+        },
+        CustomRule {
+            id: "r-resp-leak".into(),
+            name: "Block Secret Response".into(),
+            priority: 20,
+            phase: "response".into(),
+            conditions: vec![RuleCondition {
+                key: "resp_body".into(),
+                op: "contains".into(),
+                value: "INTERNAL_SECRET_CANARY_TOKEN_9988".into(),
+                header_name: None,
+            }],
+            action: "block".into(),
+            ..CustomRule::default()
+        },
+    ];
+    cfg.cc_rules = vec![CcRule {
+        id: "cc-404-e2e".into(),
+        name: "404 Burst".into(),
+        path_prefix: "/missing".into(),
+        rule_type: "error_rate".into(),
+        error_status_codes: vec![404],
+        block_scope: "matched_url".into(),
+        window_secs: 60,
+        max_requests: 2,
+        action: CcAction::Block,
+        ban_secs: 120,
+        ..CcRule::default()
+    }];
+
+    let core = NanoWafCore::new(cfg);
+    // Register GeoIP override for 198.51.100.77 -> KP / AS64512
+    core.geo.add_override(
+        "198.51.100.77/32".into(),
+        GeoInfo {
+            country_code: Some("KP".into()),
+            country_name: Some("DemoGeo".into()),
+            asn: Some(64512),
+            asn_org: Some("DemoASN".into()),
+            ..GeoInfo::default()
+        },
+    );
+    // Register ACME HTTP-01 edge validation token (Phase 3)
+    core.acme_challenges
+        .insert("tok-e2e-xyz".into(), "tok-e2e-xyz.thumbprint-ok".into());
+
+    let p_core = core.clone();
+    tokio::spawn(async move {
+        let _ = run_proxy_server(p_core).await;
+    });
+    let a_core = core.clone();
+    tokio::spawn(async move {
+        let _ = run_admin_server(a_core).await;
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // --- Phase 3 E2E: ACME HTTP-01 edge responder ---
+    let (st_acme, _, body_acme) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/.well-known/acme-challenge/tok-e2e-xyz",
+        &[("host", "e2e.local")],
+        "",
+    )
+    .await;
+    assert_eq!(st_acme, 200);
+    assert_eq!(String::from_utf8_lossy(&body_acme), "tok-e2e-xyz.thumbprint-ok");
+
+    // --- Phase 4 E2E: GeoIP custom rule block ---
+    let (st_geo, _, body_geo) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/index.html",
+        &[("host", "e2e.local"), ("x-forwarded-for", "198.51.100.77")],
+        "",
+    )
+    .await;
+    assert_eq!(st_geo, 403);
+    assert!(String::from_utf8_lossy(&body_geo).contains("CUSTOM-r-geo"));
+
+    // --- Phase 4 E2E: Response-body custom rule block ---
+    let (st_resp_blk, _, body_resp_blk) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/secret-leak",
+        &[("host", "e2e.local"), ("x-forwarded-for", "198.51.100.10")],
+        "",
+    )
+    .await;
+    assert_eq!(st_resp_blk, 403);
+    assert!(String::from_utf8_lossy(&body_resp_blk).contains("CUSTOM-r-resp-leak"));
+
+    // --- Phase 4 E2E: Error-rate 404 CC limiting ---
+    for _ in 0..3 {
+        let (st_m, _, _) = send_http_full(
+            &proxy_addr,
+            "GET",
+            "/missing",
+            &[("host", "e2e.local"), ("x-forwarded-for", "198.51.100.88")],
+            "",
+        )
+        .await;
+        assert_eq!(st_m, 404);
+    }
+    let (st_m_banned, _, body_m_banned) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/missing",
+        &[("host", "e2e.local"), ("x-forwarded-for", "198.51.100.88")],
+        "",
+    )
+    .await;
+    assert_eq!(st_m_banned, 429);
+    assert!(String::from_utf8_lossy(&body_m_banned).contains("GATE-CC-BLOCK"));
+
+    // --- Phase 5 E2E: Dynamic SVG watermark + Tamper passive observation ---
+    let (st_wm, _, body_wm) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/index.html",
+        &[("host", "e2e.local"), ("x-forwarded-for", "198.51.100.11")],
+        "",
+    )
+    .await;
+    assert_eq!(st_wm, 200);
+    let html_wm = String::from_utf8_lossy(&body_wm);
+    assert!(html_wm.contains("data:image/svg+xml;base64,"), "Expected dynamic SVG watermark in HTML");
+
+    // --- Phase 6 & 2 Admin API E2E: Login as super_admin, RBAC read_only 403, TOTP 2FA, Tamper Diff, Replay, AI Analyze, MCP, Open Detect, Cluster Sync ---
+    let (st_login, hdrs_login, _) = send_http_full(
+        &admin_addr,
+        "POST",
+        "/api/auth/login",
+        &[("content-type", "application/json")],
+        r#"{"username":"admin","password":"master-pass-123"}"#,
+    )
+    .await;
+    assert_eq!(st_login, 200);
+    let admin_ck = extract_set_cookie_pair(&hdrs_login, "nanowaf_admin");
+
+    // Create a read_only RBAC user + enable TOTP 2FA on them
+    let (st_cu, _, body_cu) = send_http_full(
+        &admin_addr,
+        "POST",
+        "/api/console/users",
+        &[("content-type", "application/json"), ("cookie", &admin_ck)],
+        r#"{"username":"viewer","password":"viewer-pass-123","role":"read_only"}"#,
+    )
+    .await;
+    assert_eq!(st_cu, 201);
+    let viewer_id = serde_json::from_slice::<serde_json::Value>(&body_cu).unwrap()["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st_ts, _, body_ts) = send_http_full(
+        &admin_addr,
+        "POST",
+        &format!("/api/console/users/{viewer_id}/totp/setup"),
+        &[("cookie", &admin_ck)],
+        "",
+    )
+    .await;
+    assert_eq!(st_ts, 200);
+    let totp_secret = serde_json::from_slice::<serde_json::Value>(&body_ts).unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let now_u = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let totp_code = totp_code_for_time(&totp_secret, now_u).unwrap();
+    let (st_tv, _, _) = send_http_full(
+        &admin_addr,
+        "POST",
+        &format!("/api/console/users/{viewer_id}/totp/verify"),
+        &[("content-type", "application/json"), ("cookie", &admin_ck)],
+        &serde_json::json!({ "code": totp_code }).to_string(),
+    )
+    .await;
+    assert_eq!(st_tv, 200);
+
+    // Viewer login without TOTP fails 401 require_totp; with TOTP succeeds!
+    let (st_v_nototp, _, body_v_nototp) = send_http_full(
+        &admin_addr,
+        "POST",
+        "/api/auth/login",
+        &[("content-type", "application/json")],
+        r#"{"username":"viewer","password":"viewer-pass-123"}"#,
+    )
+    .await;
+    assert_eq!(st_v_nototp, 401);
+    assert!(String::from_utf8_lossy(&body_v_nototp).contains("require_totp"));
+
+    let (st_v_ok, hdrs_v_ok, _) = send_http_full(
+        &admin_addr,
+        "POST",
+        "/api/auth/login",
+        &[("content-type", "application/json")],
+        &serde_json::json!({
+            "username": "viewer",
+            "password": "viewer-pass-123",
+            "totp_code": totp_code
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st_v_ok, 200);
+    let viewer_ck = extract_set_cookie_pair(&hdrs_v_ok, "nanowaf_admin");
+
+    // RBAC check: read_only can GET /api/sites (200) but POST /api/rules is denied (403)!
+    let (st_v_get, _, _) = send_http_full(&admin_addr, "GET", "/api/sites", &[("cookie", &viewer_ck)], "").await;
+    assert_eq!(st_v_get, 200);
+    let (st_v_mut, _, _) = send_http_full(
+        &admin_addr,
+        "POST",
+        "/api/rules",
+        &[("content-type", "application/json"), ("cookie", &viewer_ck)],
+        r#"{"name":"forbidden","pattern":"/x","action":"block"}"#,
+    )
+    .await;
+    assert_eq!(st_v_mut, 403);
+
+    // Phase 5 E2E: Tamper diff returns tampered=true with line diff
+    let (st_td, _, body_td) = send_http_full(
+        &admin_addr,
+        "GET",
+        "/api/sites/site-e2e/tamper/diff?path=/index.html",
+        &[("cookie", &admin_ck)],
+        "",
+    )
+    .await;
+    assert_eq!(st_td, 200);
+    let td_json: serde_json::Value = serde_json::from_slice(&body_td).unwrap();
+    assert_eq!(td_json["tampered"], true);
+    assert!(!td_json["diff"].as_array().unwrap().is_empty());
+
+    // Phase 2 + 5 + 6 E2E: Flush SQLite, verify CSV export, Audit logs, Access logs, Replay & AI analysis
+    core.storage.flush();
+    let (st_csv, _, body_csv) = send_http_full(
+        &admin_addr,
+        "GET",
+        "/api/events/export?format=csv",
+        &[("cookie", &admin_ck)],
+        "",
+    )
+    .await;
+    assert_eq!(st_csv, 200);
+    assert!(String::from_utf8_lossy(&body_csv).contains("timestamp,request_id,client_ip,country,asn"));
+
+    let (st_aud, _, body_aud) = send_http_full(
+        &admin_addr,
+        "GET",
+        "/api/logs/audit",
+        &[("cookie", &admin_ck)],
+        "",
+    )
+    .await;
+    assert_eq!(st_aud, 200);
+    assert!(serde_json::from_slice::<serde_json::Value>(&body_aud).unwrap()["total"].as_u64().unwrap() >= 1);
+
+    let (st_ev, _, body_ev) = send_http_full(&admin_addr, "GET", "/api/events?page=1&page_size=5", &[("cookie", &admin_ck)], "").await;
+    assert_eq!(st_ev, 200);
+    let first_ev_id = serde_json::from_slice::<serde_json::Value>(&body_ev).unwrap()["items"][0]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st_rep, _, body_rep) = send_http_full(
+        &admin_addr,
+        "POST",
+        &format!("/api/events/{first_ev_id}/replay"),
+        &[("cookie", &admin_ck)],
+        "",
+    )
+    .await;
+    assert_eq!(st_rep, 200);
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&body_rep).unwrap()["ok"], true);
+
+    let (st_ai, _, body_ai) = send_http_full(
+        &admin_addr,
+        "POST",
+        &format!("/api/events/{first_ev_id}/ai-analyze"),
+        &[("cookie", &admin_ck)],
+        "",
+    )
+    .await;
+    assert_eq!(st_ai, 200);
+    assert!(!serde_json::from_slice::<serde_json::Value>(&body_ai).unwrap()["analysis"]["summary"].as_str().unwrap().is_empty());
+
+    // Phase 6 E2E: Open Bypass Detection API + HTTP MCP JSON-RPC + Live Master->Slave Cluster Sync!
+    let (st_open, _, body_open) = send_http_full(
+        &admin_addr,
+        "POST",
+        "/api/open/detect",
+        &[("content-type", "application/json"), ("cookie", &admin_ck)],
+        r#"{"method":"GET","path":"/search","query":"q=1' UNION SELECT 1,2--","client_ip":"198.51.100.2"}"#,
+    )
+    .await;
+    assert_eq!(st_open, 200);
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&body_open).unwrap()["allow"], false);
+
+    let (st_mcp, _, body_mcp) = send_http_full(
+        &admin_addr,
+        "POST",
+        "/api/mcp",
+        &[("content-type", "application/json"), ("cookie", &admin_ck)],
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#,
+    )
+    .await;
+    assert_eq!(st_mcp, 200);
+    assert!(serde_json::from_slice::<serde_json::Value>(&body_mcp).unwrap()["result"]["tools"].as_array().unwrap().len() >= 6);
+
+    // Live Slave node pulls HMAC-signed snapshot directly from running Master HTTP server!
+    let mut slave_cfg = AppConfig::default();
+    slave_cfg.cluster.role = "slave".to_string();
+    slave_cfg.cluster.node_name = "slave-e2e-1".to_string();
+    slave_cfg.cluster.master_url = format!("http://{admin_addr}");
+    slave_cfg.cluster.pairing_token = "cluster-e2e-secret-token".to_string();
+    let slave_core = NanoWafCore::new(slave_cfg);
+    let applied = nanowaf::cluster::pull_once_from_master(&slave_core)
+        .await
+        .expect("slave cluster sync should succeed");
+    assert!(applied);
+    assert!(slave_core
+        .get_config()
+        .custom_rules
+        .iter()
+        .any(|r| r.id == "r-geo"));
+    assert_eq!(core.cluster.list_slaves().len(), 1);
+    assert_eq!(core.cluster.list_slaves()[0].node_name, "slave-e2e-1");
 }

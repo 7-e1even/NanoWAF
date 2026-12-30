@@ -15,6 +15,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -59,6 +60,11 @@ impl AlertDispatcher {
             "tamper" => cfg.on_tamper,
             "cc_ban" => cfg.on_cc_ban,
             "honeypot" => cfg.on_honeypot,
+            "bot" => cfg.on_bot,
+            "auth" => cfg.on_auth,
+            "waiting_room" => cfg.on_waiting_room,
+            "report" => cfg.on_report,
+            "system" => cfg.on_system,
             _ => cfg.on_high_attack,
         };
         if !allowed {
@@ -79,8 +85,19 @@ impl AlertDispatcher {
         }
         self.cooldowns.insert(key, now);
 
-        let channels: Vec<AlertChannel> =
-            cfg.channels.into_iter().filter(|c| c.enabled).collect();
+        let channels: Vec<AlertChannel> = cfg
+            .channels
+            .into_iter()
+            .filter(|c| {
+                c.enabled
+                    && (c.site_ids.is_empty()
+                        || c.site_ids.iter().any(|s| s.eq_ignore_ascii_case(&msg.site)))
+                    && (c.categories.is_empty()
+                        || c.categories
+                            .iter()
+                            .any(|cat| cat.eq_ignore_ascii_case(&msg.category)))
+            })
+            .collect();
         tokio::spawn(async move {
             for ch in channels {
                 if let Err(e) = deliver_to_channel(&ch, &msg).await {
@@ -113,6 +130,34 @@ pub async fn deliver_to_channel(ch: &AlertChannel, msg: &AlertMessage) -> Result
     }
     match ch.kind.to_ascii_lowercase().as_str() {
         "syslog" => send_syslog_udp(endpoint, msg).await,
+        "email" | "smtp" => send_smtp_email(ch, msg).await,
+        "telegram" => {
+            let chat_id = ch.telegram_chat_id.trim();
+            if chat_id.is_empty() {
+                return Err(anyhow!("Telegram chat_id is required"));
+            }
+            let url = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+                endpoint.to_string()
+            } else {
+                format!("https://api.telegram.org/bot{endpoint}/sendMessage")
+            };
+            let text = format!(
+                "*[NanoWAF] {}*\n• Severity: `{}`\n• Site: `{}`\n• IP: `{}`\n• Path: `{}`\n• Reason: `{}`\n• {}",
+                msg.title, msg.severity, msg.site, msg.client_ip, msg.path, msg.reason, msg.details
+            );
+            let payload = json!({
+                "chat_id": chat_id,
+                "text": text,
+                "parse_mode": "Markdown",
+            })
+            .to_string();
+            let (status, preview) = post_json_url(&url, payload, None).await?;
+            if (200..300).contains(&status) {
+                Ok(format!("Telegram HTTP {status} OK"))
+            } else {
+                Err(anyhow!("Telegram HTTP {status}: {preview}"))
+            }
+        }
         kind => {
             let (url, payload) = build_webhook_payload(kind, endpoint, ch.secret.as_deref(), msg)?;
             let bearer = if kind == "webhook" {
@@ -188,6 +233,32 @@ pub fn build_webhook_payload(
                 "markdown": {
                     "content": summary_md,
                 }
+            })
+            .to_string();
+            Ok((endpoint.to_string(), body))
+        }
+        "discord" => {
+            let color: u32 = match msg.severity.to_ascii_lowercase().as_str() {
+                "critical" => 0xdc2626,
+                "high" => 0xea580c,
+                "medium" => 0xf59e0b,
+                _ => 0x0f766e,
+            };
+            let body = json!({
+                "username": "NanoWAF Alert",
+                "embeds": [{
+                    "title": format!("[NanoWAF] {}", msg.title),
+                    "description": msg.details,
+                    "color": color,
+                    "timestamp": ts,
+                    "fields": [
+                        { "name": "Severity", "value": msg.severity, "inline": true },
+                        { "name": "Site", "value": msg.site, "inline": true },
+                        { "name": "Source IP", "value": msg.client_ip, "inline": true },
+                        { "name": "Reason", "value": msg.reason, "inline": true },
+                        { "name": "Path", "value": msg.path, "inline": false },
+                    ]
+                }]
             })
             .to_string();
             Ok((endpoint.to_string(), body))
@@ -343,4 +414,159 @@ async fn post_json_url(
         .take(160)
         .collect::<String>();
     Ok((status, preview))
+}
+
+async fn send_smtp_email(ch: &AlertChannel, msg: &AlertMessage) -> Result<String> {
+    let endpoint = ch.endpoint.trim();
+    let (host, port) = match endpoint.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(587)),
+        None => (endpoint.to_string(), if ch.smtp_use_tls { 465 } else { 587 }),
+    };
+    if host.is_empty() || ch.smtp_to.is_empty() {
+        return Err(anyhow!("SMTP host and recipient list (smtp_to) are required"));
+    }
+    let from = if ch.smtp_from.trim().is_empty() {
+        ch.smtp_username.trim()
+    } else {
+        ch.smtp_from.trim()
+    };
+    if from.is_empty() {
+        return Err(anyhow!("SMTP sender address (smtp_from) is required"));
+    }
+
+    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host.as_str(), port)))
+        .await
+        .map_err(|_| anyhow!("SMTP connect timed out"))??;
+
+    let implicit_tls = port == 465 && ch.smtp_use_tls;
+    if implicit_tls {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[allow(deprecated)]
+        let tls_cfg = ClientConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let sni = ServerName::try_from(host.clone()).map_err(|_| anyhow!("invalid SMTP TLS host"))?;
+        let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(sni, tcp))
+            .await
+            .map_err(|_| anyhow!("SMTPS handshake timed out"))??;
+        run_smtp_session(tls, &host, from, ch, msg).await
+    } else {
+        run_smtp_session(tcp, &host, from, ch, msg).await
+    }
+}
+
+async fn run_smtp_session<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    host: &str,
+    from: &str,
+    ch: &AlertChannel,
+    msg: &AlertMessage,
+) -> Result<String> {
+    let mut reader = BufReader::new(stream);
+    smtp_read_reply(&mut reader, &[220]).await?;
+    smtp_cmd(&mut reader, &format!("EHLO nanowaf.local\r\n"), &[250]).await?;
+
+    if !ch.smtp_username.trim().is_empty() {
+        let pass = ch.secret.as_deref().unwrap_or("");
+        let plain_raw = format!("\0{}\0{}", ch.smtp_username.trim(), pass);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(plain_raw.as_bytes());
+        smtp_cmd(&mut reader, &format!("AUTH PLAIN {b64}\r\n"), &[235]).await?;
+    }
+
+    smtp_cmd(&mut reader, &format!("MAIL FROM:<{from}>\r\n"), &[250]).await?;
+    for rcpt in &ch.smtp_to {
+        let r = rcpt.trim();
+        if !r.is_empty() {
+            smtp_cmd(&mut reader, &format!("RCPT TO:<{r}>\r\n"), &[250, 251]).await?;
+        }
+    }
+    smtp_cmd(&mut reader, "DATA\r\n", &[354]).await?;
+    let ts = chrono::Utc::now().to_rfc2822();
+    let to_hdr = ch.smtp_to.join(", ");
+    let mail = format!(
+        "From: NanoWAF <{from}>\r\nTo: {to_hdr}\r\nDate: {ts}\r\nSubject: [NanoWAF][{}] {}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSite: {}\r\nSource IP: {}\r\nPath: {}\r\nReason: {}\r\nSeverity: {}\r\nDetails: {}\r\n.\r\n",
+        msg.severity.to_uppercase(),
+        msg.title,
+        msg.site,
+        msg.client_ip,
+        msg.path,
+        msg.reason,
+        msg.severity,
+        msg.details
+    );
+    reader.get_mut().write_all(mail.as_bytes()).await?;
+    reader.get_mut().flush().await?;
+    smtp_read_reply(&mut reader, &[250]).await?;
+    let _ = smtp_cmd(&mut reader, "QUIT\r\n", &[221]).await;
+    Ok(format!("SMTP email sent via {host} to {}", to_hdr))
+}
+
+async fn smtp_cmd<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+    cmd: &str,
+    expected: &[u16],
+) -> Result<String> {
+    reader.get_mut().write_all(cmd.as_bytes()).await?;
+    reader.get_mut().flush().await?;
+    smtp_read_reply(reader, expected).await
+}
+
+async fn smtp_read_reply<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+    expected: &[u16],
+) -> Result<String> {
+    let mut last_line: String;
+    let mut code = 0u16;
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(8), reader.read_line(&mut line))
+            .await
+            .map_err(|_| anyhow!("SMTP read timeout"))??;
+        if n == 0 {
+            return Err(anyhow!("SMTP server closed connection unexpectedly"));
+        }
+        let trimmed = line.trim_end();
+        if trimmed.len() >= 3 {
+            if let Ok(c) = trimmed[..3].parse::<u16>() {
+                code = c;
+            }
+        }
+        last_line = trimmed.to_string();
+        if trimmed.len() < 4 || trimmed.as_bytes()[3] != b'-' {
+            break;
+        }
+    }
+    if !expected.contains(&code) {
+        return Err(anyhow!("SMTP unexpected reply {code}: {last_line}"));
+    }
+    Ok(last_line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_discord_payload_formatting() {
+        let msg = AlertMessage {
+            category: "attack".into(),
+            severity: "critical".into(),
+            title: "SQLi Blocked".into(),
+            site: "shop".into(),
+            client_ip: "203.0.113.10".into(),
+            path: "/login".into(),
+            reason: "L1-SQLI".into(),
+            details: "Blocked malicious query".into(),
+        };
+        let (url, body) = build_webhook_payload("discord", "https://discord.example/hook", None, &msg).unwrap();
+        assert_eq!(url, "https://discord.example/hook");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["embeds"][0]["color"], 0xdc2626);
+        assert!(v["embeds"][0]["title"].as_str().unwrap().contains("SQLi Blocked"));
+    }
 }

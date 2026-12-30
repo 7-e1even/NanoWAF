@@ -31,19 +31,142 @@ pub enum CcAction {
     Quarantine,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteType {
+    #[default]
+    ReverseProxy,
+    Static,
+    Redirect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadBalanceStrategy {
+    #[default]
+    RoundRobin,
+    ActiveStandby,
+    IpHash,
+    LeastConn,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpstreamTarget {
+    pub url: String,
+    pub weight: u32,
+    pub backup: bool,
+    pub enabled: bool,
+}
+
+impl Default for UpstreamTarget {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            weight: 1,
+            backup: false,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HealthCheckConfig {
+    pub enabled: bool,
+    pub path: String,
+    /// Active health check interval in seconds (10..3600)
+    pub interval_secs: u64,
+    pub timeout_secs: u64,
+    pub rise: u32,
+    pub fall: u32,
+    /// Accepted HTTP status codes; empty accepts 200..400
+    pub expected_statuses: Vec<u16>,
+}
+
+impl Default for HealthCheckConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: "/".to_string(),
+            interval_secs: 30,
+            timeout_secs: 5,
+            rise: 1,
+            fall: 3,
+            expected_statuses: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SiteGroup {
+    pub id: String,
+    pub name: String,
+    pub comment: String,
+    pub sort_order: i32,
+}
+
+impl Default for SiteGroup {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            comment: String::new(),
+            sort_order: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamRouteConfig {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub listen_port: u16,
+    /// Target host:port list (e.g. ["127.0.0.1:5432"])
+    pub upstreams: Vec<String>,
+    pub lb_strategy: LoadBalanceStrategy,
+    pub proxy_protocol: bool,
+    pub connect_timeout_secs: u64,
+    pub comment: String,
+}
+
+impl Default for StreamRouteConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "tcp-stream".to_string(),
+            enabled: true,
+            listen_port: 0,
+            upstreams: Vec::new(),
+            lb_strategy: LoadBalanceStrategy::RoundRobin,
+            proxy_protocol: false,
+            connect_timeout_secs: 10,
+            comment: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicyModulesConfig {
     pub sqli: ModuleMode,
     pub xss: ModuleMode,
     pub rce: ModuleMode,
+    pub code_injection: ModuleMode,
     pub path_traversal: ModuleMode,
+    pub file_include: ModuleMode,
+    pub file_upload: ModuleMode,
     pub ssti: ModuleMode,
     pub ssrf: ModuleMode,
     pub xxe: ModuleMode,
     pub deserialization: ModuleMode,
+    pub dotnet_deser: ModuleMode,
     pub graphql: ModuleMode,
     pub protocol: ModuleMode,
+    pub csrf: ModuleMode,
     pub response_dlp: ModuleMode,
     pub anti_ai_scanner: ModuleMode,
 }
@@ -54,13 +177,18 @@ impl Default for PolicyModulesConfig {
             sqli: ModuleMode::Default,
             xss: ModuleMode::Default,
             rce: ModuleMode::Default,
+            code_injection: ModuleMode::Default,
             path_traversal: ModuleMode::Default,
+            file_include: ModuleMode::Default,
+            file_upload: ModuleMode::Default,
             ssti: ModuleMode::Default,
             ssrf: ModuleMode::Default,
             xxe: ModuleMode::Default,
             deserialization: ModuleMode::Default,
+            dotnet_deser: ModuleMode::Default,
             graphql: ModuleMode::Default,
             protocol: ModuleMode::Default,
+            csrf: ModuleMode::Disable,
             response_dlp: ModuleMode::Default,
             anti_ai_scanner: ModuleMode::Default,
         }
@@ -83,6 +211,15 @@ pub struct CustomRule {
     pub id: String,
     pub name: String,
     pub enabled: bool,
+    /// Execution priority (lower runs first; drag-and-drop reorderable)
+    #[serde(default)]
+    pub priority: i32,
+    /// Creator / last modifier username
+    #[serde(default = "default_rule_author")]
+    pub author: String,
+    /// Evaluation phase: "request" (default) | "response" (for resp_header/resp_body/status_code rules)
+    #[serde(default = "default_rule_phase")]
+    pub phase: String,
     /// Legacy single-condition target: "path" | "query" | "header" | "body" | "any"
     #[serde(default = "default_rule_target")]
     pub target: String,
@@ -105,6 +242,50 @@ pub struct CustomRule {
     pub score: u32,
     #[serde(default)]
     pub comment: String,
+}
+
+impl Default for CustomRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            priority: 0,
+            author: default_rule_author(),
+            phase: default_rule_phase(),
+            target: default_rule_target(),
+            header_name: None,
+            match_type: default_rule_match_type(),
+            pattern: String::new(),
+            conditions: Vec::new(),
+            match_mode: default_match_mode(),
+            action: "block".to_string(),
+            score: default_rule_score(),
+            comment: String::new(),
+        }
+    }
+}
+
+impl CustomRule {
+    pub fn is_response_phase(&self) -> bool {
+        if self.phase.eq_ignore_ascii_case("response") {
+            return true;
+        }
+        self.conditions.iter().any(|c| {
+            matches!(
+                c.key.as_str(),
+                "resp_header" | "full_resp_headers" | "resp_body" | "status_code"
+            )
+        })
+    }
+}
+
+fn default_rule_author() -> String {
+    "admin".to_string()
+}
+
+fn default_rule_phase() -> String {
+    "request".to_string()
 }
 
 fn default_rule_target() -> String {
@@ -155,6 +336,31 @@ pub struct CcRule {
     pub site_id: Option<String>,
     #[serde(default = "default_root_path")]
     pub path_prefix: String,
+    /// "rate" (request rate) | "error_rate" (high-frequency error status code limiting)
+    #[serde(default = "default_cc_rule_type")]
+    pub rule_type: String,
+    /// Custom HTTP status codes tracked when `rule_type == "error_rate"` (empty = all 4xx/5xx)
+    #[serde(default)]
+    pub error_status_codes: Vec<u16>,
+    /// Counting dimension: "ip" | "session_cookie" | "session_header" | "session_query"
+    #[serde(default = "default_cc_count_by")]
+    pub count_by: String,
+    /// Cookie/Header/Query parameter name when `count_by != "ip"`
+    #[serde(default)]
+    pub session_key: String,
+    /// Block scope: "site" (whole site) | "matched_url" (only URLs matching `path_prefix`)
+    #[serde(default = "default_cc_block_scope")]
+    pub block_scope: String,
+    /// Optional User-Agent substring condition
+    #[serde(default)]
+    pub user_agent_contains: String,
+    /// Optional IP Group ID condition (rule applies only to IPs in this group)
+    #[serde(default)]
+    pub ip_group_id: Option<String>,
+    /// Exempt IP Group IDs skipped by this rule
+    #[serde(default)]
+    pub exempt_ip_groups: Vec<String>,
+    /// Counting window in seconds (1..=1800, up to 30 minutes)
     #[serde(default = "default_cc_window")]
     pub window_secs: u64,
     #[serde(default = "default_cc_max")]
@@ -165,6 +371,43 @@ pub struct CcRule {
     pub ban_secs: u64,
     #[serde(default)]
     pub comment: String,
+}
+
+impl Default for CcRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "CC Rate Rule".to_string(),
+            enabled: true,
+            site_id: None,
+            path_prefix: default_root_path(),
+            rule_type: default_cc_rule_type(),
+            error_status_codes: Vec::new(),
+            count_by: default_cc_count_by(),
+            session_key: String::new(),
+            block_scope: default_cc_block_scope(),
+            user_agent_contains: String::new(),
+            ip_group_id: None,
+            exempt_ip_groups: Vec::new(),
+            window_secs: default_cc_window(),
+            max_requests: default_cc_max(),
+            action: CcAction::Challenge,
+            ban_secs: default_cc_ban(),
+            comment: String::new(),
+        }
+    }
+}
+
+fn default_cc_rule_type() -> String {
+    "rate".to_string()
+}
+
+fn default_cc_count_by() -> String {
+    "ip".to_string()
+}
+
+fn default_cc_block_scope() -> String {
+    "site".to_string()
 }
 
 fn default_cc_window() -> u64 {
@@ -180,31 +423,104 @@ fn default_cc_ban() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsProviderConfig {
+    pub id: String,
+    pub name: String,
+    /// "cloudflare" | "aliyun" | "dnspod"
+    pub provider: String,
+    /// Cloudflare API Token (or blank for Aliyun/DNSPod)
+    pub api_token: String,
+    /// Aliyun AccessKeyId / Tencent Cloud SecretId
+    pub access_key_id: String,
+    /// Aliyun AccessKeySecret / Tencent Cloud SecretKey
+    pub access_key_secret: String,
+    pub comment: String,
+    pub created_at: String,
+}
+
+impl Default for DnsProviderConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            provider: "cloudflare".to_string(),
+            api_token: String::new(),
+            access_key_id: String::new(),
+            access_key_secret: String::new(),
+            comment: String::new(),
+            created_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SslCertConfig {
     pub id: String,
     pub name: String,
-    #[serde(default)]
     pub domains: Vec<String>,
     pub cert_path: String,
     pub key_path: String,
-    #[serde(default)]
     pub self_signed: bool,
-    #[serde(default)]
+    /// "upload" | "self_signed" | "acme"
+    pub source: String,
+    /// Public key algorithm label (e.g. "ECDSA P-256", "RSA 2048")
+    pub key_algorithm: String,
+    pub issuer: String,
+    pub fingerprint_sha256: String,
+    pub acme_directory: Option<String>,
+    pub acme_email: Option<String>,
+    /// "http-01" | "dns-01"
+    pub challenge_type: Option<String>,
+    pub dns_provider_id: Option<String>,
+    pub auto_renew: bool,
+    pub last_renew_error: Option<String>,
     pub created_at: String,
-    #[serde(default)]
     pub expires_at: Option<String>,
+}
+
+impl Default for SslCertConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            domains: Vec::new(),
+            cert_path: String::new(),
+            key_path: String::new(),
+            self_signed: false,
+            source: "upload".to_string(),
+            key_algorithm: String::new(),
+            issuer: String::new(),
+            fingerprint_sha256: String::new(),
+            acme_directory: None,
+            acme_email: None,
+            challenge_type: None,
+            dns_provider_id: None,
+            auto_renew: false,
+            last_renew_error: None,
+            created_at: String::new(),
+            expires_at: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SiteCaptchaConfig {
     pub enabled: bool,
+    /// Challenge mode: "pow" (PoW click/auto) | "slide" (behavioral trajectory + PoW) | "strict" (slide + telemetry + higher difficulty)
+    pub mode: String,
     /// Leading zero bits for SHA-256 PoW (8..20, default 12 ≈ 10-40ms in browser)
     pub difficulty: u8,
     /// Validity of signed challenge cookie in seconds
     pub ttl_secs: u64,
     /// Optional path prefixes; empty means whole site
     pub paths: Vec<String>,
+    /// Optional trigger conditions (when non-empty, only challenge matching requests)
+    pub trigger_conditions: Vec<RuleCondition>,
+    /// Optional exempt conditions (matching requests bypass challenge)
+    pub exempt_conditions: Vec<RuleCondition>,
     /// Inspect browser anti-automation telemetry (webdriver, CDP markers, Event.isTrusted, viewport) when submitted
     pub verify_browser_telemetry: bool,
     /// Require browser telemetry payload on HTML challenge verifications (blocks raw HTTP PoW solvers)
@@ -215,9 +531,12 @@ impl Default for SiteCaptchaConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: "pow".to_string(),
             difficulty: 12,
             ttl_secs: 3600,
             paths: Vec::new(),
+            trigger_conditions: Vec::new(),
+            exempt_conditions: Vec::new(),
             verify_browser_telemetry: true,
             require_browser_telemetry: false,
         }
@@ -275,6 +594,10 @@ pub struct SiteDynamicConfig {
     pub strength: DynamicStrength,
     /// Inject CSP-safe anti-DevTools & anti-beautify runtime guard into obfuscated JS
     pub anti_debug: bool,
+    /// Inject a subtle dynamic SVG text watermark overlay into HTML responses
+    pub watermark_enabled: bool,
+    /// Watermark text template (supports `{{client_ip}}` and `{{site}}`)
+    pub watermark_text: String,
     /// Target path prefixes (empty = entire site)
     pub paths: Vec<String>,
     /// Excluded path prefixes that bypass dynamic obfuscation (e.g. ["/static/vendor/"])
@@ -301,6 +624,8 @@ impl Default for SiteDynamicConfig {
             protect_js: false,
             strength: DynamicStrength::Standard,
             anti_debug: false,
+            watermark_enabled: false,
+            watermark_text: String::new(),
             paths: Vec::new(),
             exclude_paths: Vec::new(),
             max_body_bytes: 2 * 1024 * 1024,
@@ -377,6 +702,8 @@ pub struct SiteTamperConfig {
     pub auto_restore: bool,
     /// When true, log & alert on tampering without replacing/blocking the response
     pub alert_only: bool,
+    /// Active background upstream polling interval in seconds (0 = passive on-traffic check only)
+    pub check_interval_secs: u64,
     /// Protected exact paths (e.g. ["/", "/index.html"])
     pub paths: Vec<String>,
     /// Verified SHA-256 + snapshot baselines (kept last for TOML serialization)
@@ -389,6 +716,7 @@ impl Default for SiteTamperConfig {
             enabled: false,
             auto_restore: true,
             alert_only: false,
+            check_interval_secs: 0,
             paths: vec!["/".to_string()],
             baselines: Vec::new(),
         }
@@ -421,11 +749,94 @@ fn default_set_action() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ExternalAuthProvider {
+    pub id: String,
+    pub name: String,
+    /// "oidc" | "cas" | "ldap" | "github" | "wecom" | "dingtalk"
+    pub kind: String,
+    pub enabled: bool,
+    pub client_id: String,
+    pub client_secret: String,
+    pub auth_url: String,
+    pub token_url: String,
+    pub userinfo_url: String,
+    pub redirect_uri: String,
+    pub scopes: String,
+    pub ldap_url: String,
+    pub ldap_base_dn: String,
+    pub ldap_bind_dn: String,
+    pub ldap_bind_password: String,
+    pub ldap_user_filter: String,
+    pub outbound_proxy: String,
+    pub auto_approve: bool,
+    pub require_totp: bool,
+}
+
+impl Default for ExternalAuthProvider {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: "oidc".to_string(),
+            enabled: true,
+            client_id: String::new(),
+            client_secret: String::new(),
+            auth_url: String::new(),
+            token_url: String::new(),
+            userinfo_url: String::new(),
+            redirect_uri: String::new(),
+            scopes: "openid profile email".to_string(),
+            ldap_url: String::new(),
+            ldap_base_dn: String::new(),
+            ldap_bind_dn: String::new(),
+            ldap_bind_password: String::new(),
+            ldap_user_filter: "(uid={username})".to_string(),
+            outbound_proxy: String::new(),
+            auto_approve: true,
+            require_totp: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SsoUserApproval {
+    pub id: String,
+    pub username: String,
+    pub email: String,
+    pub provider_id: String,
+    /// "pending" | "approved" | "rejected"
+    pub status: String,
+    pub totp_secret: Option<String>,
+    pub totp_enabled: bool,
+    pub created_at: String,
+}
+
+impl Default for SsoUserApproval {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            username: String::new(),
+            email: String::new(),
+            provider_id: String::new(),
+            status: "pending".to_string(),
+            totp_secret: None,
+            totp_enabled: false,
+            created_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GlobalSsoConfig {
     pub enabled: bool,
     pub title: String,
     pub ttl_secs: u64,
+    pub pass_headers_to_upstream: bool,
     pub users: Vec<SiteAuthUser>,
+    pub providers: Vec<ExternalAuthProvider>,
+    pub external_users: Vec<SsoUserApproval>,
 }
 
 impl Default for GlobalSsoConfig {
@@ -434,7 +845,10 @@ impl Default for GlobalSsoConfig {
             enabled: false,
             title: "NanoWAF Single Sign-On".to_string(),
             ttl_secs: 86_400,
+            pass_headers_to_upstream: true,
             users: Vec::new(),
+            providers: Vec::new(),
+            external_users: Vec::new(),
         }
     }
 }
@@ -443,14 +857,30 @@ impl Default for GlobalSsoConfig {
 pub struct AlertChannel {
     pub id: String,
     pub name: String,
-    /// "dingtalk" | "feishu" | "wecom" | "webhook" | "syslog"
+    /// "dingtalk" | "feishu" | "wecom" | "webhook" | "syslog" | "email" | "telegram" | "discord"
     pub kind: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Webhook URL or "host:port" for Syslog UDP
+    /// Webhook URL, "host:port" for Syslog UDP, SMTP host:port for email, or Bot token for Telegram
     pub endpoint: String,
     #[serde(default)]
     pub secret: Option<String>,
+    /// Optional site names/IDs filter (empty = all sites)
+    #[serde(default)]
+    pub site_ids: Vec<String>,
+    /// Optional alert categories filter (empty = all categories)
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub smtp_username: String,
+    #[serde(default)]
+    pub smtp_from: String,
+    #[serde(default)]
+    pub smtp_to: Vec<String>,
+    #[serde(default)]
+    pub smtp_use_tls: bool,
+    #[serde(default)]
+    pub telegram_chat_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -462,6 +892,11 @@ pub struct AlertConfig {
     pub on_tamper: bool,
     pub on_cc_ban: bool,
     pub on_honeypot: bool,
+    pub on_bot: bool,
+    pub on_auth: bool,
+    pub on_waiting_room: bool,
+    pub on_report: bool,
+    pub on_system: bool,
     pub channels: Vec<AlertChannel>,
 }
 
@@ -474,6 +909,11 @@ impl Default for AlertConfig {
             on_tamper: true,
             on_cc_ban: true,
             on_honeypot: true,
+            on_bot: false,
+            on_auth: false,
+            on_waiting_room: false,
+            on_report: true,
+            on_system: true,
             channels: Vec::new(),
         }
     }
@@ -618,21 +1058,123 @@ pub struct ApiTokenConfig {
 #[serde(default)]
 pub struct ConsoleSecurityConfig {
     pub brand_name: String,
+    pub login_subtitle: String,
+    pub accent_color: String,
+    pub logo_light_data_url: String,
+    pub logo_dark_data_url: String,
+    pub favicon_data_url: String,
+    pub login_captcha_enabled: bool,
     pub max_login_failures: usize,
     pub lockout_secs: u64,
     pub session_ttl_hours: u64,
     /// Optional IP/CIDR allowlist restricting access to the Admin Console (empty = unrestricted)
     pub allow_ips: Vec<String>,
+    /// Optional Console OIDC third-party login
+    pub oidc_enabled: bool,
+    pub oidc_auth_url: String,
+    pub oidc_token_url: String,
+    pub oidc_userinfo_url: String,
+    pub oidc_client_id: String,
+    pub oidc_client_secret: String,
+    pub oidc_redirect_uri: String,
+    pub oidc_default_role: String,
+    /// Optional Console CAS third-party login
+    pub cas_enabled: bool,
+    pub cas_server_url: String,
+    pub cas_service_url: String,
+    pub cas_default_role: String,
 }
 
 impl Default for ConsoleSecurityConfig {
     fn default() -> Self {
         Self {
             brand_name: "NanoWAF".to_string(),
+            login_subtitle: "Single-binary Rust Web Application Firewall".to_string(),
+            accent_color: "#ea580c".to_string(),
+            logo_light_data_url: String::new(),
+            logo_dark_data_url: String::new(),
+            favicon_data_url: String::new(),
+            login_captcha_enabled: false,
             max_login_failures: 5,
             lockout_secs: 60,
             session_ttl_hours: 24,
             allow_ips: Vec::new(),
+            oidc_enabled: false,
+            oidc_auth_url: String::new(),
+            oidc_token_url: String::new(),
+            oidc_userinfo_url: String::new(),
+            oidc_client_id: String::new(),
+            oidc_client_secret: String::new(),
+            oidc_redirect_uri: String::new(),
+            oidc_default_role: "operator".to_string(),
+            cas_enabled: false,
+            cas_server_url: String::new(),
+            cas_service_url: String::new(),
+            cas_default_role: "operator".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClusterConfig {
+    /// "standalone" | "master" | "slave"
+    pub role: String,
+    pub node_id: String,
+    pub node_name: String,
+    /// Master Admin Console base URL (when role == "slave"), e.g. "http://10.0.0.1:9090"
+    pub master_url: String,
+    /// Shared HMAC/Bearer pairing token between Master and Slaves
+    pub pairing_token: String,
+    /// Slave pull interval in seconds (5..3600)
+    pub sync_interval_secs: u64,
+    pub sync_sites: bool,
+    pub sync_certs: bool,
+    pub sync_rules: bool,
+    pub last_sync_at: Option<String>,
+    pub last_sync_error: Option<String>,
+    pub last_snapshot_hash: Option<String>,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            role: "standalone".to_string(),
+            node_id: format!("node-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            node_name: "nanowaf-node".to_string(),
+            master_url: String::new(),
+            pairing_token: String::new(),
+            sync_interval_secs: 30,
+            sync_sites: true,
+            sync_certs: true,
+            sync_rules: true,
+            last_sync_at: None,
+            last_sync_error: None,
+            last_snapshot_hash: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    pub enabled: bool,
+    /// OpenAI-compatible API base URL (e.g. "https://api.openai.com/v1")
+    pub api_base_url: String,
+    pub api_key: String,
+    pub model: String,
+    /// Enable built-in HTTP MCP JSON-RPC endpoint (`POST /api/mcp`)
+    pub mcp_enabled: bool,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_base_url: "https://api.openai.com/v1".to_string(),
+            api_key: String::new(),
+            model: "gpt-4o-mini".to_string(),
+            mcp_enabled: true,
         }
     }
 }
@@ -699,13 +1241,125 @@ impl Default for NanoScoreConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    pub enabled: bool,
+    /// Path to embedded SQLite WAL database (empty = in-memory only)
+    pub db_path: String,
+    /// Retention period in days for security events, challenge logs, metrics & audit logs
+    pub retention_days: u32,
+    /// Retention period in days for full access logs
+    pub access_log_retention_days: u32,
+    /// Record per-request access logs to SQLite (can be overridden per site)
+    pub access_log_enabled: bool,
+    /// Soft maximum DB size in MB before triggering aggressive cleanup
+    pub max_db_mb: u64,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            db_path: "data/nanowaf.db".to_string(),
+            retention_days: 30,
+            access_log_retention_days: 7,
+            access_log_enabled: true,
+            max_db_mb: 2048,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReportSchedule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    /// "daily" | "weekly" | "monthly"
+    pub frequency: String,
+    /// UTC hour (0..23) when the scheduled report triggers
+    pub hour_utc: u8,
+    pub site_filter: Option<String>,
+    /// Also push a report summary notification through enabled Alert channels
+    pub notify_alerts: bool,
+    pub last_run_at: Option<String>,
+}
+
+impl Default for ReportSchedule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "Scheduled Security Report".to_string(),
+            enabled: true,
+            frequency: "daily".to_string(),
+            hour_utc: 8,
+            site_filter: None,
+            notify_alerts: true,
+            last_run_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeoConfig {
+    pub city_db_path: Option<String>,
+    pub asn_db_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleSubscription {
+    pub id: String,
+    pub name: String,
+    /// "ip_group" | "ja4" | "web_rules"
+    pub kind: String,
+    pub url: String,
+    pub enabled: bool,
+    pub interval_mins: u64,
+    pub last_sync_at: Option<String>,
+    pub last_error: Option<String>,
+    pub item_count: usize,
+}
+
+impl Default for RuleSubscription {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: "ip_group".to_string(),
+            url: String::new(),
+            enabled: true,
+            interval_mins: 360,
+            last_sync_at: None,
+            last_error: None,
+            item_count: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub server: ServerConfig,
+    #[serde(default)]
+    pub storage: StorageConfig,
+    #[serde(default)]
+    pub geo: GeoConfig,
+    #[serde(default)]
+    pub report_schedules: Vec<ReportSchedule>,
+    #[serde(default)]
+    pub rule_subscriptions: Vec<RuleSubscription>,
     #[serde(default = "default_routes")]
     pub routes: Vec<RouteConfig>,
     #[serde(default)]
+    pub site_groups: Vec<SiteGroup>,
+    #[serde(default)]
+    pub stream_routes: Vec<StreamRouteConfig>,
+    #[serde(default)]
     pub certs: Vec<SslCertConfig>,
+    #[serde(default)]
+    pub dns_providers: Vec<DnsProviderConfig>,
     #[serde(default)]
     pub l1_web: L1WebConfig,
     #[serde(default)]
@@ -727,6 +1381,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub console_security: ConsoleSecurityConfig,
     #[serde(default)]
+    pub cluster: ClusterConfig,
+    #[serde(default)]
+    pub ai: AiConfig,
+    #[serde(default)]
     pub custom_rules: Vec<CustomRule>,
     #[serde(default)]
     pub ip_lists: Vec<IpListEntry>,
@@ -744,8 +1402,15 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             server: ServerConfig::default(),
+            storage: StorageConfig::default(),
+            geo: GeoConfig::default(),
+            report_schedules: Vec::new(),
+            rule_subscriptions: Vec::new(),
             routes: default_routes(),
+            site_groups: Vec::new(),
+            stream_routes: Vec::new(),
             certs: Vec::new(),
+            dns_providers: Vec::new(),
             l1_web: L1WebConfig::default(),
             policy_modules: PolicyModulesConfig::default(),
             l2_agent: L2AgentConfig::default(),
@@ -756,6 +1421,8 @@ impl Default for AppConfig {
             alerts: AlertConfig::default(),
             error_pages: CustomErrorPagesConfig::default(),
             console_security: ConsoleSecurityConfig::default(),
+            cluster: ClusterConfig::default(),
+            ai: AiConfig::default(),
             custom_rules: Vec::new(),
             ip_lists: Vec::new(),
             ip_groups: Vec::new(),
@@ -820,11 +1487,7 @@ impl AppConfig {
             if r.path_prefix.trim().is_empty() {
                 r.path_prefix = "/".to_string();
             }
-            if r.upstreams.is_empty() && !r.upstream.trim().is_empty() {
-                r.upstreams.push(r.upstream.clone());
-            } else if r.upstream.trim().is_empty() && !r.upstreams.is_empty() {
-                r.upstream = r.upstreams[0].clone();
-            }
+            r.sync_upstreams();
             for u in &mut r.auth.users {
                 if !u.password_hash.starts_with("sha256$") {
                     u.password_hash = hash_password(&u.password_hash);
@@ -1032,6 +1695,20 @@ impl AppConfig {
             .map(|(port, (addr, is_default, sites))| (addr, port, is_default, sites))
             .collect()
     }
+
+    /// Returns true if incoming connections on `port` should parse HAProxy PROXY Protocol v1/v2.
+    pub fn port_uses_proxy_protocol(&self, port: u16) -> bool {
+        let default_port = parse_listen_host_port(&self.server.proxy_listen).1;
+        if port == default_port && self.server.proxy_protocol_enabled {
+            return true;
+        }
+        self.routes.iter().any(|r| {
+            r.enabled
+                && r.proxy_protocol
+                && ((!r.listen_ports.is_empty() && r.listen_ports.contains(&port))
+                    || (r.listen_ports.is_empty() && port == default_port))
+        })
+    }
 }
 
 pub fn parse_listen_host_port(addr: &str) -> (String, u16) {
@@ -1187,6 +1864,12 @@ pub struct ServerConfig {
     /// Optional HTTPS TLS certificate & private key PEM paths for direct TLS termination
     pub tls_cert_path: Option<String>,
     pub tls_key_path: Option<String>,
+    /// Global enabled TLS protocol versions (default: ["TLSv1.2", "TLSv1.3"])
+    pub ssl_protocols: Vec<String>,
+    /// Global TLS cipher profile: "modern" | "intermediate" | "compatible"
+    pub ssl_cipher_profile: String,
+    /// Enable HAProxy PROXY Protocol v1/v2 parsing on the default proxy listener
+    pub proxy_protocol_enabled: bool,
     /// Upstream TCP/HTTP response timeout in seconds
     pub upstream_timeout_secs: u64,
     /// IP / CIDR allowlist (e.g. ["127.0.0.1/32", "10.0.0.0/8"]) — bypasses WAF
@@ -1234,6 +1917,9 @@ impl Default for ServerConfig {
             audit_log_path: None,
             tls_cert_path: None,
             tls_key_path: None,
+            ssl_protocols: vec!["TLSv1.2".to_string(), "TLSv1.3".to_string()],
+            ssl_cipher_profile: "intermediate".to_string(),
+            proxy_protocol_enabled: false,
             upstream_timeout_secs: 30,
             ip_allowlist: Vec::new(),
             ip_denylist: Vec::new(),
@@ -1281,16 +1967,64 @@ pub struct RouteConfig {
     pub name: String,
     pub enabled: bool,
     pub comment: String,
+    /// Application delivery mode: "reverse_proxy" | "static" | "redirect"
+    pub site_type: SiteType,
+    /// Optional site group ID for organizing applications
+    pub group_id: Option<String>,
     /// Domain patterns (e.g. ["example.com", "*.example.com"]); empty or ["*"] matches all hosts
     pub hosts: Vec<String>,
     /// Optional per-site custom listen ports (e.g. [80, 443] or [8081]); empty inherits global `server.proxy_listen`
     pub listen_ports: Vec<u16>,
     pub path_prefix: String,
     pub upstream: String,
-    /// Optional multiple upstream URLs for round-robin load balancing
+    /// Optional multiple upstream URLs for load balancing
     pub upstreams: Vec<String>,
+    /// Rich upstream targets with weight, backup (active-standby) and enabled flags
+    pub upstream_targets: Vec<UpstreamTarget>,
+    /// Load balancing strategy: "round_robin" | "active_standby" | "ip_hash" | "least_conn"
+    pub lb_strategy: LoadBalanceStrategy,
+    /// Active upstream HTTP/TCP health check policy
+    pub health_check: HealthCheckConfig,
+    /// Enable periodic dynamic DNS resolution for domain-based upstreams
+    pub dynamic_resolve: bool,
+    /// Root directory when `site_type == Static`
+    pub static_root: String,
+    /// Directory index file names for static sites
+    pub index_files: Vec<String>,
+    /// Fall back to first index file on 404 (for SPA apps) when `site_type == Static`
+    pub spa_fallback: bool,
+    /// Target URL when `site_type == Redirect`
+    pub redirect_url: String,
+    /// HTTP status code when `site_type == Redirect` (301/302/307/308)
+    pub redirect_code: u16,
     /// Forward original client `Host` header + `X-Forwarded-Host`/`X-Forwarded-Proto`
     pub preserve_host: bool,
+    /// Automatically redirect plain HTTP traffic to HTTPS (skips `/.well-known/acme-challenge/`)
+    pub force_https: bool,
+    /// Optional custom HTTPS port for HTTP -> HTTPS redirect (None = 443)
+    pub https_port: Option<u16>,
+    /// Emit Strict-Transport-Security header on HTTPS responses
+    pub hsts_enabled: bool,
+    pub hsts_max_age: u64,
+    pub hsts_include_subdomains: bool,
+    /// Advertise HTTP/2 via TLS ALPN and accept HTTP/2 requests
+    pub http2_enabled: bool,
+    /// Use HTTP/2 when connecting to HTTPS upstreams (falls back to HTTP/1.1 if unsupported)
+    pub upstream_http2: bool,
+    /// Permit WebSocket (`Upgrade: websocket`) bidirectional tunneling
+    pub websocket_enabled: bool,
+    /// Compress eligible text responses with gzip when accepted by client
+    pub gzip_enabled: bool,
+    /// Compress eligible text responses with brotli when accepted by client
+    pub brotli_enabled: bool,
+    /// Minimum response size in bytes before applying gzip/brotli compression
+    pub compress_min_bytes: usize,
+    /// Accept HAProxy PROXY Protocol v1/v2 on this site's listener port(s)
+    pub proxy_protocol: bool,
+    /// Optional per-site SSL protocol override (empty inherits global `server.ssl_protocols`)
+    pub ssl_protocols: Vec<String>,
+    /// Optional per-site access log override (None inherits `storage.access_log_enabled`)
+    pub access_log_enabled: Option<bool>,
     /// Optional per-site guard mode override (None = inherit global mode)
     pub mode: Option<GuardMode>,
     /// Optional bound SSL certificate ID from `certs`
@@ -1303,6 +2037,8 @@ pub struct RouteConfig {
     pub maintenance_mode: bool,
     /// Join Unified SSO Authentication Center (shares session across all SSO-enabled sites)
     pub sso_enabled: bool,
+    /// Optional per-site semantic protection module overrides (None inherits global `policy_modules`)
+    pub policy_modules: Option<PolicyModulesConfig>,
     pub policy: RoutePolicy,
     /// SafeLine-parity per-site interactive CAPTCHA challenge
     pub captcha: SiteCaptchaConfig,
@@ -1327,18 +2063,44 @@ impl Default for RouteConfig {
             name: "default".to_string(),
             enabled: true,
             comment: String::new(),
+            site_type: SiteType::ReverseProxy,
+            group_id: None,
             hosts: Vec::new(),
             listen_ports: Vec::new(),
             path_prefix: "/".to_string(),
             upstream: "http://127.0.0.1:3000".to_string(),
             upstreams: Vec::new(),
+            upstream_targets: Vec::new(),
+            lb_strategy: LoadBalanceStrategy::RoundRobin,
+            health_check: HealthCheckConfig::default(),
+            dynamic_resolve: false,
+            static_root: String::new(),
+            index_files: vec!["index.html".to_string(), "index.htm".to_string()],
+            spa_fallback: false,
+            redirect_url: String::new(),
+            redirect_code: 301,
             preserve_host: false,
+            force_https: false,
+            https_port: None,
+            hsts_enabled: false,
+            hsts_max_age: 31_536_000,
+            hsts_include_subdomains: false,
+            http2_enabled: true,
+            upstream_http2: false,
+            websocket_enabled: true,
+            gzip_enabled: false,
+            brotli_enabled: false,
+            compress_min_bytes: 1024,
+            proxy_protocol: false,
+            ssl_protocols: Vec::new(),
+            access_log_enabled: None,
             mode: None,
             cert_id: None,
             deceive_enabled: true,
             schema_enabled: None,
             maintenance_mode: false,
             sso_enabled: false,
+            policy_modules: None,
             policy: RoutePolicy::default(),
             captcha: SiteCaptchaConfig::default(),
             auth: SiteAuthConfig::default(),
@@ -1348,6 +2110,107 @@ impl Default for RouteConfig {
             tamper: SiteTamperConfig::default(),
             header_rules: Vec::new(),
         }
+    }
+}
+
+impl RouteConfig {
+    /// Keep legacy `upstream`, `upstreams`, and rich `upstream_targets` consistently synchronized.
+    pub fn sync_upstreams(&mut self) {
+        self.upstream_targets
+            .retain(|t| !t.url.trim().is_empty());
+        for t in &mut self.upstream_targets {
+            t.url = t.url.trim().to_string();
+            if t.weight == 0 {
+                t.weight = 1;
+            }
+        }
+        self.upstreams.retain(|u| !u.trim().is_empty());
+        for u in &mut self.upstreams {
+            *u = u.trim().to_string();
+        }
+        self.upstream = self.upstream.trim().to_string();
+
+        if !self.upstream_targets.is_empty() {
+            let urls: Vec<String> = self
+                .upstream_targets
+                .iter()
+                .filter(|t| t.enabled)
+                .map(|t| t.url.clone())
+                .collect();
+            if !urls.is_empty() {
+                self.upstreams = urls;
+                self.upstream = self.upstreams[0].clone();
+            } else {
+                self.upstreams = self.upstream_targets.iter().map(|t| t.url.clone()).collect();
+                self.upstream = self.upstream_targets[0].url.clone();
+            }
+        } else {
+            if self.upstreams.is_empty() && !self.upstream.is_empty() {
+                self.upstreams.push(self.upstream.clone());
+            } else if self.upstream.is_empty() && !self.upstreams.is_empty() {
+                self.upstream = self.upstreams[0].clone();
+            }
+            self.upstream_targets = self
+                .upstreams
+                .iter()
+                .map(|u| UpstreamTarget {
+                    url: u.clone(),
+                    weight: 1,
+                    backup: false,
+                    enabled: true,
+                })
+                .collect();
+        }
+        if self.index_files.is_empty() {
+            self.index_files = vec!["index.html".to_string(), "index.htm".to_string()];
+        }
+        if !matches!(self.redirect_code, 301 | 302 | 307 | 308) {
+            self.redirect_code = 301;
+        }
+        if self.health_check.path.trim().is_empty() {
+            self.health_check.path = "/".to_string();
+        }
+        self.health_check.interval_secs = self.health_check.interval_secs.clamp(5, 3600);
+        self.health_check.timeout_secs = self.health_check.timeout_secs.clamp(1, 60);
+        self.health_check.rise = self.health_check.rise.max(1);
+        self.health_check.fall = self.health_check.fall.max(1);
+    }
+
+    pub fn effective_targets(&self) -> Vec<UpstreamTarget> {
+        if !self.upstream_targets.is_empty() {
+            let enabled: Vec<UpstreamTarget> = self
+                .upstream_targets
+                .iter()
+                .filter(|t| t.enabled && !t.url.trim().is_empty())
+                .cloned()
+                .collect();
+            if !enabled.is_empty() {
+                return enabled;
+            }
+            return self.upstream_targets.clone();
+        }
+        if !self.upstreams.is_empty() {
+            return self
+                .upstreams
+                .iter()
+                .filter(|u| !u.trim().is_empty())
+                .map(|u| UpstreamTarget {
+                    url: u.clone(),
+                    weight: 1,
+                    backup: false,
+                    enabled: true,
+                })
+                .collect();
+        }
+        if !self.upstream.trim().is_empty() {
+            return vec![UpstreamTarget {
+                url: self.upstream.clone(),
+                weight: 1,
+                backup: false,
+                enabled: true,
+            }];
+        }
+        Vec::new()
     }
 }
 

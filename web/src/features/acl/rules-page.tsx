@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useSearch } from '@tanstack/react-router'
 import {
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
+  Download,
   FileCode2,
   Pencil,
   Plus,
@@ -9,6 +12,7 @@ import {
   ShieldBan,
   ShieldCheck,
   Trash2,
+  Upload,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { CustomRule, IpListEntry } from '@/types/api'
@@ -205,6 +209,39 @@ export function AclRulesPage() {
     }
   }
 
+  const handleMoveRule = async (ruleId: string, delta: -1 | 1) => {
+    const idx = rules.findIndex((x) => x.id === ruleId)
+    const nextIdx = idx + delta
+    if (idx < 0 || nextIdx < 0 || nextIdx >= rules.length) return
+    const nextOrder = [...rules]
+    const [item] = nextOrder.splice(idx, 1)
+    nextOrder.splice(nextIdx, 0, item)
+    setRules(nextOrder)
+    try {
+      await api.reorderRules(nextOrder.map((x) => x.id))
+      toast.success(t('Rule priority updated', '规则执行优先级已更新'))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Reorder failed')
+      loadData()
+    }
+  }
+
+  const handleImportRulesJson = async () => {
+    const raw = window.prompt(
+      t('Paste exported JSON rules array:', '请粘贴导出的自定义规则 JSON 数组：')
+    )
+    if (!raw) return
+    try {
+      const parsed = JSON.parse(raw)
+      if (!Array.isArray(parsed)) throw new Error('Expected JSON array')
+      const r = await api.importRules(parsed, false)
+      toast.success(t(`Imported ${r.imported} rules`, `成功导入 ${r.imported} 条规则`))
+      loadData()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Invalid JSON')
+    }
+  }
+
   const allowRules = rules.filter((r) => r.action === 'allow')
   const denyRules = rules.filter((r) => r.action !== 'allow')
   const filteredIps = ipLists.filter((x) => x.list_type === ipType)
@@ -220,7 +257,7 @@ export function AclRulesPage() {
             <TableHead>{t('Rule', '规则名称')}</TableHead>
             <TableHead>{t('Conditions', '匹配条件')}</TableHead>
             <TableHead>{t('Action / Score', '动作 / 评分')}</TableHead>
-            <TableHead>{t('Note', '备注')}</TableHead>
+            <TableHead>{t('Hits / Author', '命中 / 作者')}</TableHead>
             <TableHead className='pe-5 text-right'>
               {t('Actions', '操作')}
             </TableHead>
@@ -301,11 +338,34 @@ export function AclRulesPage() {
                       </span>
                     </div>
                   </TableCell>
-                  <TableCell className='max-w-xs truncate text-xs text-muted-foreground'>
-                    {r.comment || '-'}
+                  <TableCell className='text-xs text-muted-foreground whitespace-nowrap'>
+                    <div className='font-mono tabular-nums'>
+                      {t('Today', '今日')} {r.hits_today ?? 0} / {t('Total', '累计')} {r.hits_total ?? 0}
+                    </div>
+                    <div className='text-[11px]'>
+                      {r.author || 'admin'} · {r.phase === 'response' ? 'resp' : 'req'}
+                    </div>
                   </TableCell>
                   <TableCell className='pe-5 text-right whitespace-nowrap'>
                     <div className='inline-flex items-center gap-1'>
+                      <Button
+                        variant='ghost'
+                        size='icon'
+                        className='size-7'
+                        title={t('Move up', '上移优先级')}
+                        onClick={() => handleMoveRule(r.id, -1)}
+                      >
+                        <ArrowUp className='size-3.5' />
+                      </Button>
+                      <Button
+                        variant='ghost'
+                        size='icon'
+                        className='size-7'
+                        title={t('Move down', '下移优先级')}
+                        onClick={() => handleMoveRule(r.id, 1)}
+                      >
+                        <ArrowDown className='size-3.5' />
+                      </Button>
                       <Button
                         variant='ghost'
                         size='icon'
@@ -357,6 +417,23 @@ export function AclRulesPage() {
                 '统一管理放行白名单规则、多条件黑名单规则与 L0 IP/CIDR 名单组'
               )}
             </p>
+          </div>
+          <div className='flex items-center gap-2'>
+            <Button variant='outline' size='sm' className='h-8 text-xs' asChild>
+              <a href={api.rulesExportUrl()} download='nanowaf-custom-rules.json'>
+                <Download className='size-3.5' />
+                {t('Export', '导出')}
+              </a>
+            </Button>
+            <Button
+              variant='outline'
+              size='sm'
+              className='h-8 text-xs'
+              onClick={handleImportRulesJson}
+            >
+              <Upload className='size-3.5' />
+              {t('Import', '导入')}
+            </Button>
           </div>
           <div className='flex flex-wrap items-center gap-2'>
             <Button

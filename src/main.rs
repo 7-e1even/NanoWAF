@@ -94,6 +94,12 @@ enum Commands {
     CheckConfig {
         path: PathBuf,
     },
+    /// Run the built-in Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio
+    Mcp {
+        /// Optional path to TOML config file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -150,6 +156,7 @@ async fn main() -> Result<()> {
 
             let core = NanoWafCore::with_config_path(cfg.clone(), config_path);
             core.rules.spawn_hot_reload_watcher();
+            nanowaf::cluster::spawn_cluster_sync_loop(core.clone());
             let rs = core.rules.summary();
             info!(
                 "Starting NanoWAF (mode={:?}, proxy={}, admin={}, rules_v{}: {} web, {} agent_ua, {} lures, {} traps, fp_chaos={})",
@@ -255,6 +262,14 @@ async fn main() -> Result<()> {
                 cfg.routes.len(),
                 cfg.server.mode
             );
+        }
+        Commands::Mcp { config } => {
+            let cfg = match config.as_ref() {
+                Some(p) => AppConfig::load_from_file(p)?,
+                None => AppConfig::default(),
+            };
+            let core = NanoWafCore::with_config_path(cfg, config);
+            nanowaf::mcp::run_mcp_stdio_server(core).await?;
         }
     }
 

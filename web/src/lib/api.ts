@@ -1,19 +1,29 @@
 import type {
+  AccessLogEntry,
   AgentUaSigDef,
+  AiConfig,
+  AiEventAnalysis,
   AlertChannel,
   AlertConfig,
   ApiTokenItem,
+  AuditLogEntry,
   AuthMeResponse,
   AutoBanPolicySnapshot,
   CcRule,
   CertsListResponse,
+  ChallengeLogEntry,
+  ClusterConfig,
   ConsoleSecurityConfig,
+  ConsoleUserItem,
   CustomErrorPagesConfig,
   CustomRule,
   DashboardPostureResponse,
   DashboardResponse,
   DeclarativeRule,
+  DnsProviderConfig,
   EventScope,
+  GeoDbStatus,
+  GeoInfo,
   GlobalSsoConfig,
   GuardMode,
   InspectionDecision,
@@ -27,17 +37,26 @@ import type {
   PagedEventsResponse,
   PolicyModulesConfig,
   QuarantinedClientInfo,
+  ReportSchedule,
   RouteConfig,
   RuleBundleDetail,
   RuleBundleSummary,
+  RuleSubscription,
   SavedReport,
   SchemaRegistrySummary,
   SecurityEvent,
+  SiteGroup,
   SitesListResponse,
+  SlaveNodeStatus,
   SslCertConfig,
+  StorageConfig,
+  StorageStats,
+  StreamListenerStatus,
+  StreamRouteConfig,
   SystemSettingsResponse,
   TrapDef,
   UnifiedBansResponse,
+  UpstreamHealthStatus,
   WaitingRoomSiteStatus,
 } from '@/types/api'
 import { tr } from './i18n'
@@ -118,10 +137,40 @@ function unwrapArray<T>(data: unknown, ...keys: string[]): T[] {
 export const api = {
   // --- Auth ---
   authMe: () => request<AuthMeResponse>('/api/auth/me', {}, true),
-  login: (password: string) =>
-    request<{ ok: boolean; username?: string; error?: string }>(
+  getLoginCaptcha: () =>
+    request<{ ok: boolean; captcha_id: string; svg: string }>(
+      '/api/auth/captcha',
+      {},
+      true
+    ),
+  login: (
+    password: string,
+    opts?: {
+      username?: string
+      totp_code?: string
+      captcha_id?: string
+      captcha_code?: string
+    }
+  ) =>
+    request<{
+      ok: boolean
+      username?: string
+      role?: string
+      require_totp?: boolean
+      require_captcha?: boolean
+      error?: string
+    }>(
       '/api/auth/login',
-      { method: 'POST', body: JSON.stringify({ password }) },
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          username: opts?.username || 'admin',
+          password,
+          ...(opts?.totp_code ? { totp_code: opts.totp_code } : {}),
+          ...(opts?.captcha_id ? { captcha_id: opts.captcha_id } : {}),
+          ...(opts?.captcha_code ? { captcha_code: opts.captcha_code } : {}),
+        }),
+      },
       true
     ),
   logout: () =>
@@ -187,6 +236,56 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ upstream }),
     }),
+  getSitesHealth: () =>
+    request<{ items: UpstreamHealthStatus[] }>('/api/sites/health'),
+  probeSiteHealth: (id: string) =>
+    request<{ ok: boolean; items: UpstreamHealthStatus[] }>(
+      `/api/sites/${encodeURIComponent(id)}/health/probe`,
+      { method: 'POST' }
+    ),
+
+  // --- Site Groups ---
+  getSiteGroups: () => request<{ groups: SiteGroup[] }>('/api/site-groups'),
+  upsertSiteGroup: (group: SiteGroup) =>
+    request<{ ok: boolean; group: SiteGroup }>(
+      group.id ? `/api/site-groups/${encodeURIComponent(group.id)}` : '/api/site-groups',
+      {
+        method: group.id ? 'PUT' : 'POST',
+        body: JSON.stringify(group),
+      }
+    ),
+  deleteSiteGroup: (id: string) =>
+    request<{ ok: boolean; deleted: boolean; id: string }>(
+      `/api/site-groups/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+
+  // --- L4 TCP Stream Proxy Routes ---
+  getStreamRoutes: () =>
+    request<{ routes: StreamRouteConfig[]; statuses: StreamListenerStatus[] }>(
+      '/api/stream-routes'
+    ),
+  upsertStreamRoute: (route: StreamRouteConfig, isEdit = false) =>
+    request<{
+      ok: boolean
+      route: StreamRouteConfig
+      statuses: StreamListenerStatus[]
+    }>(
+      isEdit && route.id
+        ? `/api/stream-routes/${encodeURIComponent(route.id)}`
+        : '/api/stream-routes',
+      {
+        method: isEdit && route.id ? 'PUT' : 'POST',
+        body: JSON.stringify(route),
+      }
+    ),
+  deleteStreamRoute: (id: string) =>
+    request<{
+      ok: boolean
+      deleted: boolean
+      id: string
+      statuses: StreamListenerStatus[]
+    }>(`/api/stream-routes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   // --- SSL Certs ---
   getCerts: () => request<CertsListResponse>('/api/certs'),
@@ -200,11 +299,46 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  generateSelfSignedCert: (payload: { name: string; domains: string[] }) =>
+  generateSelfSignedCert: (payload: {
+    name: string
+    domains: string[]
+    key_algorithm?: string
+  }) =>
     request<{ ok: boolean; cert: SslCertConfig }>('/api/certs/self-signed', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  issueAcmeCert: (payload: {
+    name: string
+    domains: string[]
+    email: string
+    challenge_type: 'http-01' | 'dns-01'
+    dns_provider_id?: string | null
+    key_algorithm?: 'ECDSA' | 'RSA'
+    directory_url?: string | null
+    auto_renew?: boolean
+  }) =>
+    request<{ ok: boolean; cert: SslCertConfig }>('/api/certs/acme', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  renewAcmeCert: (id: string) =>
+    request<{ ok: boolean; cert: SslCertConfig }>(
+      `/api/certs/${encodeURIComponent(id)}/renew`,
+      { method: 'POST' }
+    ),
+  getDnsProviders: () =>
+    request<{ providers: DnsProviderConfig[] }>('/api/dns-providers'),
+  upsertDnsProvider: (prov: DnsProviderConfig) =>
+    request<{ ok: boolean; provider: DnsProviderConfig }>(
+      prov.id ? `/api/dns-providers/${encodeURIComponent(prov.id)}` : '/api/dns-providers',
+      { method: prov.id ? 'PUT' : 'POST', body: JSON.stringify(prov) }
+    ),
+  deleteDnsProvider: (id: string) =>
+    request<{ ok: boolean; deleted: boolean }>(
+      `/api/dns-providers/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
   deleteCert: (id: string) =>
     request<{ ok: boolean; deleted: boolean; id: string }>(
       `/api/certs/${encodeURIComponent(id)}`,
@@ -670,4 +804,204 @@ export const api = {
         body: JSON.stringify(sec),
       }
     ),
+
+  // --- Phase 2-6: Logs, Export, Storage, Schedules, GeoIP, Subscriptions, Replay, AI, RBAC, Cluster ---
+  eventsExportUrl: (format: 'csv' | 'jsonl', scope?: string) =>
+    `/api/events/export?format=${format}${scope && scope !== 'all' ? `&scope=${encodeURIComponent(scope)}` : ''}`,
+  getAccessLogs: (params: { page?: number; page_size?: number; ip?: string; path?: string; site?: string } = {}) => {
+    const sp = new URLSearchParams()
+    if (params.page) sp.set('page', String(params.page))
+    if (params.page_size) sp.set('page_size', String(params.page_size))
+    if (params.ip) sp.set('ip', params.ip)
+    if (params.path) sp.set('path', params.path)
+    if (params.site) sp.set('site', params.site)
+    return request<{ total: number; page: number; page_size: number; items: AccessLogEntry[] }>(
+      `/api/logs/access?${sp.toString()}`
+    )
+  },
+  getChallengeLogs: (params: { page?: number; page_size?: number; kind?: string; ip?: string } = {}) => {
+    const sp = new URLSearchParams()
+    if (params.page) sp.set('page', String(params.page))
+    if (params.page_size) sp.set('page_size', String(params.page_size))
+    if (params.kind) sp.set('kind', params.kind)
+    if (params.ip) sp.set('ip', params.ip)
+    return request<{ total: number; page: number; page_size: number; items: ChallengeLogEntry[] }>(
+      `/api/logs/challenges?${sp.toString()}`
+    )
+  },
+  getAuditLogs: (params: { page?: number; page_size?: number; actor?: string } = {}) => {
+    const sp = new URLSearchParams()
+    if (params.page) sp.set('page', String(params.page))
+    if (params.page_size) sp.set('page_size', String(params.page_size))
+    if (params.actor) sp.set('actor', params.actor)
+    return request<{ total: number; page: number; page_size: number; items: AuditLogEntry[] }>(
+      `/api/logs/audit?${sp.toString()}`
+    )
+  },
+  getStorage: () =>
+    request<{ config: StorageConfig; stats: StorageStats }>('/api/system/storage'),
+  updateStorage: (cfg: StorageConfig) =>
+    request<{ ok: boolean; config: StorageConfig }>('/api/system/storage', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+  cleanupStorage: () =>
+    request<{ ok: boolean; deleted_events: number; deleted_access_logs: number; stats: StorageStats }>(
+      '/api/system/storage/cleanup',
+      { method: 'POST' }
+    ),
+  getReportSchedules: () =>
+    request<{ schedules: ReportSchedule[] }>('/api/reports/schedules'),
+  upsertReportSchedule: (sched: ReportSchedule) =>
+    request<{ ok: boolean; schedule: ReportSchedule }>(
+      sched.id ? `/api/reports/schedules/${encodeURIComponent(sched.id)}` : '/api/reports/schedules',
+      { method: sched.id ? 'PUT' : 'POST', body: JSON.stringify(sched) }
+    ),
+  deleteReportSchedule: (id: string) =>
+    request<{ ok: boolean; deleted: boolean }>(
+      `/api/reports/schedules/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+
+  reorderRules: (ids: string[]) =>
+    request<{ ok: boolean; rules: CustomRule[] }>('/api/rules/reorder', {
+      method: 'PUT',
+      body: JSON.stringify({ ids }),
+    }),
+  rulesExportUrl: () => '/api/rules/export',
+  importRules: (rules: CustomRule[], replace = false) =>
+    request<{ ok: boolean; imported: number; total: number }>('/api/rules/import', {
+      method: 'POST',
+      body: JSON.stringify({ rules, replace }),
+    }),
+
+  getGeoStatus: () =>
+    request<{ status: GeoDbStatus; config: { city_db_path?: string | null; asn_db_path?: string | null } }>(
+      '/api/geo/status'
+    ),
+  lookupGeo: (ip: string) =>
+    request<{ ok: boolean; ip: string; geo: GeoInfo }>('/api/geo/lookup', {
+      method: 'POST',
+      body: JSON.stringify({ ip }),
+    }),
+  uploadGeoDb: (payload: {
+    kind?: 'city' | 'asn'
+    data_base64?: string
+    city_db_path?: string
+    asn_db_path?: string
+  }) =>
+    request<{ ok: boolean; status: GeoDbStatus }>('/api/geo/upload', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getRuleSubscriptions: () =>
+    request<{ subscriptions: RuleSubscription[] }>('/api/rule-subscriptions'),
+  upsertRuleSubscription: (sub: RuleSubscription) =>
+    request<{ ok: boolean; subscription: RuleSubscription }>(
+      sub.id ? `/api/rule-subscriptions/${encodeURIComponent(sub.id)}` : '/api/rule-subscriptions',
+      { method: sub.id ? 'PUT' : 'POST', body: JSON.stringify(sub) }
+    ),
+  syncRuleSubscription: (id: string) =>
+    request<{ ok: boolean; subscription: RuleSubscription }>(
+      `/api/rule-subscriptions/${encodeURIComponent(id)}/sync`,
+      { method: 'POST' }
+    ),
+  deleteRuleSubscription: (id: string) =>
+    request<{ ok: boolean; deleted: boolean }>(
+      `/api/rule-subscriptions/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+
+  replayEvent: (id: string) =>
+    request<{
+      ok: boolean
+      original_request_id: string
+      original_action: string
+      original_score: number
+      replay: InspectionDecision
+    }>(`/api/events/${encodeURIComponent(id)}/replay`, { method: 'POST' }),
+  aiAnalyzeEvent: (id: string) =>
+    request<{ ok: boolean; request_id: string; analysis: AiEventAnalysis }>(
+      `/api/events/${encodeURIComponent(id)}/ai-analyze`,
+      { method: 'POST' }
+    ),
+  getTamperDiff: (siteId: string, path = '/', live = false) =>
+    request<{
+      ok: boolean
+      path: string
+      tampered: boolean
+      expected_sha256: string
+      actual_sha256: string
+      diff: { kind: string; line_no: number; text: string }[]
+    }>(
+      `/api/sites/${encodeURIComponent(siteId)}/tamper/diff?path=${encodeURIComponent(path)}&live=${live}`
+    ),
+
+  getConsoleUsers: () =>
+    request<{ users: ConsoleUserItem[]; roles: string[] }>('/api/console/users'),
+  createConsoleUser: (payload: {
+    username: string
+    password: string
+    role: string
+    enabled?: boolean
+  }) =>
+    request<{ ok: boolean; user: ConsoleUserItem }>('/api/console/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateConsoleUser: (
+    id: string,
+    payload: { role?: string; enabled?: boolean; password?: string; totp_enabled?: boolean }
+  ) =>
+    request<{ ok: boolean; user: ConsoleUserItem }>(
+      `/api/console/users/${encodeURIComponent(id)}`,
+      { method: 'PUT', body: JSON.stringify(payload) }
+    ),
+  deleteConsoleUser: (id: string) =>
+    request<{ ok: boolean; deleted: boolean }>(
+      `/api/console/users/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+  setupUserTotp: (id: string) =>
+    request<{ ok: boolean; secret: string; otpauth_uri: string }>(
+      `/api/console/users/${encodeURIComponent(id)}/totp/setup`,
+      { method: 'POST' }
+    ),
+  verifyUserTotp: (id: string, code: string) =>
+    request<{ ok: boolean; totp_enabled: boolean; user: ConsoleUserItem }>(
+      `/api/console/users/${encodeURIComponent(id)}/totp/verify`,
+      { method: 'POST', body: JSON.stringify({ code }) }
+    ),
+
+  getCluster: () =>
+    request<{ config: ClusterConfig; slaves: SlaveNodeStatus[]; version: string }>(
+      '/api/cluster'
+    ),
+  updateCluster: (cfg: ClusterConfig) =>
+    request<{ ok: boolean; config: ClusterConfig }>('/api/cluster', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+  regenerateClusterToken: () =>
+    request<{ ok: boolean; pairing_token: string }>('/api/cluster/pairing-token', {
+      method: 'POST',
+    }),
+  syncClusterNow: () =>
+    request<{ ok: boolean; applied: boolean; config: ClusterConfig }>(
+      '/api/cluster/sync-now',
+      { method: 'POST' }
+    ),
+  deleteClusterSlave: (id: string) =>
+    request<{ ok: boolean; deleted: boolean }>(
+      `/api/cluster/slaves/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+
+  getAiConfig: () => request<AiConfig>('/api/ai'),
+  updateAiConfig: (ai: AiConfig) =>
+    request<{ ok: boolean; ai: AiConfig }>('/api/ai', {
+      method: 'PUT',
+      body: JSON.stringify(ai),
+    }),
 }

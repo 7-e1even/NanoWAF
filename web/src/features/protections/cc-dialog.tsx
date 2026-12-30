@@ -36,6 +36,12 @@ function emptyCc(): CcRule {
     enabled: true,
     site_id: null,
     path_prefix: '/',
+    rule_type: 'rate',
+    error_status_codes: [],
+    count_by: 'ip',
+    session_key: '',
+    block_scope: 'site',
+    user_agent_contains: '',
     window_secs: 60,
     max_requests: 120,
     action: 'challenge',
@@ -145,6 +151,91 @@ export function CcDialog({
 
           <div className='grid gap-4 sm:grid-cols-3'>
             <div className='grid gap-2'>
+              <Label>{t('Rule Mode', '规则模式')}</Label>
+              <Select
+                value={rule.rule_type ?? 'rate'}
+                onValueChange={(v) => setRule({ ...rule, rule_type: v })}
+              >
+                <SelectTrigger className='w-full'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='rate'>{t('Request Frequency', '请求频次限速')}</SelectItem>
+                  <SelectItem value='error_rate'>{t('Error Status Rate', '高频错误状态码')}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className='grid gap-2'>
+              <Label>{t('Count Dimension', '统计维度')}</Label>
+              <Select
+                value={rule.count_by ?? 'ip'}
+                onValueChange={(v) => setRule({ ...rule, count_by: v })}
+              >
+                <SelectTrigger className='w-full'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='ip'>{t('Client IP', '源 IP')}</SelectItem>
+                  <SelectItem value='session_cookie'>{t('Session Cookie', 'Session Cookie')}</SelectItem>
+                  <SelectItem value='session_header'>{t('Request Header', '自定义 Header')}</SelectItem>
+                  <SelectItem value='session_query'>{t('Query Parameter', 'Query 参数')}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className='grid gap-2'>
+              <Label>{t('Block Scope', '封禁范围')}</Label>
+              <Select
+                value={rule.block_scope ?? 'site'}
+                onValueChange={(v) => setRule({ ...rule, block_scope: v })}
+              >
+                <SelectTrigger className='w-full'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='site'>{t('Entire Site', '全站点封禁')}</SelectItem>
+                  <SelectItem value='matched_url'>{t('Matched URL Only', '仅拦截当前路径')}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          {((rule.count_by && rule.count_by !== 'ip') || rule.rule_type === 'error_rate') && (
+            <div className='grid gap-4 sm:grid-cols-2'>
+              {rule.count_by && rule.count_by !== 'ip' && (
+                <div className='grid gap-2'>
+                  <Label>{t('Session Key Name', '会话键名')}</Label>
+                  <Input
+                    value={rule.session_key ?? ''}
+                    onChange={(e) => setRule({ ...rule, session_key: e.target.value })}
+                    placeholder='JSESSIONID / X-Session-Token'
+                    className='font-mono text-xs'
+                  />
+                </div>
+              )}
+              {rule.rule_type === 'error_rate' && (
+                <div className='grid gap-2'>
+                  <Label>{t('Error Status Codes (comma, empty=4xx/5xx)', '错误状态码（逗号分隔，空=全部 4xx/5xx）')}</Label>
+                  <Input
+                    value={(rule.error_status_codes || []).join(',')}
+                    onChange={(e) =>
+                      setRule({
+                        ...rule,
+                        error_status_codes: e.target.value
+                          .split(',')
+                          .map((x) => Number(x.trim()))
+                          .filter((n) => Number.isFinite(n) && n >= 400 && n < 600),
+                      })
+                    }
+                    placeholder='404, 401, 500'
+                    className='font-mono text-xs'
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className='grid gap-4 sm:grid-cols-3'>
+            <div className='grid gap-2'>
               <Label>{t('Path Prefix', '路径前缀')}</Label>
               <Input
                 value={rule.path_prefix}
@@ -156,15 +247,16 @@ export function CcDialog({
               />
             </div>
             <div className='grid gap-2'>
-              <Label>{t('Window (s)', '窗口 (秒)')}</Label>
+              <Label>{t('Window (1-1800s)', '窗口 (1-1800秒)')}</Label>
               <Input
                 type='number'
                 min={1}
+                max={1800}
                 value={rule.window_secs}
                 onChange={(e) =>
                   setRule({
                     ...rule,
-                    window_secs: Number(e.target.value) || 60,
+                    window_secs: Math.min(1800, Math.max(1, Number(e.target.value) || 60)),
                   })
                 }
               />

@@ -7,13 +7,14 @@
 
 use crate::config::{
     bytes_to_hex, constant_time_eq, verify_password, CcAction, CcRule, CustomErrorPagesConfig,
-    RouteConfig, SiteAuthConfig, SiteCaptchaConfig, SiteDynamicConfig,
+    IpFeedGroup, RouteConfig, SiteAuthConfig, SiteCaptchaConfig, SiteDynamicConfig,
 };
+use crate::normalize::ip_matches_any_cidr;
 use crate::proxy::vip::render_custom_html_template;
 use base64::Engine;
 use dashmap::DashMap;
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -90,10 +91,34 @@ pub fn captcha_applies_to_path(cfg: &SiteCaptchaConfig, path: &str) -> bool {
     cfg.paths.iter().any(|p| !p.is_empty() && path.starts_with(p))
 }
 
+fn consumed_tickets() -> &'static DashMap<String, Instant> {
+    static CONSUMED: OnceLock<DashMap<String, Instant>> = OnceLock::new();
+    CONSUMED.get_or_init(DashMap::new)
+}
+
+pub fn normalize_challenge_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "slide" => "slide",
+        "strict" => "strict",
+        _ => "pow",
+    }
+}
+
 pub fn issue_captcha_cookie(site_id: &str, client_ip: &str, ua: &str, ttl_secs: u64) -> String {
+    issue_captcha_cookie_with_mode(site_id, "pow", client_ip, ua, ttl_secs)
+}
+
+pub fn issue_captcha_cookie_with_mode(
+    site_id: &str,
+    mode: &str,
+    client_ip: &str,
+    ua: &str,
+    ttl_secs: u64,
+) -> String {
     let exp = now_unix_secs() + ttl_secs.max(60);
     let ua_hash = &hmac_sha256_hex(ua)[..12];
-    let payload = format!("{site_id}|{client_ip}|{ua_hash}|{exp}");
+    let norm = normalize_challenge_mode(mode);
+    let payload = format!("{site_id}|{client_ip}|{ua_hash}|{exp}|{norm}");
     let mac = &hmac_sha256_hex(&format!("cap:{payload}"))[..32];
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.as_bytes());
     format!("{encoded}.{mac}")
@@ -102,6 +127,16 @@ pub fn issue_captcha_cookie(site_id: &str, client_ip: &str, ua: &str, ttl_secs: 
 pub fn has_valid_captcha_cookie(
     cookie_header: Option<&str>,
     site_id: &str,
+    client_ip: &str,
+    ua: &str,
+) -> bool {
+    has_valid_captcha_cookie_for_mode(cookie_header, site_id, "pow", client_ip, ua)
+}
+
+pub fn has_valid_captcha_cookie_for_mode(
+    cookie_header: Option<&str>,
+    site_id: &str,
+    required_mode: &str,
     client_ip: &str,
     ua: &str,
 ) -> bool {
@@ -122,7 +157,7 @@ pub fn has_valid_captcha_cookie(
         return false;
     }
     let parts: Vec<&str> = payload.split('|').collect();
-    if parts.len() != 4 {
+    if parts.len() != 4 && parts.len() != 5 {
         return false;
     }
     let Ok(exp) = parts[3].parse::<u64>() else {
@@ -132,14 +167,37 @@ pub fn has_valid_captcha_cookie(
         return false;
     }
     let ua_hash = &hmac_sha256_hex(ua)[..12];
-    parts[0] == site_id && parts[1] == client_ip && parts[2] == ua_hash
+    if parts[0] != site_id || parts[1] != client_ip || parts[2] != ua_hash {
+        return false;
+    }
+    let tok_mode = parts.get(4).copied().unwrap_or("pow");
+    let rank = |m: &str| match normalize_challenge_mode(m) {
+        "strict" => 3u8,
+        "slide" => 2u8,
+        _ => 1u8,
+    };
+    rank(tok_mode) >= rank(required_mode)
 }
 
 pub fn issue_challenge_ticket(site_id: &str, client_ip: &str, difficulty: u8) -> (String, String) {
+    issue_challenge_ticket_with_mode(site_id, "pow", client_ip, difficulty)
+}
+
+pub fn issue_challenge_ticket_with_mode(
+    site_id: &str,
+    mode: &str,
+    client_ip: &str,
+    difficulty: u8,
+) -> (String, String) {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let ts = now_unix_secs();
-    let diff = difficulty.clamp(6, 20);
-    let data = format!("{nonce}|{site_id}|{client_ip}|{diff}|{ts}");
+    let norm = normalize_challenge_mode(mode);
+    let diff = if norm == "strict" {
+        difficulty.clamp(12, 20)
+    } else {
+        difficulty.clamp(6, 20)
+    };
+    let data = format!("{nonce}|{site_id}|{client_ip}|{diff}|{ts}|{norm}");
     let sig = &hmac_sha256_hex(&format!("chal:{data}"))[..32];
     let ticket = format!(
         "{}.{sig}",
@@ -154,6 +212,15 @@ pub fn verify_challenge_solution(
     site_id: &str,
     client_ip: &str,
 ) -> Result<(), &'static str> {
+    verify_challenge_solution_with_mode(ticket, solution, site_id, client_ip).map(|_| ())
+}
+
+pub fn check_challenge_solution_with_mode(
+    ticket: &str,
+    solution: &str,
+    site_id: &str,
+    client_ip: &str,
+) -> Result<(&'static str, String), &'static str> {
     let (b64, sig) = ticket.split_once('.').ok_or("malformed_ticket")?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(b64)
@@ -164,12 +231,13 @@ pub fn verify_challenge_solution(
         return Err("invalid_ticket_signature");
     }
     let parts: Vec<&str> = data.split('|').collect();
-    if parts.len() != 5 {
+    if parts.len() != 5 && parts.len() != 6 {
         return Err("invalid_ticket_fields");
     }
     let (nonce, t_site, t_ip) = (parts[0], parts[1], parts[2]);
     let diff: u8 = parts[3].parse().map_err(|_| "bad_difficulty")?;
     let ts: u64 = parts[4].parse().map_err(|_| "bad_timestamp")?;
+    let mode = normalize_challenge_mode(parts.get(5).copied().unwrap_or("pow"));
 
     if now_unix_secs().saturating_sub(ts) > 300 {
         return Err("challenge_expired");
@@ -186,7 +254,35 @@ pub fn verify_challenge_solution(
     if !has_leading_zero_bits(&digest, diff) {
         return Err("invalid_pow_solution");
     }
-    Ok(())
+
+    if consumed_tickets().contains_key(nonce) {
+        return Err("ticket_replayed");
+    }
+
+    Ok((mode, nonce.to_string()))
+}
+
+/// Atomically mark a verified challenge nonce as redeemed (single-use anti-replay).
+pub fn consume_challenge_nonce(nonce: &str) -> bool {
+    let store = consumed_tickets();
+    let now = Instant::now();
+    if store.len() > 20_000 {
+        store.retain(|_, seen| now.duration_since(*seen) < Duration::from_secs(360));
+    }
+    store.insert(nonce.to_string(), now).is_none()
+}
+
+pub fn verify_challenge_solution_with_mode(
+    ticket: &str,
+    solution: &str,
+    site_id: &str,
+    client_ip: &str,
+) -> Result<&'static str, &'static str> {
+    let (mode, nonce) = check_challenge_solution_with_mode(ticket, solution, site_id, client_ip)?;
+    if !consume_challenge_nonce(&nonce) {
+        return Err("ticket_replayed");
+    }
+    Ok(mode)
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
@@ -204,6 +300,47 @@ pub struct ChallengeTelemetry {
     pub dwell_ms: u64,
     pub solve_ms: u64,
     pub plugins_count: u32,
+    pub slide_duration_ms: u64,
+    pub slide_track_len: u32,
+    pub slide_distance: i32,
+    pub slide_points: Vec<[i64; 3]>,
+}
+
+/// Evaluate slider drag trajectory for `"slide"` / `"strict"` anti-bot challenge modes.
+pub fn evaluate_slide_telemetry(tel: &ChallengeTelemetry) -> Result<(), &'static str> {
+    if tel.trusted_click == Some(false) {
+        return Err("untrusted_synthetic_slide");
+    }
+    if tel.slide_duration_ms < 100 || tel.slide_duration_ms > 30_000 {
+        return Err("abnormal_slide_duration");
+    }
+    if tel.slide_track_len >= 60 {
+        let min_dist = ((tel.slide_track_len as f64) * 0.72) as i32;
+        if tel.slide_distance < min_dist {
+            return Err("incomplete_slide_distance");
+        }
+    }
+    if tel.slide_points.len() < 4 {
+        return Err("insufficient_trajectory_samples");
+    }
+    let first_x = tel.slide_points.first().map(|p| p[0]).unwrap_or(0);
+    let last_x = tel.slide_points.last().map(|p| p[0]).unwrap_or(0);
+    if last_x - first_x < 40 {
+        return Err("trajectory_range_too_small");
+    }
+    let mut dxs = Vec::with_capacity(tel.slide_points.len());
+    let mut dts = Vec::with_capacity(tel.slide_points.len());
+    for w in tel.slide_points.windows(2) {
+        dxs.push(w[1][0] - w[0][0]);
+        dts.push((w[1][2] - w[0][2]).max(1));
+    }
+    if dxs.len() >= 5
+        && dxs.windows(2).all(|w| w[0] == w[1])
+        && dts.windows(2).all(|w| w[0] == w[1])
+    {
+        return Err("robotic_constant_velocity");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -286,6 +423,136 @@ pub fn has_leading_zero_bits(hash: &[u8], bits: u8) -> bool {
 }
 
 const BRAND_LOGO_SVG: &str = include_str!("../../assets/logo.svg");
+
+pub fn build_captcha_page_with_mode(
+    site_id: &str,
+    site_name: &str,
+    mode: &str,
+    client_ip: &str,
+    difficulty: u8,
+    redirect_uri: &str,
+) -> String {
+    let norm = normalize_challenge_mode(mode);
+    if norm == "pow" {
+        return build_captcha_page(site_id, site_name, client_ip, difficulty, redirect_uri);
+    }
+    let diff = if norm == "strict" {
+        difficulty.clamp(12, 20)
+    } else {
+        difficulty.clamp(6, 20)
+    };
+    let (nonce, ticket) = issue_challenge_ticket_with_mode(site_id, norm, client_ip, diff);
+    let safe_site = html_escape(site_name);
+    let safe_redirect = html_escape(redirect_uri);
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Human Verification · {safe_site}</title>
+<style>
+  *{{box-sizing:border-box}}
+  body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#fafafa;color:#09090b;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}}
+  .card{{width:100%;max-width:420px;background:#fff;border:1px solid #e4e4e7;border-radius:12px;padding:32px;text-align:center}}
+  .shield{{width:64px;height:64px;margin:0 auto 16px;display:flex;align-items:center;justify-content:center}}
+  .shield svg{{width:64px;height:64px}}
+  h1{{font-size:20px;font-weight:600;margin:0 0 8px}}
+  p{{font-size:13px;color:#71717a;margin:0 0 24px;line-height:1.5}}
+  .track{{position:relative;height:44px;border-radius:8px;background:#f4f4f5;border:1px solid #d4d4d8;overflow:hidden;user-select:none;touch-action:none}}
+  .fill{{position:absolute;left:0;top:0;bottom:0;width:0;background:#18181b;transition:width .05s}}
+  .label{{position:relative;z-index:1;line-height:42px;font-size:13px;font-weight:500;color:#27272a;pointer-events:none}}
+  .thumb{{position:absolute;left:2px;top:2px;width:40px;height:38px;border-radius:6px;background:#09090b;color:#fff;display:flex;align-items:center;justify-content:center;cursor:grab;z-index:2;font-weight:700}}
+  .meta{{margin-top:20px;font-size:11px;color:#a1a1aa}}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="shield">{BRAND_LOGO_SVG}</div>
+  <h1>Human Verification</h1>
+  <p>Protecting <b>{safe_site}</b>. Drag the slider to the right to verify your browser.</p>
+  <div class="track" id="track"><div class="fill" id="fill"></div><div class="label" id="status">Slide right to verify</div><div class="thumb" id="thumb">&rarr;</div></div>
+  <div class="meta">Protected by NanoWAF • Anti-Bot ({norm})</div>
+</div>
+<script>
+const NONCE = "{nonce}";
+const TICKET = "{ticket}";
+const DIFF = {diff};
+const REDIRECT = "{safe_redirect}";
+const LOADED_AT = performance.now();
+function sha256(ascii) {{
+  function rr(v, a) {{ return (v >>> a) | (v << (32 - a)); }}
+  const maxW = Math.pow(2, 32); let i, j, res = []; const w = [], bitLen = ascii.length * 8;
+  const h = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const k = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+  ascii += '\x80'; while (ascii.length % 64 - 56) ascii += '\x00';
+  for (i = 0; i < ascii.length; i++) {{ j = ascii.charCodeAt(i); w[i >> 2] |= j << ((3 - i) % 4) * 8; }}
+  w[w.length] = (bitLen / maxW) | 0; w[w.length] = bitLen;
+  for (j = 0; j < w.length;) {{
+    const blk = w.slice(j, j += 16), old = h.slice(0);
+    for (i = 0; i < 64; i++) {{
+      const w15 = blk[i - 15], w2 = blk[i - 2], a = h[0], e = h[4];
+      const t1 = h[7] + (rr(e, 6) ^ rr(e, 11) ^ rr(e, 25)) + ((e & h[5]) ^ ((~e) & h[6])) + k[i] + (blk[i] = (i < 16) ? blk[i] : (blk[i - 16] + (rr(w15, 7) ^ rr(w15, 18) ^ (w15 >>> 3)) + blk[i - 7] + (rr(w2, 17) ^ rr(w2, 19) ^ (w2 >>> 10))) | 0);
+      const t2 = (rr(a, 2) ^ rr(a, 13) ^ rr(a, 22)) + ((a & h[1]) ^ (a & h[2]) ^ (h[1] & h[2]));
+      h.unshift((t1 + t2) | 0); h[4] = (h[4] + t1) | 0; h.pop();
+    }}
+    for (i = 0; i < 8; i++) h[i] = (h[i] + old[i]) | 0;
+  }}
+  for (i = 0; i < 8; i++) for (j = 3; j >= 0; j--) res.push((h[i] >> (j * 8)) & 255);
+  return res;
+}}
+function checkBits(b, bits) {{
+  const f = Math.floor(bits / 8), r = bits % 8;
+  for (let i = 0; i < f; i++) if (b[i] !== 0) return false;
+  return r === 0 || ((b[f] & ((0xff << (8 - r)) & 0xff)) === 0);
+}}
+(function() {{
+  const thumb = document.getElementById('thumb'), track = document.getElementById('track'), fill = document.getElementById('fill'), status = document.getElementById('status');
+  let down = false, sx = 0, st = 0, trusted = false, pts = [];
+  const maxX = () => Math.max(80, track.clientWidth - 44);
+  thumb.addEventListener('pointerdown', (e) => {{
+    down = true; sx = e.clientX; st = Date.now(); trusted = Boolean(e.isTrusted);
+    pts = [[0, Math.round(e.clientY), 0]]; thumb.setPointerCapture(e.pointerId);
+  }});
+  thumb.addEventListener('pointermove', (e) => {{
+    if (!down) return;
+    const dx = Math.max(0, Math.min(maxX(), Math.round(e.clientX - sx)));
+    thumb.style.left = (dx + 2) + 'px'; fill.style.width = (dx + 22) + 'px';
+    if (pts.length < 120) pts.push([dx, Math.round(e.clientY), Date.now() - st]);
+  }});
+  const finish = async (e) => {{
+    if (!down) return; down = false;
+    const dx = Math.max(0, Math.min(maxX(), Math.round(e.clientX - sx)));
+    const span = maxX();
+    if (dx < span * 0.8) {{ thumb.style.left = '2px'; fill.style.width = '0px'; return; }}
+    status.textContent = 'Verifying...';
+    const t0 = performance.now(); let sol = 0;
+    while (!checkBits(sha256(NONCE + ':' + sol), DIFF)) {{ sol++; if (sol % 2000 === 0) await new Promise(r => setTimeout(r, 0)); }}
+    const solveMs = Math.round(performance.now() - t0);
+    const telemetry = {{
+      webdriver: Boolean(navigator.webdriver), automation_flags: 0,
+      headless_viewport: window.outerWidth === 0 && window.outerHeight === 0,
+      screen_zero: !window.screen || window.screen.width === 0,
+      chrome_incoherent: false, languages_empty: !navigator.languages || navigator.languages.length === 0,
+      trusted_click: trusted && Boolean(e.isTrusted), pointer_events: pts.length, click_coords_nonzero: true,
+      dwell_ms: Math.max(0, Math.round(performance.now() - LOADED_AT - solveMs)), solve_ms: solveMs,
+      plugins_count: navigator.plugins ? navigator.plugins.length : 0,
+      slide_duration_ms: Date.now() - st, slide_track_len: span, slide_distance: dx, slide_points: pts
+    }};
+    const resp = await fetch('{CHALLENGE_VERIFY_PATH}', {{
+      method: 'POST', headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ ticket: TICKET, solution: String(sol), redirect: REDIRECT, telemetry }})
+    }});
+    if (resp.ok) {{ status.style.color = '#fff'; status.textContent = 'Verified'; window.location.href = REDIRECT || '/'; }}
+    else {{ thumb.style.left = '2px'; fill.style.width = '0px'; status.textContent = 'Verification failed, slide again'; }}
+  }};
+  thumb.addEventListener('pointerup', finish); thumb.addEventListener('pointercancel', finish);
+}})();
+</script>
+</body>
+</html>"#
+    )
+}
 
 pub fn build_captcha_page(
     site_id: &str,
@@ -744,6 +1011,39 @@ impl CcLimiter {
         client_ip: &str,
         extra_rules: &[CcRule],
     ) -> Option<CcDecision> {
+        let empty_headers = HashMap::new();
+        self.evaluate_rich(
+            route,
+            path,
+            client_ip,
+            "",
+            None,
+            &empty_headers,
+            "",
+            extra_rules,
+            &[],
+        )
+    }
+
+    /// Rich SafeLine-parity CC evaluator:
+    /// - Supports Session-based counting (`ip`, `session_cookie`, `session_header`, `session_query`)
+    /// - Supports `window_secs` up to 1800s (30 minutes)
+    /// - Supports `block_scope` (`site` vs `matched_url`)
+    /// - Supports `user_agent_contains`, `ip_group_id` matching, and `exempt_ip_groups` bypass
+    /// - Enforces active bans triggered by `error_rate` rules
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_rich(
+        &self,
+        route: &RouteConfig,
+        path: &str,
+        client_ip: &str,
+        ua: &str,
+        cookie_header: Option<&str>,
+        header_map: &HashMap<String, String>,
+        query: &str,
+        extra_rules: &[CcRule],
+        ip_groups: &[IpFeedGroup],
+    ) -> Option<CcDecision> {
         let now = Instant::now();
 
         // Check active per-site CC rule first
@@ -751,8 +1051,9 @@ impl CcLimiter {
             let key = format!("site:{}:{}", route.id, client_ip);
             if let Some(hit) = self.check_bucket(
                 &key,
+                None,
                 now,
-                route.cc.window_secs.max(1),
+                route.cc.window_secs.clamp(1, 1800),
                 route.cc.max_requests,
                 route.cc.action,
                 route.cc.ban_secs,
@@ -767,19 +1068,56 @@ impl CcLimiter {
             if !rule.enabled || rule.max_requests == 0 {
                 continue;
             }
-            if let Some(ref sid) = rule.site_id {
-                if !sid.is_empty() && sid != &route.id && sid != &route.name {
-                    continue;
-                }
-            }
-            if !path.starts_with(&rule.path_prefix) {
+            if !cc_rule_matches_site(rule, route) {
                 continue;
             }
-            let key = format!("rule:{}:{}", rule.id, client_ip);
+            if cc_ip_is_exempt(client_ip, &rule.exempt_ip_groups, ip_groups) {
+                continue;
+            }
+            if !cc_ip_matches_group(client_ip, rule.ip_group_id.as_deref(), ip_groups) {
+                continue;
+            }
+            if !rule.user_agent_contains.trim().is_empty()
+                && !ua
+                    .to_ascii_lowercase()
+                    .contains(&rule.user_agent_contains.trim().to_ascii_lowercase())
+            {
+                continue;
+            }
+
+            let entity = resolve_cc_entity(rule, client_ip, cookie_header, header_map, query);
+            let rule_key = format!("rule:{}:{}:{}", rule.id, route.id, entity);
+            let site_ban_key = if rule.block_scope.eq_ignore_ascii_case("matched_url") {
+                None
+            } else {
+                Some(format!("ccsite:{}:{}:{}", rule.id, route.id, entity))
+            };
+            let path_matches = path.starts_with(&rule.path_prefix);
+
+            // Check site-wide active ban even if current path differs from `rule.path_prefix`
+            if let Some(ref sbk) = site_ban_key {
+                if let Some(hit) = self.check_active_ban(sbk, now, rule.window_secs.clamp(1, 1800), rule.max_requests) {
+                    return Some(hit);
+                }
+            }
+
+            if !path_matches {
+                continue;
+            }
+
+            // For `error_rate` rules, do NOT increment counter during request phase — only enforce existing bans!
+            if rule.rule_type.eq_ignore_ascii_case("error_rate") {
+                if let Some(hit) = self.check_active_ban(&rule_key, now, rule.window_secs.clamp(1, 1800), rule.max_requests) {
+                    return Some(hit);
+                }
+                continue;
+            }
+
             if let Some(hit) = self.check_bucket(
-                &key,
+                &rule_key,
+                site_ban_key.as_deref(),
                 now,
-                rule.window_secs.max(1),
+                rule.window_secs.clamp(1, 1800),
                 rule.max_requests,
                 rule.action,
                 rule.ban_secs,
@@ -791,16 +1129,93 @@ impl CcLimiter {
         None
     }
 
+    /// Post-upstream recorder for SafeLine-style high-frequency error status code limiting (`rule_type == "error_rate"`).
+    /// Returns the triggered `CcDecision` when an error-rate threshold is exceeded and a ban/action is activated.
     #[allow(clippy::too_many_arguments)]
-    fn check_bucket(
+    pub fn record_upstream_status_for_error_cc(
+        &self,
+        route: &RouteConfig,
+        path: &str,
+        status_code: u16,
+        client_ip: &str,
+        ua: &str,
+        cookie_header: Option<&str>,
+        header_map: &HashMap<String, String>,
+        query: &str,
+        extra_rules: &[CcRule],
+        ip_groups: &[IpFeedGroup],
+    ) -> Option<CcDecision> {
+        let now = Instant::now();
+        for rule in extra_rules {
+            if !rule.enabled
+                || rule.max_requests == 0
+                || !rule.rule_type.eq_ignore_ascii_case("error_rate")
+            {
+                continue;
+            }
+            let status_hit = if rule.error_status_codes.is_empty() {
+                (400..600).contains(&status_code)
+            } else {
+                rule.error_status_codes.contains(&status_code)
+            };
+            if !status_hit {
+                continue;
+            }
+            if !cc_rule_matches_site(rule, route) || !path.starts_with(&rule.path_prefix) {
+                continue;
+            }
+            if cc_ip_is_exempt(client_ip, &rule.exempt_ip_groups, ip_groups) {
+                continue;
+            }
+            if !cc_ip_matches_group(client_ip, rule.ip_group_id.as_deref(), ip_groups) {
+                continue;
+            }
+            if !rule.user_agent_contains.trim().is_empty()
+                && !ua
+                    .to_ascii_lowercase()
+                    .contains(&rule.user_agent_contains.trim().to_ascii_lowercase())
+            {
+                continue;
+            }
+
+            let entity = resolve_cc_entity(rule, client_ip, cookie_header, header_map, query);
+            let rule_key = format!("rule:{}:{}:{}", rule.id, route.id, entity);
+            let site_ban_key = if rule.block_scope.eq_ignore_ascii_case("matched_url") {
+                None
+            } else {
+                Some(format!("ccsite:{}:{}:{}", rule.id, route.id, entity))
+            };
+            let ban_secs = rule.ban_secs.max(60);
+            if let Some(hit) = self.check_bucket(
+                &rule_key,
+                site_ban_key.as_deref(),
+                now,
+                rule.window_secs.clamp(1, 1800),
+                rule.max_requests,
+                rule.action,
+                ban_secs,
+                rule.name.clone(),
+            ) {
+                // Ensure error-rate rules also persist Challenge bans for `ban_secs` so subsequent requests are challenged
+                if rule.action == CcAction::Challenge {
+                    let ban_until = now + Duration::from_secs(ban_secs);
+                    self.bans.insert(rule_key, (ban_until, rule.action, rule.name.clone()));
+                    if let Some(sbk) = site_ban_key {
+                        self.bans.insert(sbk, (ban_until, rule.action, rule.name.clone()));
+                    }
+                }
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    fn check_active_ban(
         &self,
         key: &str,
         now: Instant,
         window_secs: u64,
         max_requests: u32,
-        action: CcAction,
-        ban_secs: u64,
-        rule_name: String,
     ) -> Option<CcDecision> {
         if let Some(ban) = self.bans.get(key) {
             if now < ban.0 {
@@ -815,6 +1230,24 @@ impl CcLimiter {
             }
         }
         self.bans.remove(key);
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_bucket(
+        &self,
+        key: &str,
+        site_ban_key: Option<&str>,
+        now: Instant,
+        window_secs: u64,
+        max_requests: u32,
+        action: CcAction,
+        ban_secs: u64,
+        rule_name: String,
+    ) -> Option<CcDecision> {
+        if let Some(hit) = self.check_active_ban(key, now, window_secs, max_requests) {
+            return Some(hit);
+        }
 
         let window = Duration::from_secs(window_secs);
         let cutoff = now.checked_sub(window).unwrap_or(now);
@@ -830,10 +1263,13 @@ impl CcLimiter {
         let count = entry.len() as u32;
         if count > max_requests {
             if ban_secs > 0 && action != CcAction::Challenge {
-                self.bans.insert(
-                    key.to_string(),
-                    (now + Duration::from_secs(ban_secs), action, rule_name.clone()),
-                );
+                let until = now + Duration::from_secs(ban_secs);
+                self.bans
+                    .insert(key.to_string(), (until, action, rule_name.clone()));
+                if let Some(sbk) = site_ban_key {
+                    self.bans
+                        .insert(sbk.to_string(), (until, action, rule_name.clone()));
+                }
             }
             return Some(CcDecision {
                 action,
@@ -845,6 +1281,88 @@ impl CcLimiter {
             });
         }
         None
+    }
+}
+
+fn cc_rule_matches_site(rule: &CcRule, route: &RouteConfig) -> bool {
+    if let Some(ref sid) = rule.site_id {
+        if !sid.is_empty() && sid != &route.id && sid != &route.name {
+            return false;
+        }
+    }
+    true
+}
+
+fn cc_ip_is_exempt(client_ip: &str, exempt_ids: &[String], ip_groups: &[IpFeedGroup]) -> bool {
+    if exempt_ids.is_empty() {
+        return false;
+    }
+    for gid in exempt_ids {
+        if let Some(grp) = ip_groups
+            .iter()
+            .find(|g| g.enabled && (g.id == *gid || g.name.eq_ignore_ascii_case(gid)))
+        {
+            if ip_matches_any_cidr(client_ip, &grp.cidrs) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn cc_ip_matches_group(
+    client_ip: &str,
+    group_id: Option<&str>,
+    ip_groups: &[IpFeedGroup],
+) -> bool {
+    let Some(gid) = group_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some(grp) = ip_groups
+        .iter()
+        .find(|g| g.enabled && (g.id == gid || g.name.eq_ignore_ascii_case(gid)))
+    else {
+        return false;
+    };
+    ip_matches_any_cidr(client_ip, &grp.cidrs)
+}
+
+fn resolve_cc_entity(
+    rule: &CcRule,
+    client_ip: &str,
+    cookie_header: Option<&str>,
+    header_map: &HashMap<String, String>,
+    query: &str,
+) -> String {
+    let sk = rule.session_key.trim();
+    match rule.count_by.to_ascii_lowercase().as_str() {
+        "session_cookie" if !sk.is_empty() => {
+            if let Some(val) = extract_cookie(cookie_header, sk) {
+                if !val.is_empty() {
+                    return format!("ck:{val}");
+                }
+            }
+            client_ip.to_string()
+        }
+        "session_header" if !sk.is_empty() => {
+            if let Some(val) = header_map.get(&sk.to_ascii_lowercase()) {
+                if !val.trim().is_empty() {
+                    return format!("hdr:{}", val.trim());
+                }
+            }
+            client_ip.to_string()
+        }
+        "session_query" if !sk.is_empty() => {
+            for kv in query.split('&') {
+                if let Some((k, v)) = kv.split_once('=') {
+                    if k == sk && !v.is_empty() {
+                        return format!("q:{v}");
+                    }
+                }
+            }
+            client_ip.to_string()
+        }
+        _ => client_ip.to_string(),
     }
 }
 
@@ -930,12 +1448,23 @@ pub fn html_escape(s: &str) -> String {
 }
 
 fn extract_ip_from_cc_key(key: &str) -> String {
-    // Key formats: "site:<site_id>:<ip>" or "rule:<rule_id>:<ip>"
-    // Note: IPv6 addresses contain ':', so split first two colons only!
-    let mut parts = key.splitn(3, ':');
-    let _kind = parts.next();
-    let _id = parts.next();
-    parts.next().unwrap_or(key).to_string()
+    // Key formats:
+    // - "site:<site_id>:<ip>"
+    // - "rule:<rule_id>:<site_id>:<entity>"
+    // - "ccsite:<rule_id>:<site_id>:<entity>"
+    // Note: IPv6 addresses contain ':', so split bounded prefix parts only!
+    if key.starts_with("rule:") || key.starts_with("ccsite:") {
+        let mut parts = key.splitn(4, ':');
+        let _ = parts.next();
+        let _ = parts.next();
+        let _ = parts.next();
+        parts.next().unwrap_or(key).to_string()
+    } else {
+        let mut parts = key.splitn(3, ':');
+        let _kind = parts.next();
+        let _id = parts.next();
+        parts.next().unwrap_or(key).to_string()
+    }
 }
 
 #[cfg(test)]
@@ -943,9 +1472,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_session_cookie_and_error_rate_and_scope_cc() {
+        let limiter = CcLimiter::new();
+        let route = RouteConfig {
+            id: "site-cc".into(),
+            name: "cc-app".into(),
+            ..RouteConfig::default()
+        };
+        let hdrs = HashMap::new();
+        let exempt_grp = IpFeedGroup {
+            id: "grp-office".into(),
+            name: "Office".into(),
+            list_type: "allow".into(),
+            source_url: None,
+            enabled: true,
+            updated_at: String::new(),
+            comment: String::new(),
+            cidrs: vec!["10.0.0.0/8".into()],
+        };
+
+        // 1. Session cookie rate limit (two users behind same NAT IP stay isolated)
+        let session_rule = CcRule {
+            id: "r-sess".into(),
+            name: "Session Login Limit".into(),
+            path_prefix: "/login".into(),
+            count_by: "session_cookie".into(),
+            session_key: "sid".into(),
+            block_scope: "matched_url".into(),
+            exempt_ip_groups: vec!["grp-office".into()],
+            window_secs: 60,
+            max_requests: 2,
+            action: CcAction::Block,
+            ban_secs: 120,
+            ..CcRule::default()
+        };
+        let rules = vec![session_rule];
+        let groups = vec![exempt_grp];
+
+        assert!(limiter.evaluate_rich(&route, "/login", "1.2.3.4", "Mozilla", Some("sid=userA"), &hdrs, "", &rules, &groups).is_none());
+        assert!(limiter.evaluate_rich(&route, "/login", "1.2.3.4", "Mozilla", Some("sid=userA"), &hdrs, "", &rules, &groups).is_none());
+        // 3rd request from userA triggers block on /login
+        assert!(limiter.evaluate_rich(&route, "/login", "1.2.3.4", "Mozilla", Some("sid=userA"), &hdrs, "", &rules, &groups).is_some());
+        // Because block_scope == "matched_url", userA can still access /about!
+        assert!(limiter.evaluate_rich(&route, "/about", "1.2.3.4", "Mozilla", Some("sid=userA"), &hdrs, "", &rules, &groups).is_none());
+        // UserB behind same NAT IP is unaffected!
+        assert!(limiter.evaluate_rich(&route, "/login", "1.2.3.4", "Mozilla", Some("sid=userB"), &hdrs, "", &rules, &groups).is_none());
+        // Exempt IP group bypasses limit completely
+        for _ in 0..5 {
+            assert!(limiter.evaluate_rich(&route, "/login", "10.1.2.3", "Mozilla", Some("sid=admin"), &hdrs, "", &rules, &groups).is_none());
+        }
+
+        // 2. High-frequency 404 Error-Rate rule with site-wide block scope
+        let err_rule = CcRule {
+            id: "r-404".into(),
+            name: "404 Scanner Ban".into(),
+            path_prefix: "/".into(),
+            rule_type: "error_rate".into(),
+            error_status_codes: vec![404],
+            block_scope: "site".into(),
+            window_secs: 60,
+            max_requests: 2,
+            action: CcAction::Block,
+            ban_secs: 120,
+            ..CcRule::default()
+        };
+        let err_rules = vec![err_rule];
+        // Normal requests before errors pass
+        assert!(limiter.evaluate_rich(&route, "/api", "9.9.9.9", "curl", None, &hdrs, "", &err_rules, &groups).is_none());
+        // 200 status doesn't count toward 404 limit
+        assert!(limiter.record_upstream_status_for_error_cc(&route, "/ok", 200, "9.9.9.9", "curl", None, &hdrs, "", &err_rules, &groups).is_none());
+        assert!(limiter.record_upstream_status_for_error_cc(&route, "/p1", 404, "9.9.9.9", "curl", None, &hdrs, "", &err_rules, &groups).is_none());
+        assert!(limiter.record_upstream_status_for_error_cc(&route, "/p2", 404, "9.9.9.9", "curl", None, &hdrs, "", &err_rules, &groups).is_none());
+        // 3rd 404 trips ban!
+        assert!(limiter.record_upstream_status_for_error_cc(&route, "/p3", 404, "9.9.9.9", "curl", None, &hdrs, "", &err_rules, &groups).is_some());
+        // Subsequent request anywhere on site is now blocked!
+        assert!(limiter.evaluate_rich(&route, "/index.html", "9.9.9.9", "curl", None, &hdrs, "", &err_rules, &groups).is_some());
+    }
+
+    #[test]
     fn test_challenge_telemetry_catches_browser_automation_and_allows_human() {
         let chrome_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36";
 
+        // Normal human click with mouse movement and dwell time -> allowed
         let human = ChallengeTelemetry {
             webdriver: false,
             automation_flags: 0,
@@ -959,10 +1567,12 @@ mod tests {
             dwell_ms: 850,
             solve_ms: 25,
             plugins_count: 5,
+            ..Default::default()
         };
         let hv = evaluate_challenge_telemetry(&human, chrome_ua);
         assert!(!hv.suspicious, "Human telemetry must pass, got {:?}", hv);
 
+        // Accessible keyboard user (Enter key -> coords 0,0, pointer_events 1, isTrusted true) -> allowed
         let keyboard_human = ChallengeTelemetry {
             trusted_click: Some(true),
             pointer_events: 1,
@@ -972,6 +1582,7 @@ mod tests {
         };
         assert!(!evaluate_challenge_telemetry(&keyboard_human, chrome_ua).suspicious);
 
+        // Headless Playwright / Browser-Use with webdriver=true -> rejected
         let playwright = ChallengeTelemetry {
             webdriver: true,
             trusted_click: Some(true),
@@ -982,6 +1593,7 @@ mod tests {
         let pv = evaluate_challenge_telemetry(&playwright, chrome_ua);
         assert!(pv.suspicious && pv.reasons.contains(&"navigator_webdriver"));
 
+        // Synthetic JS `.click()` / direct `startVerify()` -> trusted_click == false -> rejected
         let synthetic = ChallengeTelemetry {
             trusted_click: Some(false),
             pointer_events: 0,
@@ -991,6 +1603,7 @@ mod tests {
         let sv = evaluate_challenge_telemetry(&synthetic, chrome_ua);
         assert!(sv.suspicious && sv.reasons.contains(&"untrusted_synthetic_click"));
 
+        // CDP / Stealth runtime marker -> rejected
         let cdp = ChallengeTelemetry {
             automation_flags: 1,
             trusted_click: Some(true),
@@ -998,5 +1611,59 @@ mod tests {
         };
         let cv = evaluate_challenge_telemetry(&cdp, chrome_ua);
         assert!(cv.suspicious && cv.reasons.contains(&"automation_runtime_markers"));
+    }
+
+    #[test]
+    fn test_ticket_anti_replay_mode_binding_and_slide_trajectory() {
+        let (nonce, ticket) = issue_challenge_ticket_with_mode("site-sl", "slide", "1.2.3.4", 8);
+        let mut sol = 0u64;
+        loop {
+            let mut h = Sha256::new();
+            h.update(nonce.as_bytes());
+            h.update(b":");
+            h.update(sol.to_string().as_bytes());
+            if has_leading_zero_bits(&h.finalize(), 8) {
+                break;
+            }
+            sol += 1;
+        }
+        let s = sol.to_string();
+        // First redemption succeeds and returns "slide"
+        assert_eq!(verify_challenge_solution_with_mode(&ticket, &s, "site-sl", "1.2.3.4"), Ok("slide"));
+        // Replaying the exact same ticket is rejected!
+        assert_eq!(
+            verify_challenge_solution_with_mode(&ticket, &s, "site-sl", "1.2.3.4"),
+            Err("ticket_replayed")
+        );
+
+        // Mode binding: a "pow" cookie cannot pass a "slide" site
+        let pow_ck = format!(
+            "{}={}",
+            CAPTCHA_COOKIE_NAME,
+            issue_captcha_cookie_with_mode("site-sl", "pow", "1.2.3.4", "UA", 300)
+        );
+        assert!(has_valid_captcha_cookie_for_mode(Some(&pow_ck), "site-sl", "pow", "1.2.3.4", "UA"));
+        assert!(!has_valid_captcha_cookie_for_mode(Some(&pow_ck), "site-sl", "slide", "1.2.3.4", "UA"));
+
+        // Slide trajectory checks
+        let good_slide = ChallengeTelemetry {
+            trusted_click: Some(true),
+            slide_duration_ms: 480,
+            slide_track_len: 260,
+            slide_distance: 245,
+            slide_points: vec![[0, 10, 0], [45, 11, 90], [130, 10, 210], [210, 12, 370], [245, 12, 480]],
+            ..Default::default()
+        };
+        assert!(evaluate_slide_telemetry(&good_slide).is_ok());
+
+        let linear_bot = ChallengeTelemetry {
+            trusted_click: Some(true),
+            slide_duration_ms: 300,
+            slide_track_len: 260,
+            slide_distance: 250,
+            slide_points: vec![[0, 0, 0], [50, 0, 50], [100, 0, 100], [150, 0, 150], [200, 0, 200], [250, 0, 250]],
+            ..Default::default()
+        };
+        assert_eq!(evaluate_slide_telemetry(&linear_bot), Err("robotic_constant_velocity"));
     }
 }

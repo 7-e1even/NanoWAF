@@ -1,6 +1,7 @@
-use crate::config::{strip_host_port, SslCertConfig};
+use crate::config::{bytes_to_hex, strip_host_port, SslCertConfig};
 use anyhow::{anyhow, Result};
 use parking_lot::RwLock;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
 use tokio_rustls::rustls::sign::CertifiedKey;
+use x509_parser::prelude::*;
 
 #[derive(Default)]
 struct CertStoreInner {
@@ -112,6 +114,109 @@ impl ResolvesServerCert for DynamicCertResolver {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ParsedCertMetadata {
+    pub domains: Vec<String>,
+    pub issuer: String,
+    pub key_algorithm: String,
+    pub expires_at: Option<String>,
+    pub fingerprint_sha256: String,
+}
+
+/// Extract real X.509 metadata (SAN domains, issuer, RSA/ECDSA algorithm, expiry, SHA-256 fingerprint) from PEM.
+pub fn inspect_cert_pem(cert_pem: &str) -> Result<ParsedCertMetadata> {
+    let mut slice = cert_pem.as_bytes();
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(&mut slice)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let leaf = certs
+        .first()
+        .ok_or_else(|| anyhow!("no certificate found in PEM"))?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(leaf.as_ref());
+    let fingerprint_sha256 = bytes_to_hex(&hasher.finalize());
+
+    let (_, x509) = X509Certificate::from_der(leaf.as_ref())
+        .map_err(|e| anyhow!("invalid X.509 DER certificate: {e}"))?;
+
+    let mut domains = Vec::new();
+    if let Ok(Some(san)) = x509.subject_alternative_name() {
+        for name in &san.value.general_names {
+            if let GeneralName::DNSName(dns) = name {
+                let d = strip_host_port(dns);
+                if !d.is_empty() && !domains.contains(&d) {
+                    domains.push(d);
+                }
+            }
+        }
+    }
+    if domains.is_empty() {
+        for cn in x509.subject().iter_common_name() {
+            if let Ok(s) = cn.as_str() {
+                let d = strip_host_port(s);
+                if !d.is_empty() && !domains.contains(&d) {
+                    domains.push(d);
+                }
+            }
+        }
+    }
+
+    let issuer = x509
+        .issuer()
+        .iter_organization()
+        .next()
+        .and_then(|a| a.as_str().ok())
+        .or_else(|| {
+            x509.issuer()
+                .iter_common_name()
+                .next()
+                .and_then(|a| a.as_str().ok())
+        })
+        .unwrap_or("Unknown")
+        .to_string();
+
+    let spki = x509.public_key();
+    let oid_str = spki.algorithm.algorithm.to_id_string();
+    let key_algorithm = match oid_str.as_str() {
+        "1.2.840.113549.1.1.1" => {
+            let bits = spki
+                .parsed()
+                .ok()
+                .map(|pk| pk.key_size())
+                .unwrap_or(2048);
+            format!("RSA {bits}")
+        }
+        "1.2.840.10045.2.1" => {
+            let curve = spki
+                .algorithm
+                .parameters
+                .as_ref()
+                .and_then(|p| p.as_oid().ok())
+                .map(|o| match o.to_id_string().as_str() {
+                    "1.2.840.10045.3.1.7" => "P-256",
+                    "1.3.132.0.34" => "P-384",
+                    "1.3.132.0.35" => "P-521",
+                    _ => "EC",
+                })
+                .unwrap_or("P-256");
+            format!("ECDSA {curve}")
+        }
+        "1.3.101.112" => "Ed25519".to_string(),
+        other => format!("OID {other}"),
+    };
+
+    let not_after_ts = x509.validity().not_after.timestamp();
+    let expires_at = chrono::DateTime::from_timestamp(not_after_ts, 0).map(|dt| dt.to_rfc3339());
+
+    Ok(ParsedCertMetadata {
+        domains,
+        issuer,
+        key_algorithm,
+        expires_at,
+        fingerprint_sha256,
+    })
+}
+
 pub fn load_certified_key(cert_path: &str, key_path: &str) -> Result<Arc<CertifiedKey>> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -138,11 +243,40 @@ pub fn validate_pem_pair(cert_pem: &str, key_pem: &str) -> Result<()> {
     Ok(())
 }
 
-/// Generate a pure-Rust self-signed X.509 certificate for one or more SAN domains (SafeLine parity).
+/// Generate a pure-Rust private key pair (`"ECDSA"` P-256 or `"RSA"` 2048) as `rcgen::KeyPair`.
+pub fn generate_key_pair_for_alg(alg: &str) -> Result<(rcgen::KeyPair, String)> {
+    if alg.to_ascii_uppercase().contains("RSA") {
+        use rsa::pkcs8::EncodePrivateKey;
+        let mut rng = rsa::rand_core::OsRng;
+        let rsa_key = rsa::RsaPrivateKey::new(&mut rng, 2048)
+            .map_err(|e| anyhow!("RSA-2048 key generation failed: {e}"))?;
+        let pem = rsa_key
+            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+            .map_err(|e| anyhow!("RSA PKCS#8 PEM encoding failed: {e}"))?;
+        let kp = rcgen::KeyPair::from_pem(&pem)
+            .map_err(|e| anyhow!("rcgen RSA key load failed: {e}"))?;
+        Ok((kp, "RSA 2048".to_string()))
+    } else {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| anyhow!("ECDSA P-256 key generation failed: {e}"))?;
+        Ok((kp, "ECDSA P-256".to_string()))
+    }
+}
+
+/// Generate a pure-Rust self-signed X.509 certificate for one or more SAN domains (ECDSA P-256 or RSA 2048).
 pub fn generate_self_signed_cert(
     certs_dir: &str,
     name: &str,
     domains: &[String],
+) -> Result<SslCertConfig> {
+    generate_self_signed_cert_with_alg(certs_dir, name, domains, "ECDSA")
+}
+
+pub fn generate_self_signed_cert_with_alg(
+    certs_dir: &str,
+    name: &str,
+    domains: &[String],
+    key_algorithm: &str,
 ) -> Result<SslCertConfig> {
     let clean_domains: Vec<String> = domains
         .iter()
@@ -153,12 +287,25 @@ pub fn generate_self_signed_cert(
         return Err(anyhow!("at least one hostname is required"));
     }
 
-    let cert = rcgen::generate_simple_self_signed(clean_domains.clone())
-        .map_err(|e| anyhow!("failed to generate self-signed certificate: {e}"))?;
-    let cert_pem = cert.cert.pem();
-    let key_pem = cert.key_pair.serialize_pem();
+    let (kp, _alg_label) = generate_key_pair_for_alg(key_algorithm)?;
+    let params = rcgen::CertificateParams::new(clean_domains.clone())
+        .map_err(|e| anyhow!("invalid cert SAN domains: {e}"))?;
+    let cert = params
+        .self_signed(&kp)
+        .map_err(|e| anyhow!("failed to sign self-signed cert: {e}"))?;
+    let cert_pem = cert.pem();
+    let key_pem = kp.serialize_pem();
 
-    save_cert_files(certs_dir, name, clean_domains, &cert_pem, &key_pem, true)
+    save_cert_files(
+        certs_dir,
+        None,
+        name,
+        clean_domains,
+        &cert_pem,
+        &key_pem,
+        true,
+        "self_signed",
+    )
 }
 
 /// Validate and store an uploaded PEM cert/key pair cleanly with 0600 private key permissions.
@@ -175,21 +322,35 @@ pub fn save_uploaded_cert(
         .map(|d| strip_host_port(&d))
         .filter(|d| !d.is_empty())
         .collect();
-    save_cert_files(certs_dir, name, clean_domains, cert_pem, key_pem, false)
+    save_cert_files(
+        certs_dir,
+        None,
+        name,
+        clean_domains,
+        cert_pem,
+        key_pem,
+        false,
+        "upload",
+    )
 }
 
-fn save_cert_files(
+#[allow(clippy::too_many_arguments)]
+pub fn save_cert_files(
     certs_dir: &str,
+    existing_id: Option<&str>,
     name: &str,
     domains: Vec<String>,
     cert_pem: &str,
     key_pem: &str,
     self_signed: bool,
+    source: &str,
 ) -> Result<SslCertConfig> {
     let dir = Path::new(certs_dir);
     std::fs::create_dir_all(dir)?;
 
-    let id = format!("cert-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+    let id = existing_id
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("cert-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]));
     let cert_path = dir.join(format!("{id}.crt"));
     let key_path = dir.join(format!("{id}.key"));
 
@@ -203,28 +364,39 @@ fn save_cert_files(
         let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
     }
 
-    let now = chrono::Utc::now();
-    let expires = if self_signed {
-        Some((now + chrono::Duration::days(3650)).to_rfc3339())
+    let meta = inspect_cert_pem(cert_pem).unwrap_or_default();
+    let final_domains = if domains.is_empty() {
+        meta.domains
     } else {
-        None
+        domains
     };
+    let now = chrono::Utc::now();
 
     Ok(SslCertConfig {
         id,
         name: if name.trim().is_empty() {
-            domains
+            final_domains
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "certificate".to_string())
         } else {
             name.trim().to_string()
         },
-        domains,
+        domains: final_domains,
         cert_path: cert_path.to_string_lossy().into_owned(),
         key_path: key_path.to_string_lossy().into_owned(),
         self_signed,
+        source: source.to_string(),
+        key_algorithm: meta.key_algorithm,
+        issuer: meta.issuer,
+        fingerprint_sha256: meta.fingerprint_sha256,
+        acme_directory: None,
+        acme_email: None,
+        challenge_type: None,
+        dns_provider_id: None,
+        auto_renew: false,
+        last_renew_error: None,
         created_at: now.to_rfc3339(),
-        expires_at: expires,
+        expires_at: meta.expires_at,
     })
 }

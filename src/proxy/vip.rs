@@ -407,6 +407,88 @@ pub fn normalize_tamper_path(path: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TamperDiffLine {
+    /// "same" | "removed" | "added"
+    pub kind: String,
+    pub line_no: usize,
+    pub text: String,
+}
+
+/// Compact line-level diff between verified baseline snapshot and live/tampered content.
+pub fn compute_line_diff(expected: &str, actual: &str, max_lines: usize) -> Vec<TamperDiffLine> {
+    let exp_lines: Vec<&str> = expected.lines().collect();
+    let act_lines: Vec<&str> = actual.lines().collect();
+    let mut out = Vec::new();
+    let max_len = exp_lines.len().max(act_lines.len()).min(max_lines);
+    for i in 0..max_len {
+        let e = exp_lines.get(i).copied();
+        let a = act_lines.get(i).copied();
+        match (e, a) {
+            (Some(el), Some(al)) if el == al => out.push(TamperDiffLine {
+                kind: "same".into(),
+                line_no: i + 1,
+                text: el.chars().take(240).collect(),
+            }),
+            (Some(el), Some(al)) => {
+                out.push(TamperDiffLine {
+                    kind: "removed".into(),
+                    line_no: i + 1,
+                    text: el.chars().take(240).collect(),
+                });
+                out.push(TamperDiffLine {
+                    kind: "added".into(),
+                    line_no: i + 1,
+                    text: al.chars().take(240).collect(),
+                });
+            }
+            (Some(el), None) => out.push(TamperDiffLine {
+                kind: "removed".into(),
+                line_no: i + 1,
+                text: el.chars().take(240).collect(),
+            }),
+            (None, Some(al)) => out.push(TamperDiffLine {
+                kind: "added".into(),
+                line_no: i + 1,
+                text: al.chars().take(240).collect(),
+            }),
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+/// Inject a non-intrusive repeating SVG text watermark overlay into an HTML document.
+pub fn inject_html_watermark(html: &[u8], raw_text: &str, site_name: &str, client_ip: &str) -> Option<Vec<u8>> {
+    let rendered = raw_text
+        .trim()
+        .replace("{{site}}", site_name)
+        .replace("{{client_ip}}", client_ip);
+    if rendered.is_empty() {
+        return None;
+    }
+    let body_str = std::str::from_utf8(html).ok()?;
+    let safe_txt = html_escape(&rendered);
+    let svg = format!(
+        r#"<svg xmlns='http://www.w3.org/2000/svg' width='260' height='160'><text x='15' y='90' fill='rgba(128,128,128,0.14)' font-size='14' font-family='sans-serif' transform='rotate(-24 130 80)'>{safe_txt}</text></svg>"#
+    );
+    let svg_b64 = base64::engine::general_purpose::STANDARD.encode(svg.as_bytes());
+    let overlay = format!(
+        r#"<div aria-hidden="true" style="position:fixed;inset:0;pointer-events:none;z-index:2147483647;background-image:url('data:image/svg+xml;base64,{svg_b64}');background-repeat:repeat"></div>"#
+    );
+    let lower = body_str.to_ascii_lowercase();
+    let out = if let Some(pos) = lower.rfind("</body>") {
+        let mut s = String::with_capacity(body_str.len() + overlay.len());
+        s.push_str(&body_str[..pos]);
+        s.push_str(&overlay);
+        s.push_str(&body_str[pos..]);
+        s
+    } else {
+        format!("{body_str}{overlay}")
+    };
+    Some(out.into_bytes())
+}
+
 // ---------------------------------------------------------------------------
 // 3. Unified SSO Session Center
 // ---------------------------------------------------------------------------

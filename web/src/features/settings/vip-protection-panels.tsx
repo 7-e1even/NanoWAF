@@ -65,6 +65,9 @@ const CHANNEL_KIND_LABEL: Record<
   dingtalk: { en: 'DingTalk', zh: '钉钉机器人' },
   feishu: { en: 'Feishu', zh: '飞书机器人' },
   wecom: { en: 'WeCom', zh: '企业微信' },
+  discord: { en: 'Discord', zh: 'Discord Webhook' },
+  telegram: { en: 'Telegram', zh: 'Telegram 机器人' },
+  email: { en: 'Email (SMTP)', zh: '邮件 (SMTP)' },
   webhook: { en: 'Webhook', zh: '通用 Webhook' },
   syslog: { en: 'Syslog (UDP)', zh: 'Syslog (UDP)' },
 }
@@ -467,6 +470,9 @@ export function VipProtectionPanels() {
                   {t('Feishu', '飞书机器人')}
                 </SelectItem>
                 <SelectItem value='wecom'>{t('WeCom', '企业微信')}</SelectItem>
+                <SelectItem value='discord'>Discord</SelectItem>
+                <SelectItem value='telegram'>Telegram</SelectItem>
+                <SelectItem value='email'>{t('Email (SMTP)', '邮件 (SMTP)')}</SelectItem>
                 <SelectItem value='webhook'>
                   {t('Webhook', '通用 Webhook')}
                 </SelectItem>

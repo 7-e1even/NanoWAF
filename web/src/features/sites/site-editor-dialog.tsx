@@ -10,7 +10,16 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import type { GuardMode, RouteConfig, SslCertConfig } from '@/types/api'
+import type {
+  GuardMode,
+  HealthCheckConfig,
+  LoadBalanceStrategy,
+  RouteConfig,
+  SiteGroup,
+  SiteType,
+  SslCertConfig,
+  UpstreamTarget,
+} from '@/types/api'
 import { api } from '@/lib/api'
 import { makeId } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
@@ -40,6 +49,7 @@ interface SiteEditorDialogProps {
   onOpenChange: (open: boolean) => void
   initialSite: RouteConfig | null
   certs: SslCertConfig[]
+  groups?: SiteGroup[]
   defaultPort?: number
   onSave: (site: RouteConfig, isEdit: boolean) => Promise<void>
 }
@@ -49,18 +59,53 @@ interface PortRow {
   proto: 'http' | 'https'
 }
 
+const defaultHealthCheck = (): HealthCheckConfig => ({
+  enabled: false,
+  path: '/',
+  interval_secs: 30,
+  timeout_secs: 5,
+  rise: 1,
+  fall: 3,
+  expected_statuses: [],
+})
+
 function createEmptySite(): RouteConfig {
   return {
     id: makeId('site'),
     name: '',
     enabled: true,
     comment: '',
+    site_type: 'reverse_proxy',
+    group_id: null,
     hosts: ['*'],
     listen_ports: [],
     path_prefix: '/',
     upstream: 'http://127.0.0.1:3000',
     upstreams: ['http://127.0.0.1:3000'],
+    upstream_targets: [
+      { url: 'http://127.0.0.1:3000', weight: 1, backup: false, enabled: true },
+    ],
+    lb_strategy: 'round_robin',
+    health_check: defaultHealthCheck(),
+    dynamic_resolve: false,
+    static_root: '',
+    index_files: ['index.html', 'index.htm'],
+    spa_fallback: false,
+    redirect_url: '',
+    redirect_code: 301,
     preserve_host: true,
+    force_https: false,
+    https_port: null,
+    hsts_enabled: false,
+    hsts_max_age: 31536000,
+    hsts_include_subdomains: false,
+    http2_enabled: true,
+    upstream_http2: false,
+    websocket_enabled: true,
+    gzip_enabled: false,
+    brotli_enabled: false,
+    compress_min_bytes: 1024,
+    proxy_protocol: false,
     mode: null,
     cert_id: null,
     policy: {
@@ -126,6 +171,7 @@ export function SiteEditorDialog({
   onOpenChange,
   initialSite,
   certs,
+  groups = [],
   defaultPort = 8080,
   onSave,
 }: SiteEditorDialogProps) {
@@ -135,13 +181,15 @@ export function SiteEditorDialog({
   const [hosts, setHosts] = useState<string[]>(['*'])
   const [hostInput, setHostInput] = useState('')
   const [portRows, setPortRows] = useState<PortRow[]>([])
-  const [upstreamRows, setUpstreamRows] = useState<string[]>([
-    'http://127.0.0.1:3000',
+  const [targetRows, setTargetRows] = useState<UpstreamTarget[]>([
+    { url: 'http://127.0.0.1:3000', weight: 1, backup: false, enabled: true },
   ])
+  const [indexFilesText, setIndexFilesText] = useState('index.html, index.htm')
   const [probes, setProbes] = useState<Record<number, UpstreamProbeState>>({})
   const [htmlFieldsText, setHtmlFieldsText] = useState('')
   const [codeFieldsText, setCodeFieldsText] = useState('')
   const [disabledRulesText, setDisabledRulesText] = useState('')
+  const [networkOpen, setNetworkOpen] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -150,10 +198,18 @@ export function SiteEditorDialog({
     if (!open) return
     setError(null)
     setProbes({})
+    setNetworkOpen(false)
     setAdvancedOpen(false)
     setHostInput('')
     const base: RouteConfig = initialSite
-      ? JSON.parse(JSON.stringify(initialSite))
+      ? {
+          ...createEmptySite(),
+          ...JSON.parse(JSON.stringify(initialSite)),
+          health_check: {
+            ...defaultHealthCheck(),
+            ...(initialSite.health_check || {}),
+          },
+        }
       : createEmptySite()
     setSite(base)
     setHosts(base.hosts && base.hosts.length > 0 ? base.hosts : ['*'])
@@ -170,13 +226,17 @@ export function SiteEditorDialog({
           }))
         : [{ port: String(defaultPort), proto: base.cert_id ? 'https' : 'http' }]
     )
-    const ups =
-      base.upstreams && base.upstreams.length > 0
-        ? base.upstreams
-        : base.upstream
-          ? [base.upstream]
-          : ['http://127.0.0.1:3000']
-    setUpstreamRows(ups)
+    const initTargets: UpstreamTarget[] =
+      base.upstream_targets && base.upstream_targets.length > 0
+        ? base.upstream_targets
+        : (base.upstreams && base.upstreams.length > 0
+            ? base.upstreams
+            : base.upstream
+              ? [base.upstream]
+              : ['http://127.0.0.1:3000']
+          ).map((url) => ({ url, weight: 1, backup: false, enabled: true }))
+    setTargetRows(initTargets)
+    setIndexFilesText((base.index_files || ['index.html', 'index.htm']).join(', '))
     setHtmlFieldsText((base.policy.allow_html_fields || []).join(', '))
     setCodeFieldsText((base.policy.allow_code_fields || []).join(', '))
     setDisabledRulesText((base.policy.disabled_rules || []).join(', '))
@@ -225,23 +285,28 @@ export function SiteEditorDialog({
     setPortRows((prev) => prev.filter((_, i) => i !== idx))
   }
 
-  const updateUpstreamRow = (idx: number, val: string) => {
-    setUpstreamRows((rows) => rows.map((r, i) => (i === idx ? val : r)))
-    setProbes((p) => ({ ...p, [idx]: null }))
+  const updateTargetRow = (idx: number, patch: Partial<UpstreamTarget>) => {
+    setTargetRows((rows) =>
+      rows.map((r, i) => (i === idx ? { ...r, ...patch } : r))
+    )
+    if (patch.url !== undefined) setProbes((p) => ({ ...p, [idx]: null }))
   }
 
-  const addUpstreamRow = () => {
-    setUpstreamRows((rows) => [...rows, 'http://127.0.0.1:3001'])
+  const addTargetRow = () => {
+    setTargetRows((rows) => [
+      ...rows,
+      { url: 'http://127.0.0.1:3001', weight: 1, backup: false, enabled: true },
+    ])
   }
 
-  const removeUpstreamRow = (idx: number) => {
-    if (upstreamRows.length <= 1) return
-    setUpstreamRows((rows) => rows.filter((_, i) => i !== idx))
+  const removeTargetRow = (idx: number) => {
+    if (targetRows.length <= 1) return
+    setTargetRows((rows) => rows.filter((_, i) => i !== idx))
     setProbes({})
   }
 
   const handleTestUpstream = async (idx: number) => {
-    const target = upstreamRows[idx]?.trim()
+    const target = targetRows[idx]?.url?.trim()
     if (!target) {
       setError(
         t(
@@ -315,26 +380,50 @@ export function SiteEditorDialog({
         ? []
         : parsedPorts
 
-    const upstreams = upstreamRows.map((u) => u.trim()).filter(Boolean)
-    if (upstreams.length === 0) {
+    const siteType: SiteType = site.site_type ?? 'reverse_proxy'
+    const cleanedTargets = targetRows
+      .map((r) => ({
+        ...r,
+        url: r.url.trim(),
+        weight: Math.max(1, Number(r.weight) || 1),
+      }))
+      .filter((r) => Boolean(r.url))
+    const upstreams = cleanedTargets.map((r) => r.url)
+
+    if (siteType === 'reverse_proxy' && upstreams.length === 0) {
       setError(t('Add at least one upstream URL', '请至少填写一个上游服务地址'))
+      return
+    }
+    if (siteType === 'static' && !(site.static_root || '').trim()) {
+      setError(t('Enter a static root directory', '请填写静态站点根目录路径'))
+      return
+    }
+    if (siteType === 'redirect' && !(site.redirect_url || '').trim()) {
+      setError(t('Enter a target redirect URL', '请填写重定向目标地址'))
       return
     }
 
     const derivedName =
       site.name.trim() ||
       mergedHosts[0] ||
-      upstreams[0].replace(/^https?:\/\//, '').split('/')[0] ||
+      (siteType === 'static'
+        ? (site.static_root || '').split('/').filter(Boolean).pop()
+        : siteType === 'redirect'
+          ? (site.redirect_url || '').replace(/^https?:\/\//, '').split('/')[0]
+          : upstreams[0]?.replace(/^https?:\/\//, '').split('/')[0]) ||
       'site'
 
     const payload: RouteConfig = {
       ...site,
       name: derivedName,
+      site_type: siteType,
       hosts: mergedHosts,
       listen_ports: finalListenPorts,
       path_prefix: site.path_prefix.trim() || '/',
-      upstream: upstreams[0],
+      upstream: upstreams[0] || '',
       upstreams,
+      upstream_targets: cleanedTargets,
+      index_files: parseList(indexFilesText),
       policy: {
         ...site.policy,
         allow_html_fields: parseList(htmlFieldsText),
@@ -374,6 +463,63 @@ export function SiteEditorDialog({
         </DialogHeader>
 
         <div className='space-y-4 pt-1'>
+          {/* 0. Site Type + Optional Group */}
+          <div className='grid gap-3 sm:grid-cols-2'>
+            <div className='space-y-1.5'>
+              <Label className='text-xs text-muted-foreground'>
+                {t('Site Type', '应用类型')}
+              </Label>
+              <Select
+                value={site.site_type ?? 'reverse_proxy'}
+                onValueChange={(v) =>
+                  setSite({ ...site, site_type: v as SiteType })
+                }
+              >
+                <SelectTrigger className='h-9 w-full text-xs'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='reverse_proxy'>
+                    {t('Reverse Proxy', '反向代理')}
+                  </SelectItem>
+                  <SelectItem value='static'>
+                    {t('Static Files', '静态文件站点')}
+                  </SelectItem>
+                  <SelectItem value='redirect'>
+                    {t('URL Redirect', 'URL 重定向')}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            {groups.length > 0 && (
+              <div className='space-y-1.5'>
+                <Label className='text-xs text-muted-foreground'>
+                  {t('Site Group', '所属分组')}
+                </Label>
+                <Select
+                  value={site.group_id ?? '__none__'}
+                  onValueChange={(v) =>
+                    setSite({ ...site, group_id: v === '__none__' ? null : v })
+                  }
+                >
+                  <SelectTrigger className='h-9 w-full text-xs'>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value='__none__'>
+                      {t('Ungrouped', '未分组')}
+                    </SelectItem>
+                    {groups.map((g) => (
+                      <SelectItem key={g.id} value={g.id}>
+                        {g.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+          </div>
+
           {/* 1. Domains — SafeLine-style inline chip box */}
           <div className='space-y-1.5'>
             <Label className='text-xs text-muted-foreground'>
@@ -521,99 +667,238 @@ export function SiteEditorDialog({
             </div>
           )}
 
-          {/* 4. Upstream Servers */}
-          <div className='space-y-2'>
-            <Label className='text-xs text-muted-foreground'>
-              {t('Upstream Server *', '上游服务器 *')}
-            </Label>
-            <div className='space-y-2'>
-              {upstreamRows.map((row, idx) => {
-                const probe = probes[idx]
-                return (
-                  <div key={idx} className='space-y-1.5'>
-                    <div className='flex items-center gap-2'>
-                      <Input
-                        value={row}
-                        onChange={(e) => updateUpstreamRow(idx, e.target.value)}
-                        placeholder='http://127.0.0.1:3000'
-                        className='h-9 flex-1 font-mono text-xs'
-                      />
-                      <Button
-                        type='button'
-                        variant='outline'
-                        size='sm'
-                        className='h-9 shrink-0 gap-1.5 text-xs'
-                        disabled={probe?.loading}
-                        onClick={() => handleTestUpstream(idx)}
-                      >
-                        {probe?.loading ? (
-                          <Loader2 className='size-3.5 animate-spin' />
-                        ) : (
-                          <Wifi className='size-3.5' />
+          {/* 4. Delivery Target: Reverse Proxy Upstreams / Static Root / Redirect */}
+          {(site.site_type ?? 'reverse_proxy') === 'reverse_proxy' && (
+            <div className='space-y-2.5'>
+              <div className='flex items-center justify-between'>
+                <Label className='text-xs text-muted-foreground'>
+                  {t('Upstream Servers & Load Balancing *', '上游服务器与负载均衡 *')}
+                </Label>
+                <Select
+                  value={site.lb_strategy ?? 'round_robin'}
+                  onValueChange={(v) =>
+                    setSite({ ...site, lb_strategy: v as LoadBalanceStrategy })
+                  }
+                >
+                  <SelectTrigger className='h-7 w-[148px] text-[11px]'>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value='round_robin'>
+                      {t('Weighted RR', '加权轮询')}
+                    </SelectItem>
+                    <SelectItem value='active_standby'>
+                      {t('Active-Standby', '主备模式')}
+                    </SelectItem>
+                    <SelectItem value='ip_hash'>
+                      {t('IP Hash', 'IP 哈希')}
+                    </SelectItem>
+                    <SelectItem value='least_conn'>
+                      {t('Least Conn', '最少连接')}
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className='space-y-2'>
+                {targetRows.map((row, idx) => {
+                  const probe = probes[idx]
+                  return (
+                    <div key={idx} className='space-y-1.5'>
+                      <div className='flex items-center gap-1.5'>
+                        <Input
+                          value={row.url}
+                          onChange={(e) =>
+                            updateTargetRow(idx, { url: e.target.value })
+                          }
+                          placeholder='http://127.0.0.1:3000'
+                          className='h-9 flex-1 font-mono text-xs'
+                        />
+                        {targetRows.length > 1 && (
+                          <>
+                            <Input
+                              type='number'
+                              min={1}
+                              max={100}
+                              value={row.weight}
+                              onChange={(e) =>
+                                updateTargetRow(idx, {
+                                  weight: Math.max(1, Number(e.target.value) || 1),
+                                })
+                              }
+                              title={t('Weight', '权重')}
+                              className='h-9 w-14 font-mono text-xs text-center'
+                            />
+                            <Button
+                              type='button'
+                              variant={row.backup ? 'secondary' : 'outline'}
+                              size='sm'
+                              className='h-9 shrink-0 px-2 text-[11px]'
+                              onClick={() =>
+                                updateTargetRow(idx, { backup: !row.backup })
+                              }
+                              title={t('Mark as standby backup node', '标记为备用节点')}
+                            >
+                              {row.backup ? t('Backup', '备') : t('Main', '主')}
+                            </Button>
+                          </>
                         )}
-                        {t('Test', '测试')}
-                      </Button>
-                      {upstreamRows.length > 1 && (
                         <Button
                           type='button'
-                          variant='ghost'
-                          size='icon'
-                          className='size-9 shrink-0 text-muted-foreground hover:text-destructive'
-                          onClick={() => removeUpstreamRow(idx)}
-                          title={t('Remove upstream', '移除此上游')}
+                          variant='outline'
+                          size='sm'
+                          className='h-9 shrink-0 gap-1 text-xs'
+                          disabled={probe?.loading}
+                          onClick={() => handleTestUpstream(idx)}
                         >
-                          <Trash2 className='size-3.5' />
+                          {probe?.loading ? (
+                            <Loader2 className='size-3.5 animate-spin' />
+                          ) : (
+                            <Wifi className='size-3.5' />
+                          )}
+                          {t('Test', '测试')}
                         </Button>
-                      )}
-                    </div>
-
-                    {probe && !probe.loading && (
-                      <div
-                        className={`flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs ${
-                          probe.reachable
-                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                            : 'border-destructive/40 bg-destructive/10 text-destructive'
-                        }`}
-                      >
-                        {probe.reachable ? (
-                          <>
-                            <CheckCircle2 className='size-3.5 shrink-0' />
-                            <span className='font-mono'>
-                              {t('Reachable', '连通正常')}
-                              {probe.statusCode
-                                ? ` · HTTP ${probe.statusCode}`
-                                : ''}{' '}
-                              · {probe.latencyMs}ms
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <XCircle className='size-3.5 shrink-0' />
-                            <span className='truncate'>
-                              {t('Unreachable:', '不可达：')}{' '}
-                              {probe.error ||
-                                t('Connection refused or timed out', '连接超时或被拒绝')}
-                            </span>
-                          </>
+                        {targetRows.length > 1 && (
+                          <Button
+                            type='button'
+                            variant='ghost'
+                            size='icon'
+                            className='size-9 shrink-0 text-muted-foreground hover:text-destructive'
+                            onClick={() => removeTargetRow(idx)}
+                            title={t('Remove upstream', '移除此上游')}
+                          >
+                            <Trash2 className='size-3.5' />
+                          </Button>
                         )}
                       </div>
-                    )}
-                  </div>
-                )
-              })}
 
-              <Button
-                type='button'
-                variant='outline'
-                size='sm'
-                onClick={addUpstreamRow}
-                className='h-9 w-full border-dashed text-xs font-normal text-muted-foreground hover:text-foreground'
-              >
-                <Plus className='size-3.5' />
-                {t('Add Upstream Server (Round-Robin)', '添加上游服务（多条自动轮询负载均衡）')}
-              </Button>
+                      {probe && !probe.loading && (
+                        <div
+                          className={`flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs ${
+                            probe.reachable
+                              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                              : 'border-destructive/40 bg-destructive/10 text-destructive'
+                          }`}
+                        >
+                          {probe.reachable ? (
+                            <>
+                              <CheckCircle2 className='size-3.5 shrink-0' />
+                              <span className='font-mono'>
+                                {t('Reachable', '连通正常')}
+                                {probe.statusCode
+                                  ? ` · HTTP ${probe.statusCode}`
+                                  : ''}{' '}
+                                · {probe.latencyMs}ms
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <XCircle className='size-3.5 shrink-0' />
+                              <span className='truncate'>
+                                {t('Unreachable:', '不可达：')}{' '}
+                                {probe.error ||
+                                  t('Connection refused or timed out', '连接超时或被拒绝')}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
+
+                <Button
+                  type='button'
+                  variant='outline'
+                  size='sm'
+                  onClick={addTargetRow}
+                  className='h-9 w-full border-dashed text-xs font-normal text-muted-foreground hover:text-foreground'
+                >
+                  <Plus className='size-3.5' />
+                  {t('Add Upstream Server', '添加上游服务器')}
+                </Button>
+              </div>
             </div>
-          </div>
+          )}
+
+          {site.site_type === 'static' && (
+            <div className='space-y-2.5 rounded-lg border bg-muted/20 p-3'>
+              <div className='space-y-1.5'>
+                <Label className='text-xs'>
+                  {t('Static Root Directory *', '静态文件根目录 *')}
+                </Label>
+                <Input
+                  value={site.static_root ?? ''}
+                  onChange={(e) =>
+                    setSite({ ...site, static_root: e.target.value })
+                  }
+                  placeholder='/var/www/html'
+                  className='h-9 font-mono text-xs'
+                />
+              </div>
+              <div className='grid gap-3 sm:grid-cols-2'>
+                <div className='space-y-1.5'>
+                  <Label className='text-xs'>
+                    {t('Index Files', '默认索引文件')}
+                  </Label>
+                  <Input
+                    value={indexFilesText}
+                    onChange={(e) => setIndexFilesText(e.target.value)}
+                    placeholder='index.html, index.htm'
+                    className='h-8 font-mono text-xs'
+                  />
+                </div>
+                <div className='flex items-center justify-between rounded-lg border bg-background px-3 py-2 self-end h-8'>
+                  <span className='text-xs'>
+                    {t('SPA Fallback (404 → index)', 'SPA 回退')}
+                  </span>
+                  <Switch
+                    checked={Boolean(site.spa_fallback)}
+                    onCheckedChange={(v) => setSite({ ...site, spa_fallback: v })}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {site.site_type === 'redirect' && (
+            <div className='grid gap-3 rounded-lg border bg-muted/20 p-3 sm:grid-cols-3'>
+              <div className='space-y-1.5 sm:col-span-2'>
+                <Label className='text-xs'>
+                  {t('Target URL * (supports $request_uri)', '目标跳转地址 *（支持 $request_uri）')}
+                </Label>
+                <Input
+                  value={site.redirect_url ?? ''}
+                  onChange={(e) =>
+                    setSite({ ...site, redirect_url: e.target.value })
+                  }
+                  placeholder='https://new.example.com$request_uri'
+                  className='h-9 font-mono text-xs'
+                />
+              </div>
+              <div className='space-y-1.5'>
+                <Label className='text-xs'>
+                  {t('HTTP Code', '状态码')}
+                </Label>
+                <Select
+                  value={String(site.redirect_code ?? 301)}
+                  onValueChange={(v) =>
+                    setSite({ ...site, redirect_code: Number(v) })
+                  }
+                >
+                  <SelectTrigger className='h-9 text-xs font-mono'>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value='301'>301 Moved Permanently</SelectItem>
+                    <SelectItem value='302'>302 Found</SelectItem>
+                    <SelectItem value='307'>307 Temporary</SelectItem>
+                    <SelectItem value='308'>308 Permanent</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+          )}
 
           {/* 5. Site Name + Path Prefix */}
           <div className='grid gap-3 sm:grid-cols-3'>
@@ -658,6 +943,214 @@ export function SiteEditorDialog({
               placeholder={t('Optional notes', '可选备注说明')}
               className='resize-none text-xs'
             />
+          </div>
+
+          {/* 6.5 Collapsible Protocol, Health Check & Edge Optimization */}
+          <div className='rounded-lg border border-border/70'>
+            <button
+              type='button'
+              onClick={() => setNetworkOpen((v) => !v)}
+              className='flex w-full items-center justify-between px-3.5 py-2.5 text-left text-xs font-medium text-muted-foreground hover:text-foreground'
+            >
+              <span>
+                {t(
+                  'Protocols, Health Check, HTTPS & Compression',
+                  '协议栈、健康检查、HTTPS 跳转与压缩'
+                )}
+              </span>
+              {networkOpen ? (
+                <ChevronDown className='size-4' />
+              ) : (
+                <ChevronRight className='size-4' />
+              )}
+            </button>
+            {networkOpen && (
+              <div className='space-y-3 border-t p-3.5'>
+                <div className='grid gap-2 sm:grid-cols-2'>
+                  <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
+                    <span className='text-xs'>{t('WebSocket Tunnel', 'WebSocket 透传')}</span>
+                    <Switch
+                      checked={site.websocket_enabled ?? true}
+                      onCheckedChange={(v) =>
+                        setSite({ ...site, websocket_enabled: v })
+                      }
+                    />
+                  </div>
+                  <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
+                    <span className='text-xs'>{t('HTTP/2 (TLS ALPN)', 'HTTP/2 支持')}</span>
+                    <Switch
+                      checked={site.http2_enabled ?? true}
+                      onCheckedChange={(v) =>
+                        setSite({ ...site, http2_enabled: v })
+                      }
+                    />
+                  </div>
+                  <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
+                    <span className='text-xs'>{t('Force HTTPS (308)', 'HTTP 自动跳 HTTPS')}</span>
+                    <Switch
+                      checked={Boolean(site.force_https)}
+                      onCheckedChange={(v) =>
+                        setSite({ ...site, force_https: v })
+                      }
+                    />
+                  </div>
+                  <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
+                    <span className='text-xs'>{t('HSTS Header', '开启 HSTS')}</span>
+                    <Switch
+                      checked={Boolean(site.hsts_enabled)}
+                      onCheckedChange={(v) =>
+                        setSite({ ...site, hsts_enabled: v })
+                      }
+                    />
+                  </div>
+                  <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
+                    <span className='text-xs'>{t('Gzip Compression', 'Gzip 响应压缩')}</span>
+                    <Switch
+                      checked={Boolean(site.gzip_enabled)}
+                      onCheckedChange={(v) =>
+                        setSite({ ...site, gzip_enabled: v })
+                      }
+                    />
+                  </div>
+                  <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
+                    <span className='text-xs'>{t('Brotli Compression', 'Brotli 响应压缩')}</span>
+                    <Switch
+                      checked={Boolean(site.brotli_enabled)}
+                      onCheckedChange={(v) =>
+                        setSite({ ...site, brotli_enabled: v })
+                      }
+                    />
+                  </div>
+                  <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
+                    <span className='text-xs'>{t('Dynamic DNS Resolve', '上游域名动态解析')}</span>
+                    <Switch
+                      checked={Boolean(site.dynamic_resolve)}
+                      onCheckedChange={(v) =>
+                        setSite({ ...site, dynamic_resolve: v })
+                      }
+                    />
+                  </div>
+                  <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
+                    <span className='text-xs'>{t('PROXY Protocol v1/v2', 'PROXY 协议解析')}</span>
+                    <Switch
+                      checked={Boolean(site.proxy_protocol)}
+                      onCheckedChange={(v) =>
+                        setSite({ ...site, proxy_protocol: v })
+                      }
+                    />
+                  </div>
+                </div>
+
+                {site.force_https && (
+                  <div className='grid gap-2 sm:grid-cols-2'>
+                    <div className='space-y-1'>
+                      <Label className='text-[11px] text-muted-foreground'>
+                        {t('HTTPS Redirect Port (blank = 443)', 'HTTPS 目标端口（留空为 443）')}
+                      </Label>
+                      <Input
+                        type='number'
+                        value={site.https_port ?? ''}
+                        onChange={(e) =>
+                          setSite({
+                            ...site,
+                            https_port: e.target.value ? Number(e.target.value) : null,
+                          })
+                        }
+                        placeholder='443'
+                        className='h-8 font-mono text-xs'
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {(site.site_type ?? 'reverse_proxy') === 'reverse_proxy' && (
+                  <div className='space-y-2 rounded-lg border bg-muted/20 p-3'>
+                    <div className='flex items-center justify-between'>
+                      <span className='text-xs font-medium'>
+                        {t('Active Upstream Health Check', '上游主动健康检查')}
+                      </span>
+                      <Switch
+                        checked={Boolean(site.health_check?.enabled)}
+                        onCheckedChange={(v) =>
+                          setSite({
+                            ...site,
+                            health_check: {
+                              ...(site.health_check || defaultHealthCheck()),
+                              enabled: v,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    {site.health_check?.enabled && (
+                      <div className='grid gap-2 sm:grid-cols-4'>
+                        <div className='space-y-1 sm:col-span-2'>
+                          <Label className='text-[11px] text-muted-foreground'>
+                            {t('Check Path', '探测路径')}
+                          </Label>
+                          <Input
+                            value={site.health_check.path}
+                            onChange={(e) =>
+                              setSite({
+                                ...site,
+                                health_check: {
+                                  ...site.health_check!,
+                                  path: e.target.value,
+                                },
+                              })
+                            }
+                            placeholder='/healthz'
+                            className='h-8 font-mono text-xs'
+                          />
+                        </div>
+                        <div className='space-y-1'>
+                          <Label className='text-[11px] text-muted-foreground'>
+                            {t('Interval (s)', '周期 (秒)')}
+                          </Label>
+                          <Input
+                            type='number'
+                            min={5}
+                            max={3600}
+                            value={site.health_check.interval_secs}
+                            onChange={(e) =>
+                              setSite({
+                                ...site,
+                                health_check: {
+                                  ...site.health_check!,
+                                  interval_secs: Number(e.target.value) || 30,
+                                },
+                              })
+                            }
+                            className='h-8 font-mono text-xs'
+                          />
+                        </div>
+                        <div className='space-y-1'>
+                          <Label className='text-[11px] text-muted-foreground'>
+                            {t('Fall / Rise', '失败摘除')}
+                          </Label>
+                          <Input
+                            type='number'
+                            min={1}
+                            max={20}
+                            value={site.health_check.fall}
+                            onChange={(e) =>
+                              setSite({
+                                ...site,
+                                health_check: {
+                                  ...site.health_check!,
+                                  fall: Number(e.target.value) || 3,
+                                },
+                              })
+                            }
+                            className='h-8 font-mono text-xs'
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* 7. Collapsible Advanced Policy */}

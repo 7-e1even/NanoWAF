@@ -1,11 +1,19 @@
+pub mod acme;
 pub mod dynamic;
 pub mod gates;
 pub mod ja4;
+pub mod proxy_protocol;
 pub mod sni;
+pub mod sso_ext;
+pub mod stream;
+pub mod upstream;
 pub mod vip;
 
 use crate::alerts::AlertMessage;
-use crate::config::{is_loopback_ip, verify_password, CcAction, GuardMode, RouteConfig};
+use crate::config::{
+    is_loopback_ip, strip_host_port, verify_password, AppConfig, CcAction, GuardMode, RouteConfig,
+    SiteType,
+};
 use crate::deception::{render_template, CompiledDeceptionPack, DeceptionResponse};
 use crate::normalize::{ip_matches_any_cidr, resolve_client_ip};
 use crate::pipeline::{ListenerStatus, NanoWafCore};
@@ -13,19 +21,24 @@ use crate::types::{Action, InspectionDecision, RequestContext};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use dashmap::DashMap;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Body as _, Frame, Incoming};
 use hyper::client::conn::http1::SendRequest;
 use hyper::service::service_fn;
+use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as ServerBuilder;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::io::Write;
 use std::net::SocketAddr;
+use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -105,15 +118,45 @@ struct SiteAuthLoginPayload {
 }
 
 pub async fn run_proxy_server(core: Arc<NanoWafCore>) -> Result<()> {
-    let tls_acceptor = build_tls_acceptor(core.cert_resolver.clone())?;
-    let tls_connector = build_tls_connector();
+    let initial_cfg = core.get_config();
+    let tls_acceptor = Arc::new(RwLock::new(build_tls_acceptor_from_config(
+        core.cert_resolver.clone(),
+        &initial_cfg,
+    )?));
+    let tls_connector = build_tls_connector(false);
+    let tls_connector_h2 = build_tls_connector(true);
     let upstream_pool = Arc::new(UpstreamPool::default());
+
+    // Spawn background active health checker, L4 TCP stream proxy, ACME renewal & retention/report schedulers
+    upstream::spawn_health_check_loop(Arc::clone(&core));
+    tokio::spawn(stream::run_stream_proxy_manager(Arc::clone(&core)));
+    acme::spawn_acme_renewal_loop(Arc::clone(&core));
+    core.spawn_background_schedulers();
+
+    // Hot-rebuild TlsAcceptor when global SSL protocol settings or HTTP/2 flags change
+    {
+        let core_tls = Arc::clone(&core);
+        let acceptor_slot = Arc::clone(&tls_acceptor);
+        tokio::spawn(async move {
+            loop {
+                core_tls.tls_reload_notify.notified().await;
+                let cfg = core_tls.get_config();
+                match build_tls_acceptor_from_config(core_tls.cert_resolver.clone(), &cfg) {
+                    Ok(next) => {
+                        *acceptor_slot.write() = next;
+                        info!("Reloaded TLS acceptor (protocols={:?})", cfg.server.ssl_protocols);
+                    }
+                    Err(e) => warn!("Failed to reload TLS acceptor: {e}"),
+                }
+            }
+        });
+    }
 
     let mut active_listeners: HashMap<String, (u16, tokio::sync::watch::Sender<bool>)> =
         HashMap::new();
 
     // Initial startup bind: fail fast if the primary `server.proxy_listen` port cannot bind.
-    let initial_default = core.get_config().server.proxy_listen.clone();
+    let initial_default = initial_cfg.server.proxy_listen.clone();
     let default_listener = TcpListener::bind(&initial_default).await?;
     let default_bound_port = default_listener.local_addr()?.port();
     let (def_tx, def_rx) = tokio::sync::watch::channel(false);
@@ -122,8 +165,9 @@ pub async fn run_proxy_server(core: Arc<NanoWafCore>) -> Result<()> {
         initial_default.clone(),
         default_bound_port,
         Arc::clone(&core),
-        tls_acceptor.clone(),
+        Arc::clone(&tls_acceptor),
         tls_connector.clone(),
+        tls_connector_h2.clone(),
         Arc::clone(&upstream_pool),
         def_rx,
     );
@@ -133,6 +177,7 @@ pub async fn run_proxy_server(core: Arc<NanoWafCore>) -> Result<()> {
         &core,
         &tls_acceptor,
         &tls_connector,
+        &tls_connector_h2,
         &upstream_pool,
         &mut active_listeners,
     )
@@ -147,6 +192,7 @@ pub async fn run_proxy_server(core: Arc<NanoWafCore>) -> Result<()> {
             &core,
             &tls_acceptor,
             &tls_connector,
+            &tls_connector_h2,
             &upstream_pool,
             &mut active_listeners,
         )
@@ -156,8 +202,9 @@ pub async fn run_proxy_server(core: Arc<NanoWafCore>) -> Result<()> {
 
 async fn reconcile_proxy_listeners(
     core: &Arc<NanoWafCore>,
-    tls_acceptor: &TlsAcceptor,
+    tls_acceptor: &Arc<RwLock<TlsAcceptor>>,
     tls_connector: &TlsConnector,
+    tls_connector_h2: &TlsConnector,
     upstream_pool: &Arc<UpstreamPool>,
     active_listeners: &mut HashMap<String, (u16, tokio::sync::watch::Sender<bool>)>,
 ) {
@@ -204,8 +251,9 @@ async fn reconcile_proxy_listeners(
                     addr.clone(),
                     bound_port,
                     Arc::clone(core),
-                    tls_acceptor.clone(),
+                    Arc::clone(tls_acceptor),
                     tls_connector.clone(),
+                    tls_connector_h2.clone(),
                     Arc::clone(upstream_pool),
                     rx,
                 );
@@ -242,15 +290,16 @@ fn spawn_listener_task(
     listen_addr: String,
     local_port: u16,
     core: Arc<NanoWafCore>,
-    tls_acceptor: TlsAcceptor,
+    tls_acceptor: Arc<RwLock<TlsAcceptor>>,
     tls_connector: TlsConnector,
+    tls_connector_h2: TlsConnector,
     upstream_pool: Arc<UpstreamPool>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     if core.cert_resolver.has_any_cert() {
-        info!("NanoWAF reverse proxy listening on http(s)://{listen_addr} (TLS SNI auto-detect enabled)");
+        info!("NanoWAF reverse proxy listening on http(s)://{listen_addr} (TLS SNI + HTTP/2 ALPN + WS enabled)");
     } else {
-        info!("NanoWAF reverse proxy listening on http://{listen_addr}");
+        info!("NanoWAF reverse proxy listening on http://{listen_addr} (HTTP/1.1 + WS enabled)");
     }
 
     tokio::spawn(async move {
@@ -277,78 +326,158 @@ fn spawn_listener_task(
             let _ = stream.set_nodelay(true);
             let core = Arc::clone(&core);
             let tls_connector = tls_connector.clone();
-            let tls_acceptor = tls_acceptor.clone();
+            let tls_connector_h2 = tls_connector_h2.clone();
+            let tls_acceptor = Arc::clone(&tls_acceptor);
             let upstream_pool = Arc::clone(&upstream_pool);
 
             tokio::spawn(async move {
-                // Auto-detect TLS ClientHello (`0x16 0x03`) whenever any SNI cert is loaded so
-                // plain HTTP (e.g. :80 / :8080) and HTTPS (e.g. :443 / :8443) work seamlessly on every port!
-                let use_tls = if core.cert_resolver.has_any_cert() {
-                    let mut probe = [0u8; 2];
-                    matches!(
-                        tokio::time::timeout(Duration::from_millis(50), stream.peek(&mut probe))
-                            .await,
-                        Ok(Ok(n)) if n >= 2 && probe[0] == 0x16 && probe[1] == 0x03
-                    )
-                } else {
-                    false
-                };
+                let use_proxy_proto = core.get_config().port_uses_proxy_protocol(local_port);
+                let has_certs = core.cert_resolver.has_any_cert();
+                let acceptor_now = tls_acceptor.read().clone();
 
-                let result = if use_tls {
-                    let mut peek_buf = [0u8; 2048];
-                    let conn_ja4 = match tokio::time::timeout(
-                        Duration::from_millis(50),
-                        stream.peek(&mut peek_buf),
+                let result = if use_proxy_proto {
+                    let (pp_hdr, mut prefixed) = match proxy_protocol::parse_proxy_protocol_stream(
+                        stream,
+                        Duration::from_secs(3),
                     )
                     .await
                     {
-                        Ok(Ok(n)) if n >= 43 => {
-                            ja4::parse_client_hello_ja4(&peek_buf[..n]).map(|fp| fp.ja4)
-                        }
-                        _ => None,
-                    };
-                    let ja4_arc = Arc::new(conn_ja4);
-                    let svc = service_fn(move |req| {
-                        handle_request(
-                            req,
-                            peer_addr,
-                            local_port,
-                            Arc::clone(&core),
-                            tls_connector.clone(),
-                            Arc::clone(&upstream_pool),
-                            (*ja4_arc).clone(),
-                            true,
-                        )
-                    });
-                    match tls_acceptor.accept(stream).await {
-                        Ok(tls_stream) => {
-                            let io = TokioIo::new(tls_stream);
-                            ServerBuilder::new(TokioExecutor::new())
-                                .serve_connection(io, svc)
-                                .await
-                        }
+                        Ok(pair) => pair,
                         Err(e) => {
-                            warn!("TLS handshake failed from {peer_addr} on :{local_port}: {e}");
+                            warn!("PROXY protocol parse error from {peer_addr} on :{local_port}: {e}");
                             return;
                         }
+                    };
+                    let effective_peer = pp_hdr.and_then(|h| h.src_addr).unwrap_or(peer_addr);
+                    let use_tls = if has_certs {
+                        let peek = prefixed.peek_up_to(2, Duration::from_millis(50)).await;
+                        peek.len() >= 2 && peek[0] == 0x16 && peek[1] == 0x03
+                    } else {
+                        false
+                    };
+                    if use_tls {
+                        let peek = prefixed.peek_up_to(2048, Duration::from_millis(50)).await;
+                        let conn_ja4 = if peek.len() >= 43 {
+                            ja4::parse_client_hello_ja4(peek).map(|fp| fp.ja4)
+                        } else {
+                            None
+                        };
+                        let ja4_arc = Arc::new(conn_ja4);
+                        let svc = service_fn(move |req| {
+                            handle_request(
+                                req,
+                                effective_peer,
+                                local_port,
+                                Arc::clone(&core),
+                                tls_connector.clone(),
+                                tls_connector_h2.clone(),
+                                Arc::clone(&upstream_pool),
+                                (*ja4_arc).clone(),
+                                true,
+                            )
+                        });
+                        match acceptor_now.accept(prefixed).await {
+                            Ok(tls_stream) => {
+                                let io = TokioIo::new(tls_stream);
+                                ServerBuilder::new(TokioExecutor::new())
+                                    .serve_connection_with_upgrades(io, svc)
+                                    .await
+                            }
+                            Err(e) => {
+                                warn!("TLS handshake failed from {effective_peer} on :{local_port}: {e}");
+                                return;
+                            }
+                        }
+                    } else {
+                        let svc = service_fn(move |req| {
+                            handle_request(
+                                req,
+                                effective_peer,
+                                local_port,
+                                Arc::clone(&core),
+                                tls_connector.clone(),
+                                tls_connector_h2.clone(),
+                                Arc::clone(&upstream_pool),
+                                None,
+                                false,
+                            )
+                        });
+                        let io = TokioIo::new(prefixed);
+                        ServerBuilder::new(TokioExecutor::new())
+                            .serve_connection_with_upgrades(io, svc)
+                            .await
                     }
                 } else {
-                    let svc = service_fn(move |req| {
-                        handle_request(
-                            req,
-                            peer_addr,
-                            local_port,
-                            Arc::clone(&core),
-                            tls_connector.clone(),
-                            Arc::clone(&upstream_pool),
-                            None,
-                            false,
+                    // Fast path (no PROXY protocol wrapper): zero overhead
+                    let use_tls = if has_certs {
+                        let mut probe = [0u8; 2];
+                        matches!(
+                            tokio::time::timeout(Duration::from_millis(50), stream.peek(&mut probe))
+                                .await,
+                            Ok(Ok(n)) if n >= 2 && probe[0] == 0x16 && probe[1] == 0x03
                         )
-                    });
-                    let io = TokioIo::new(stream);
-                    ServerBuilder::new(TokioExecutor::new())
-                        .serve_connection(io, svc)
+                    } else {
+                        false
+                    };
+
+                    if use_tls {
+                        let mut peek_buf = [0u8; 2048];
+                        let conn_ja4 = match tokio::time::timeout(
+                            Duration::from_millis(50),
+                            stream.peek(&mut peek_buf),
+                        )
                         .await
+                        {
+                            Ok(Ok(n)) if n >= 43 => {
+                                ja4::parse_client_hello_ja4(&peek_buf[..n]).map(|fp| fp.ja4)
+                            }
+                            _ => None,
+                        };
+                        let ja4_arc = Arc::new(conn_ja4);
+                        let svc = service_fn(move |req| {
+                            handle_request(
+                                req,
+                                peer_addr,
+                                local_port,
+                                Arc::clone(&core),
+                                tls_connector.clone(),
+                                tls_connector_h2.clone(),
+                                Arc::clone(&upstream_pool),
+                                (*ja4_arc).clone(),
+                                true,
+                            )
+                        });
+                        match acceptor_now.accept(stream).await {
+                            Ok(tls_stream) => {
+                                let io = TokioIo::new(tls_stream);
+                                ServerBuilder::new(TokioExecutor::new())
+                                    .serve_connection_with_upgrades(io, svc)
+                                    .await
+                            }
+                            Err(e) => {
+                                warn!("TLS handshake failed from {peer_addr} on :{local_port}: {e}");
+                                return;
+                            }
+                        }
+                    } else {
+                        let svc = service_fn(move |req| {
+                            handle_request(
+                                req,
+                                peer_addr,
+                                local_port,
+                                Arc::clone(&core),
+                                tls_connector.clone(),
+                                tls_connector_h2.clone(),
+                                Arc::clone(&upstream_pool),
+                                None,
+                                false,
+                            )
+                        });
+                        let io = TokioIo::new(stream);
+                        ServerBuilder::new(TokioExecutor::new())
+                            .serve_connection_with_upgrades(io, svc)
+                            .await
+                    }
                 };
                 if let Err(err) = result {
                     let msg = err.to_string();
@@ -362,41 +491,88 @@ fn spawn_listener_task(
 }
 
 #[allow(deprecated)]
-fn build_tls_acceptor(resolver: Arc<dyn ResolvesServerCert>) -> Result<TlsAcceptor> {
+fn build_tls_acceptor_from_config(
+    resolver: Arc<dyn ResolvesServerCert>,
+    app_cfg: &AppConfig,
+) -> Result<TlsAcceptor> {
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let cfg = TlsServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
+    let mut versions: Vec<&'static tokio_rustls::rustls::SupportedProtocolVersion> = Vec::new();
+    for proto in &app_cfg.server.ssl_protocols {
+        match proto.trim().to_ascii_lowercase().as_str() {
+            "tlsv1.3" | "tls1.3" | "1.3" => {
+                if !versions.contains(&&tokio_rustls::rustls::version::TLS13) {
+                    versions.push(&tokio_rustls::rustls::version::TLS13);
+                }
+            }
+            "tlsv1.2" | "tls1.2" | "1.2" => {
+                if !versions.contains(&&tokio_rustls::rustls::version::TLS12) {
+                    versions.push(&tokio_rustls::rustls::version::TLS12);
+                }
+            }
+            _ => {}
+        }
+    }
+    if versions.is_empty() {
+        versions.push(&tokio_rustls::rustls::version::TLS13);
+        versions.push(&tokio_rustls::rustls::version::TLS12);
+    }
+
+    let mut cfg = TlsServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&versions)?
         .with_no_client_auth()
         .with_cert_resolver(resolver);
+
+    let any_h2 = app_cfg
+        .routes
+        .iter()
+        .any(|r| r.enabled && r.http2_enabled);
+    cfg.alpn_protocols = if any_h2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }
 
 #[allow(deprecated)]
-fn build_tls_connector() -> TlsConnector {
+fn build_tls_connector(enable_h2: bool) -> TlsConnector {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let cfg = ClientConfig::builder_with_provider(provider)
+    let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("valid TLS protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
+    if enable_h2 {
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    } else {
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    }
     TlsConnector::from(Arc::new(cfg))
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_request(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     peer_addr: SocketAddr,
     local_port: u16,
     core: Arc<NanoWafCore>,
     tls_connector: TlsConnector,
+    tls_connector_h2: TlsConnector,
     upstream_pool: Arc<UpstreamPool>,
     conn_ja4: Option<String>,
     is_https: bool,
 ) -> Result<Response<RespBody>, Infallible> {
+    let req_started = Instant::now();
     let request_id = uuid::Uuid::new_v4().to_string();
     let cfg = core.get_config();
+
+    let on_client_upgrade: Option<OnUpgrade> = if is_websocket_upgrade(req.headers()) {
+        Some(hyper::upgrade::on(&mut req))
+    } else {
+        None
+    };
 
     let (parts, incoming_body) = req.into_parts();
     let method = parts.method.to_string();
@@ -405,13 +581,21 @@ async fn handle_request(
     let query = parts.uri.query().unwrap_or("").to_string();
     let version = format!("{:?}", parts.version);
 
-    let mut headers_vec = Vec::with_capacity(parts.headers.len());
-    let mut header_map = HashMap::with_capacity(parts.headers.len());
+    let mut headers_vec = Vec::with_capacity(parts.headers.len() + 1);
+    let mut header_map = HashMap::with_capacity(parts.headers.len() + 1);
     for (name, value) in &parts.headers {
         let k = name.as_str().to_string();
         let v = String::from_utf8_lossy(value.as_bytes()).into_owned();
         header_map.insert(k.to_ascii_lowercase(), v.clone());
         headers_vec.push((k, v));
+    }
+    // HTTP/2 carries the target host in the `:authority` pseudo-header (`parts.uri.authority()`) rather than `Host`.
+    if !header_map.contains_key("host") {
+        if let Some(auth) = parts.uri.authority() {
+            let auth_str = auth.as_str().to_string();
+            header_map.insert("host".to_string(), auth_str.clone());
+            headers_vec.push(("host".to_string(), auth_str));
+        }
     }
 
     let body_bytes = match collect_bounded_body(incoming_body, cfg.server.max_body_bytes + 64).await
@@ -447,9 +631,50 @@ async fn handle_request(
     };
 
     let host_hdr = header_map.get("host").map(|s| s.as_str());
+
+    // Serve ACME HTTP-01 validation tokens directly at edge before HTTPS redirects / auth / WAF
+    if parts.method == Method::GET {
+        if let Some(tok) = path.strip_prefix(acme::ACME_CHALLENGE_PREFIX) {
+            if let Some(key_auth) = core.acme_challenges.get(tok) {
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/plain; charset=utf-8")
+                    .header("cache-control", "no-store")
+                    .body(full_body(Bytes::from(key_auth)))
+                    .unwrap());
+            }
+        }
+    }
+
     let route = cfg
         .match_route_with_host_and_port(host_hdr, &path, Some(local_port))
         .clone();
+
+    // Automatic HTTP -> HTTPS redirect (skips ACME HTTP-01 verification paths)
+    if !is_https && route.force_https && !path.starts_with("/.well-known/acme-challenge/") {
+        let host_clean = host_hdr
+            .map(strip_host_port)
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "localhost".to_string());
+        let target_authority = match route.https_port {
+            Some(p) if p != 443 => format!("{host_clean}:{p}"),
+            _ => host_clean,
+        };
+        let pq = parts
+            .uri
+            .path_and_query()
+            .map(|x| x.as_str())
+            .unwrap_or("/");
+        let location = format!("https://{target_authority}{pq}");
+        core.telemetry.record_http_status(&route.name, 308);
+        return Ok(Response::builder()
+            .status(StatusCode::PERMANENT_REDIRECT)
+            .header("location", location)
+            .header("cache-control", "no-store")
+            .header("x-protected-by", "NanoWAF")
+            .body(full_body(Bytes::new()))
+            .unwrap());
+    }
 
     // Handle internal NanoWAF gate endpoints BEFORE edge gates & upstream forwarding
     if parts.method == Method::GET && path == vip::WAITING_ROOM_STATUS_PATH {
@@ -527,18 +752,30 @@ async fn handle_request(
                             .clone()
                     })
                     .unwrap_or_else(|| route.clone());
-                match gates::verify_challenge_solution(
+                match gates::check_challenge_solution_with_mode(
                     &payload.ticket,
                     &payload.solution,
                     &target_route.id,
                     &client_ip,
                 ) {
-                    Ok(()) => {
-                        if target_route.captcha.require_browser_telemetry
+                    Ok((verified_mode, verified_nonce)) => {
+                        let needs_slide = verified_mode == "slide" || verified_mode == "strict";
+                        if (target_route.captcha.require_browser_telemetry || needs_slide)
                             && payload.telemetry.is_none()
                         {
                             core.agent
                                 .record_automation_signal(&client_ip, &client_ip, 50);
+                            core.record_challenge_log(
+                                &request_id,
+                                "captcha",
+                                &client_ip,
+                                &target_route.name,
+                                host_hdr.unwrap_or(""),
+                                &path,
+                                "",
+                                "failed",
+                                "Missing required browser anti-automation telemetry".into(),
+                            );
                             core.telemetry.record_http_status(&target_route.name, 403);
                             return Ok(json_response(
                                 StatusCode::FORBIDDEN,
@@ -547,6 +784,31 @@ async fn handle_request(
                                     "error": "missing_browser_telemetry"
                                 }),
                             ));
+                        }
+                        if needs_slide {
+                            if let Some(ref tel) = payload.telemetry {
+                                if let Err(slide_err) = gates::evaluate_slide_telemetry(tel) {
+                                    core.record_challenge_log(
+                                        &request_id,
+                                        "captcha",
+                                        &client_ip,
+                                        &target_route.name,
+                                        host_hdr.unwrap_or(""),
+                                        &path,
+                                        "",
+                                        "failed",
+                                        format!("Slide verification rejected: {slide_err}"),
+                                    );
+                                    core.telemetry.record_http_status(&target_route.name, 403);
+                                    return Ok(json_response(
+                                        StatusCode::FORBIDDEN,
+                                        serde_json::json!({
+                                            "ok": false,
+                                            "error": slide_err
+                                        }),
+                                    ));
+                                }
+                            }
                         }
                         if target_route.captcha.verify_browser_telemetry {
                             if let Some(ref tel) = payload.telemetry {
@@ -573,6 +835,20 @@ async fn handle_request(
                                         &client_ip,
                                         verdict.risk_score,
                                     );
+                                    core.record_challenge_log(
+                                        &request_id,
+                                        "captcha",
+                                        &client_ip,
+                                        &target_route.name,
+                                        host_hdr.unwrap_or(""),
+                                        &path,
+                                        "",
+                                        "failed",
+                                        format!(
+                                            "Browser automation detected ({})",
+                                            verdict.reasons.join(",")
+                                        ),
+                                    );
                                     core.record_gate_event(
                                         &tmp_ctx,
                                         Action::Block,
@@ -597,14 +873,37 @@ async fn handle_request(
                                 }
                             }
                         }
+                        if !gates::consume_challenge_nonce(&verified_nonce) {
+                            core.telemetry.record_http_status(&target_route.name, 403);
+                            return Ok(json_response(
+                                StatusCode::FORBIDDEN,
+                                serde_json::json!({ "ok": false, "error": "ticket_replayed" }),
+                            ));
+                        }
                         let ttl = target_route.captcha.ttl_secs.max(60);
-                        let token =
-                            gates::issue_captcha_cookie(&target_route.id, &client_ip, ua, ttl);
+                        let token = gates::issue_captcha_cookie_with_mode(
+                            &target_route.id,
+                            verified_mode,
+                            &client_ip,
+                            ua,
+                            ttl,
+                        );
                         let cookie = format!(
                             "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
                             gates::CAPTCHA_COOKIE_NAME,
                             token,
                             ttl
+                        );
+                        core.record_challenge_log(
+                            &request_id,
+                            "captcha",
+                            &client_ip,
+                            &target_route.name,
+                            host_hdr.unwrap_or(""),
+                            &path,
+                            "",
+                            "passed",
+                            "Challenge verification passed".into(),
                         );
                         core.telemetry.record_http_status(&target_route.name, 200);
                         return Ok(json_response_with_cookie(
@@ -614,6 +913,17 @@ async fn handle_request(
                         ));
                     }
                     Err(err) => {
+                        core.record_challenge_log(
+                            &request_id,
+                            "captcha",
+                            &client_ip,
+                            &target_route.name,
+                            host_hdr.unwrap_or(""),
+                            &path,
+                            "",
+                            "failed",
+                            format!("Challenge verification failed: {err}"),
+                        );
                         core.telemetry.record_http_status(&target_route.name, 403);
                         return Ok(json_response(
                             StatusCode::FORBIDDEN,
@@ -655,6 +965,17 @@ async fn handle_request(
                         &payload.password,
                     );
                     if sso_ok {
+                        core.record_challenge_log(
+                            &request_id,
+                            "auth",
+                            &client_ip,
+                            &target_route.name,
+                            host_hdr.unwrap_or(""),
+                            &path,
+                            &payload.username,
+                            "passed",
+                            "Unified SSO login succeeded".into(),
+                        );
                         let ttl = cfg.sso.ttl_secs.max(300);
                         let token = vip::issue_sso_cookie(&payload.username, ttl);
                         let cookie = format!(
@@ -662,6 +983,17 @@ async fn handle_request(
                             vip::SSO_COOKIE_NAME,
                             token,
                             ttl
+                        );
+                        core.record_challenge_log(
+                            &request_id,
+                            "captcha",
+                            &client_ip,
+                            &target_route.name,
+                            host_hdr.unwrap_or(""),
+                            &path,
+                            "",
+                            "passed",
+                            "Challenge verification passed".into(),
                         );
                         core.telemetry.record_http_status(&target_route.name, 200);
                         return Ok(json_response_with_cookie(
@@ -676,6 +1008,17 @@ async fn handle_request(
                     &payload.username,
                     &payload.password,
                 ) {
+                    core.record_challenge_log(
+                        &request_id,
+                        "auth",
+                        &client_ip,
+                        &target_route.name,
+                        host_hdr.unwrap_or(""),
+                        &path,
+                        &payload.username,
+                        "passed",
+                        "Site identity login succeeded".into(),
+                    );
                     let ttl = target_route.auth.ttl_secs.max(300);
                     let token =
                         gates::issue_site_auth_cookie(&target_route.id, &payload.username, ttl);
@@ -692,6 +1035,17 @@ async fn handle_request(
                         &cookie,
                     ));
                 }
+                core.record_challenge_log(
+                    &request_id,
+                    "auth",
+                    &client_ip,
+                    &target_route.name,
+                    host_hdr.unwrap_or(""),
+                    &path,
+                    &payload.username,
+                    "failed",
+                    "Invalid username or password".into(),
+                );
                 core.telemetry.record_http_status(&target_route.name, 401);
                 return Ok(json_response(
                     StatusCode::UNAUTHORIZED,
@@ -729,7 +1083,18 @@ async fn handle_request(
             .unwrap());
     }
 
-    let upstream = core.pick_upstream(&route);
+    // External Business SSO provider endpoints (OIDC / CAS / LDAP / GitHub / WeCom / DingTalk)
+    if path.starts_with("/_nanowaf/sso/") {
+        if let Some(sso_resp) = handle_external_sso_edge(&parts.method, &path, &query, &body_bytes, &core, &route, &client_ip, host_hdr).await {
+            return Ok(sso_resp);
+        }
+    }
+
+    let upstream_candidates = core.pick_upstream_candidates(&route, &client_ip);
+    let upstream = upstream_candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| core.pick_upstream(&route));
 
     // Prefer direct TLS-peeked JA4; fall back to `x-ja4-fingerprint` ONLY from trusted upstream edge proxies!
     let effective_ja4 = conn_ja4.or_else(|| {
@@ -798,6 +1163,21 @@ async fn handle_request(
                 && !gates::has_valid_site_auth_cookie(cookie_hdr, &route.id, &route.auth)
         };
         if requires_auth {
+            core.record_challenge_log(
+                &ctx.request_id,
+                "auth",
+                &ctx.client_ip,
+                &route.name,
+                ctx.header("host").unwrap_or(""),
+                &ctx.path,
+                "",
+                "issued",
+                format!(
+                    "Site `{}` requires {} authentication",
+                    route.name,
+                    if sso_active { "Unified SSO" } else { "identity" }
+                ),
+            );
             core.record_gate_event(
                 &ctx,
                 Action::Block,
@@ -868,6 +1248,17 @@ async fn handle_request(
                     max_concurrent,
                     eta_secs,
                 } => {
+                    core.record_challenge_log(
+                        &ctx.request_id,
+                        "waiting_room",
+                        &ctx.client_ip,
+                        &route.name,
+                        ctx.header("host").unwrap_or(""),
+                        &ctx.path,
+                        "",
+                        "queued",
+                        format!("Queued #{position}/{queue_len} (active {active_count}/{max_concurrent})"),
+                    );
                     core.record_gate_event(
                         &ctx,
                         Action::Challenge,
@@ -926,10 +1317,33 @@ async fn handle_request(
             }
         }
 
-        // 2) Site Interactive CAPTCHA / PoW Challenge
+        // 2) Site Interactive CAPTCHA / PoW / Behavioral Slide Challenge
+        let captcha_exempt = !route.captcha.exempt_conditions.is_empty()
+            && core.eval_rule_conditions(&ctx, &route.captcha.exempt_conditions, "any");
+        let captcha_triggered = route.captcha.trigger_conditions.is_empty()
+            || core.eval_rule_conditions(&ctx, &route.captcha.trigger_conditions, "all");
         if gates::captcha_applies_to_path(&route.captcha, &ctx.path)
-            && !gates::has_valid_captcha_cookie(cookie_hdr, &route.id, &ctx.client_ip, ua)
+            && !captcha_exempt
+            && captcha_triggered
+            && !gates::has_valid_captcha_cookie_for_mode(
+                cookie_hdr,
+                &route.id,
+                &route.captcha.mode,
+                &ctx.client_ip,
+                ua,
+            )
         {
+            core.record_challenge_log(
+                &ctx.request_id,
+                "captcha",
+                &ctx.client_ip,
+                &route.name,
+                ctx.header("host").unwrap_or(""),
+                &ctx.path,
+                "",
+                "issued",
+                format!("Issued {} challenge for `{}`", route.captcha.mode, ctx.path),
+            );
             core.record_gate_event(
                 &ctx,
                 Action::Challenge,
@@ -937,23 +1351,25 @@ async fn handle_request(
                 "GATE-CAPTCHA",
                 "bot_challenge",
                 format!(
-                    "Site `{}` requires interactive CAPTCHA verification for `{}`",
-                    route.name, ctx.path
+                    "Site `{}` requires interactive CAPTCHA ({}) verification for `{}`",
+                    route.name, route.captcha.mode, ctx.path
                 ),
             );
             core.telemetry.record_http_status(&route.name, 403);
             if wants_html {
-                let html = gates::build_captcha_page(
+                let html = gates::build_captcha_page_with_mode(
                     &route.id,
                     &route.name,
+                    &route.captcha.mode,
                     &ctx.client_ip,
                     route.captcha.difficulty,
                     &ctx.raw_uri,
                 );
                 return Ok(html_response(StatusCode::FORBIDDEN, html));
             }
-            let (nonce, ticket) = gates::issue_challenge_ticket(
+            let (nonce, ticket) = gates::issue_challenge_ticket_with_mode(
                 &route.id,
+                &route.captcha.mode,
                 &ctx.client_ip,
                 route.captcha.difficulty,
             );
@@ -964,6 +1380,7 @@ async fn handle_request(
                     "request_id": ctx.request_id,
                     "reason": "GATE-CAPTCHA",
                     "challenge": {
+                        "mode": gates::normalize_challenge_mode(&route.captcha.mode),
                         "nonce": nonce,
                         "ticket": ticket,
                         "difficulty": route.captcha.difficulty.clamp(6, 20),
@@ -973,11 +1390,18 @@ async fn handle_request(
             ));
         }
 
-        // 3) Fine-Grained CC Rate Limiter
-        if let Some(hit) =
-            core.cc_limiter
-                .evaluate(&route, &ctx.path, &ctx.client_ip, &cfg.cc_rules)
-        {
+        // 3) Fine-Grained CC Rate Limiter (Session-aware, Error-Rate ban enforced, IP-Group exempt)
+        if let Some(hit) = core.cc_limiter.evaluate_rich(
+            &route,
+            &ctx.path,
+            &ctx.client_ip,
+            ua,
+            cookie_hdr,
+            &ctx.header_map,
+            &ctx.query,
+            &cfg.cc_rules,
+            &cfg.ip_groups,
+        ) {
             match hit.action {
                 CcAction::Challenge => {
                     if !gates::has_valid_captcha_cookie(cookie_hdr, &route.id, &ctx.client_ip, ua)
@@ -1265,6 +1689,14 @@ async fn handle_request(
         Action::Block => {
             let status =
                 StatusCode::from_u16(decision.status_code).unwrap_or(StatusCode::FORBIDDEN);
+            core.record_access_log(
+                &route,
+                &ctx,
+                status.as_u16(),
+                true,
+                0,
+                req_started.elapsed().as_millis() as u64,
+            );
             if decision.total_score >= 70 {
                 core.notify_alert(AlertMessage {
                     category: "attack".into(),
@@ -1320,6 +1752,82 @@ async fn handle_request(
         Action::Allow | Action::Monitor => {}
     }
 
+    // Dispatch by SiteType: Redirect / Static / WebSocket Upgrade / ReverseProxy
+    match route.site_type {
+        SiteType::Redirect => {
+            let resp = serve_redirect_response(
+                &route,
+                &parts.uri,
+                is_https,
+                waiting_room_set_cookie,
+            );
+            core.telemetry
+                .record_http_status(&route.name, resp.status().as_u16());
+            return Ok(resp);
+        }
+        SiteType::Static => {
+            let resp = serve_static_response(
+                &route,
+                &ctx,
+                is_https,
+                waiting_room_set_cookie,
+            )
+            .await;
+            core.telemetry
+                .record_http_status(&route.name, resp.status().as_u16());
+            return Ok(resp);
+        }
+        SiteType::ReverseProxy => {}
+    }
+
+    // WebSocket bidirectional upgrade tunnel (protected by all edge gates & WAF inspection above)
+    if let Some(client_upgrade) = on_client_upgrade {
+        if !route.websocket_enabled {
+            core.telemetry
+                .record_http_status(&route.name, StatusCode::FORBIDDEN.as_u16());
+            return Ok(json_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "blocked_by": "NanoWAF",
+                    "request_id": request_id,
+                    "reason": "WEBSOCKET_DISABLED",
+                }),
+            ));
+        }
+        match proxy_websocket_upgrade(
+            client_upgrade,
+            &parts.method,
+            &parts.uri,
+            &parts.headers,
+            &ctx,
+            &route,
+            &upstream_candidates,
+            &core,
+            &tls_connector,
+            is_https,
+        )
+        .await
+        {
+            Ok(resp) => {
+                core.telemetry
+                    .record_http_status(&route.name, resp.status().as_u16());
+                return Ok(resp);
+            }
+            Err(err) => {
+                error!("WebSocket upstream upgrade error: {err}");
+                core.telemetry
+                    .record_http_status(&route.name, StatusCode::BAD_GATEWAY.as_u16());
+                return Ok(json_response(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({
+                        "error": "websocket_upstream_unavailable",
+                        "request_id": request_id,
+                    }),
+                ));
+            }
+        }
+    }
+
     match forward_to_upstream(
         &parts.method,
         &parts.uri,
@@ -1327,18 +1835,44 @@ async fn handle_request(
         body_bytes,
         &ctx,
         &route,
+        &upstream_candidates,
         &decision,
         &core,
         &tls_connector,
+        &tls_connector_h2,
         &upstream_pool,
         is_https,
         waiting_room_set_cookie,
     )
     .await
     {
-        Ok(resp) => Ok(resp),
+        Ok(resp) => {
+            let content_len = resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            core.record_access_log(
+                &route,
+                &ctx,
+                resp.status().as_u16(),
+                false,
+                content_len,
+                req_started.elapsed().as_millis() as u64,
+            );
+            Ok(resp)
+        }
         Err(err) => {
             error!("Upstream forward error for {}: {err}", ctx.upstream);
+            core.record_access_log(
+                &route,
+                &ctx,
+                StatusCode::BAD_GATEWAY.as_u16(),
+                true,
+                0,
+                req_started.elapsed().as_millis() as u64,
+            );
             core.telemetry
                 .record_http_status(&route.name, StatusCode::BAD_GATEWAY.as_u16());
             Ok(json_response(
@@ -1375,9 +1909,11 @@ async fn forward_to_upstream(
     body: Bytes,
     ctx: &RequestContext,
     route: &RouteConfig,
+    upstream_candidates: &[String],
     decision: &InspectionDecision,
     core: &Arc<NanoWafCore>,
     tls_connector: &TlsConnector,
+    tls_connector_h2: &TlsConnector,
     upstream_pool: &Arc<UpstreamPool>,
     is_https: bool,
     waiting_room_set_cookie: Option<String>,
@@ -1389,15 +1925,6 @@ async fn forward_to_upstream(
     let bundle = core.rules.snapshot();
     let dec = &bundle.deception;
     let token_str = decision.canary_token.as_deref().unwrap_or("");
-    let upstream_uri: Uri = ctx.upstream.parse()?;
-    let scheme = upstream_uri.scheme_str().unwrap_or("http");
-    let host = upstream_uri
-        .host()
-        .ok_or_else(|| anyhow!("missing upstream host"))?
-        .to_string();
-    let port = upstream_uri
-        .port_u16()
-        .unwrap_or(if scheme == "https" { 443 } else { 80 });
 
     let path_and_query = orig_uri
         .path_and_query()
@@ -1426,151 +1953,327 @@ async fn forward_to_upstream(
     let orig_client_host = ctx.header("host").filter(|h| !h.is_empty());
     let preserve_host = route.preserve_host && orig_client_host.is_some();
     let dynamic_path_active = dynamic::dynamic_path_matches(&route.dynamic_protect, &ctx.path);
+    let timeout_dur = Duration::from_secs(cfg.server.upstream_timeout_secs.max(1));
+    let is_idempotent = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
 
-    let build_upstream_req = |body_clone: Bytes| -> Result<Request<Full<Bytes>>> {
-        let mut req_builder = Request::builder().method(method).uri(path_and_query);
-        for (k, v) in orig_headers {
-            let kl = k.as_str().to_ascii_lowercase();
-            if matches!(
-                kl.as_str(),
-                "host"
-                    | "connection"
-                    | "keep-alive"
-                    | "proxy-connection"
-                    | "transfer-encoding"
-                    | "content-length"
-            ) {
-                continue;
-            }
-            // Strip conditional cache validators on dynamically protected paths so upstream
-            // serves full 200 bodies instead of 304 and every visit gets freshly polymorphic code.
-            if dynamic_path_active
-                && matches!(kl.as_str(), "if-none-match" | "if-modified-since")
-            {
-                continue;
-            }
-            if preserve_host
-                && matches!(
-                    kl.as_str(),
-                    "x-forwarded-host" | "x-real-ip" | "x-forwarded-proto"
-                )
-            {
-                continue;
-            }
-            req_builder = req_builder.header(k, v);
-        }
-
-        if let (true, Some(orig_host)) = (route.preserve_host, orig_client_host) {
-            req_builder = req_builder
-                .header("host", orig_host)
-                .header("x-forwarded-host", orig_host)
-                .header("x-real-ip", &ctx.client_ip)
-                .header("x-forwarded-proto", if is_https { "https" } else { "http" });
-        } else {
-            let host_header =
-                if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
-                    host.clone()
-                } else {
-                    format!("{host}:{port}")
-                };
-            req_builder = req_builder.header("host", host_header);
-        }
-        req_builder = req_builder
-            .header("content-length", body_clone.len().to_string())
-            .header("x-nanowaf-request-id", &ctx.request_id);
-
-        let mut req = req_builder.body(Full::new(body_clone))?;
-        if !route.header_rules.is_empty() {
-            vip::apply_header_rules_to_map(req.headers_mut(), &route.header_rules, "request");
-        }
-        Ok(req)
+    let candidates: Vec<String> = if upstream_candidates.is_empty() {
+        vec![ctx.upstream.clone()]
+    } else {
+        upstream_candidates.to_vec()
     };
 
-    let timeout_dur = Duration::from_secs(cfg.server.upstream_timeout_secs.max(1));
-    let connect_host = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host.as_str())
-        .to_string();
-    let pool_key: UpstreamKey = (scheme.to_string(), connect_host.clone(), port);
+    let mut chosen_result: Option<(
+        UpstreamKey,
+        Option<SendRequest<Full<Bytes>>>,
+        Response<Incoming>,
+        upstream::ActiveConnGuard,
+    )> = None;
+    let mut last_err: Option<anyhow::Error> = None;
 
-    // Fast path: reuse an idle keep-alive connection from the upstream pool; transparently retry once on stale socket.
-    let mut pooled_sender: Option<SendRequest<Full<Bytes>>> = None;
-    let mut pooled_resp: Option<Response<Incoming>> = None;
-    while let Some(mut sender) = upstream_pool.take(&pool_key) {
-        if sender.ready().await.is_err() {
-            continue;
-        }
-        let req_try = build_upstream_req(body.clone())?;
-        match tokio::time::timeout(timeout_dur, sender.send_request(req_try)).await {
-            Ok(Ok(resp)) => {
-                pooled_sender = Some(sender);
-                pooled_resp = Some(resp);
-                break;
-            }
-            Ok(Err(_)) => {
-                // Idle keep-alive socket was closed by upstream; try another or dial fresh.
+    for (attempt_idx, cand_url) in candidates.iter().enumerate() {
+        let upstream_uri: Uri = match cand_url.parse() {
+            Ok(u) => u,
+            Err(e) => {
+                last_err = Some(anyhow!("invalid upstream URL `{cand_url}`: {e}"));
                 continue;
             }
-            Err(_) => {
-                return Err(anyhow!(
-                    "upstream {} response timed out after {}s",
-                    scheme.to_ascii_uppercase(),
-                    timeout_dur.as_secs()
-                ));
+        };
+        let scheme = upstream_uri.scheme_str().unwrap_or("http");
+        let Some(host) = upstream_uri.host().map(|h| h.to_string()) else {
+            last_err = Some(anyhow!("missing upstream host in `{cand_url}`"));
+            continue;
+        };
+        let port = upstream_uri
+            .port_u16()
+            .unwrap_or(if scheme == "https" { 443 } else { 80 });
+
+        let build_upstream_req = |body_clone: Bytes, for_h2: bool| -> Result<Request<Full<Bytes>>> {
+            let mut req_builder = Request::builder().method(method).uri(path_and_query);
+            for (k, v) in orig_headers {
+                let kl = k.as_str().to_ascii_lowercase();
+                if matches!(
+                    kl.as_str(),
+                    "host"
+                        | "connection"
+                        | "keep-alive"
+                        | "proxy-connection"
+                        | "transfer-encoding"
+                        | "content-length"
+                        | "upgrade"
+                ) {
+                    continue;
+                }
+                if dynamic_path_active
+                    && matches!(kl.as_str(), "if-none-match" | "if-modified-since")
+                {
+                    continue;
+                }
+                if preserve_host
+                    && matches!(
+                        kl.as_str(),
+                        "x-forwarded-host" | "x-real-ip" | "x-forwarded-proto"
+                    )
+                {
+                    continue;
+                }
+                req_builder = req_builder.header(k, v);
+            }
+
+            let eff_host = if let (true, Some(orig_host)) = (route.preserve_host, orig_client_host)
+            {
+                req_builder = req_builder
+                    .header("x-forwarded-host", orig_host)
+                    .header("x-real-ip", &ctx.client_ip)
+                    .header("x-forwarded-proto", if is_https { "https" } else { "http" });
+                orig_host.to_string()
+            } else if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+                host.clone()
+            } else {
+                format!("{host}:{port}")
+            };
+
+            if for_h2 {
+                let full_uri = format!("{scheme}://{eff_host}{path_and_query}");
+                req_builder = req_builder.uri(full_uri);
+            } else {
+                req_builder = req_builder.header("host", eff_host);
+            }
+
+            req_builder = req_builder
+                .header("content-length", body_clone.len().to_string())
+                .header("x-nanowaf-request-id", &ctx.request_id);
+
+            // Inject verified Unified SSO username header to upstream when enabled
+            if route.sso_enabled && cfg.sso.enabled && cfg.sso.pass_headers_to_upstream {
+                if let Some(sso_user) = vip::verify_sso_cookie(ctx.header("cookie")) {
+                    req_builder = req_builder.header("x-nanowaf-auth-user", sso_user);
+                }
+            }
+
+            let mut req = req_builder.body(Full::new(body_clone))?;
+            if !route.header_rules.is_empty() {
+                vip::apply_header_rules_to_map(req.headers_mut(), &route.header_rules, "request");
+            }
+            Ok(req)
+        };
+
+        let connect_host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host.as_str())
+            .to_string();
+        let pool_key: UpstreamKey = (scheme.to_string(), connect_host.clone(), port);
+        let conn_guard = core.upstreams.acquire_conn(&route.id, cand_url);
+
+        // Fast path: reuse an idle HTTP/1.1 keep-alive connection from pool (skip if dynamic_resolve wants fresh DNS)
+        let mut pooled_sender: Option<SendRequest<Full<Bytes>>> = None;
+        let mut pooled_resp: Option<Response<Incoming>> = None;
+        if !(scheme == "https" && route.upstream_http2) {
+            while let Some(mut sender) = upstream_pool.take(&pool_key) {
+                if sender.ready().await.is_err() {
+                    continue;
+                }
+                let req_try = match build_upstream_req(body.clone(), false) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                };
+                match tokio::time::timeout(timeout_dur, sender.send_request(req_try)).await {
+                    Ok(Ok(resp)) => {
+                        pooled_sender = Some(sender);
+                        pooled_resp = Some(resp);
+                        break;
+                    }
+                    Ok(Err(_)) => continue,
+                    Err(_) => {
+                        last_err = Some(anyhow!(
+                            "upstream {} response timed out after {}s",
+                            scheme.to_ascii_uppercase(),
+                            timeout_dur.as_secs()
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let dial_res: Result<(Option<SendRequest<Full<Bytes>>>, Response<Incoming>)> =
+            if let (Some(sender), Some(resp)) = (pooled_sender, pooled_resp) {
+                Ok((Some(sender), resp))
+            } else {
+                let tcp = dial_upstream_tcp(
+                    &core.upstreams,
+                    &connect_host,
+                    port,
+                    route.dynamic_resolve,
+                    timeout_dur,
+                )
+                .await;
+                match tcp {
+                    Ok(tcp) => {
+                        if scheme == "https" {
+                            let server_name =
+                                rustls::pki_types::ServerName::try_from(connect_host.clone())
+                                    .map_err(|_| anyhow!("invalid TLS server name: {connect_host}"))?;
+                            let connector = if route.upstream_http2 {
+                                tls_connector_h2
+                            } else {
+                                tls_connector
+                            };
+                            match tokio::time::timeout(
+                                timeout_dur,
+                                connector.connect(server_name, tcp),
+                            )
+                            .await
+                            {
+                                Ok(Ok(tls_stream)) => {
+                                    let negotiated_h2 = route.upstream_http2
+                                        && tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                                    if negotiated_h2 {
+                                        let upstream_req = build_upstream_req(body.clone(), true)?;
+                                        let io = TokioIo::new(tls_stream);
+                                        let (mut sender, conn) =
+                                            hyper::client::conn::http2::handshake(
+                                                TokioExecutor::new(),
+                                                io,
+                                            )
+                                            .await?;
+                                        tokio::spawn(async move {
+                                            let _ = conn.await;
+                                        });
+                                        let resp = tokio::time::timeout(
+                                            timeout_dur,
+                                            sender.send_request(upstream_req),
+                                        )
+                                        .await
+                                        .map_err(|_| {
+                                            anyhow!("upstream HTTPS/2 response timed out")
+                                        })??;
+                                        Ok((None, resp))
+                                    } else {
+                                        let upstream_req = build_upstream_req(body.clone(), false)?;
+                                        let io = TokioIo::new(tls_stream);
+                                        let (mut sender, conn) =
+                                            hyper::client::conn::http1::handshake(io).await?;
+                                        tokio::spawn(async move {
+                                            let _ = conn.await;
+                                        });
+                                        let resp = tokio::time::timeout(
+                                            timeout_dur,
+                                            sender.send_request(upstream_req),
+                                        )
+                                        .await
+                                        .map_err(|_| {
+                                            anyhow!("upstream HTTPS response timed out")
+                                        })??;
+                                        Ok((Some(sender), resp))
+                                    }
+                                }
+                                Ok(Err(e)) => Err(anyhow!("upstream TLS handshake failed: {e}")),
+                                Err(_) => Err(anyhow!("upstream TLS handshake timed out")),
+                            }
+                        } else {
+                            let upstream_req = build_upstream_req(body.clone(), false)?;
+                            let io = TokioIo::new(tcp);
+                            let (mut sender, conn) =
+                                hyper::client::conn::http1::handshake(io).await?;
+                            tokio::spawn(async move {
+                                let _ = conn.await;
+                            });
+                            let resp = tokio::time::timeout(
+                                timeout_dur,
+                                sender.send_request(upstream_req),
+                            )
+                            .await
+                            .map_err(|_| anyhow!("upstream HTTP response timed out"))??;
+                            Ok((Some(sender), resp))
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+
+        match dial_res {
+            Ok((sender_opt, resp)) => {
+                let code = resp.status().as_u16();
+                let should_failover = is_idempotent
+                    && matches!(code, 502 | 503 | 504)
+                    && attempt_idx + 1 < candidates.len();
+                if should_failover {
+                    core.upstreams.record_passive_failure(
+                        &route.id,
+                        cand_url,
+                        route.health_check.fall.max(2),
+                        format!("HTTP {code}"),
+                    );
+                    last_err = Some(anyhow!("upstream `{cand_url}` returned HTTP {code}"));
+                    continue;
+                }
+                core.upstreams.record_passive_success(&route.id, cand_url);
+                chosen_result = Some((pool_key, sender_opt, resp, conn_guard));
+                break;
+            }
+            Err(err) => {
+                core.upstreams.record_passive_failure(
+                    &route.id,
+                    cand_url,
+                    route.health_check.fall.max(1),
+                    err.to_string(),
+                );
+                warn!(
+                    "Upstream `{cand_url}` failed for site `{}` (attempt {}/{}): {err}",
+                    route.name,
+                    attempt_idx + 1,
+                    candidates.len()
+                );
+                last_err = Some(err);
+                if attempt_idx + 1 >= candidates.len() {
+                    break;
+                }
             }
         }
     }
 
-    let (upstream_sender, upstream_resp): (SendRequest<Full<Bytes>>, Response<Incoming>) =
-        if let (Some(sender), Some(resp)) = (pooled_sender, pooled_resp) {
-            (sender, resp)
-        } else {
-            let upstream_req = build_upstream_req(body)?;
-            let tcp = tokio::time::timeout(
-                timeout_dur,
-                TcpStream::connect((connect_host.as_str(), port)),
-            )
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "upstream TCP connect timed out after {}s",
-                    timeout_dur.as_secs()
-                )
-            })??;
-            let _ = tcp.set_nodelay(true);
-
-            if scheme == "https" {
-                let server_name = rustls::pki_types::ServerName::try_from(connect_host.clone())
-                    .map_err(|_| anyhow!("invalid TLS server name: {connect_host}"))?;
-                let tls_stream =
-                    tokio::time::timeout(timeout_dur, tls_connector.connect(server_name, tcp))
-                        .await
-                        .map_err(|_| anyhow!("upstream TLS handshake timed out"))??;
-                let io = TokioIo::new(tls_stream);
-                let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                let resp = tokio::time::timeout(timeout_dur, sender.send_request(upstream_req))
-                    .await
-                    .map_err(|_| anyhow!("upstream HTTPS response timed out"))??;
-                (sender, resp)
-            } else {
-                let io = TokioIo::new(tcp);
-                let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                let resp = tokio::time::timeout(timeout_dur, sender.send_request(upstream_req))
-                    .await
-                    .map_err(|_| anyhow!("upstream HTTP response timed out"))??;
-                (sender, resp)
-            }
-        };
+    let (pool_key, upstream_sender, upstream_resp, _active_conn_guard) = match chosen_result {
+        Some(res) => res,
+        None => {
+            return Err(last_err.unwrap_or_else(|| anyhow!("all upstream targets unavailable")));
+        }
+    };
 
     let status = upstream_resp.status();
     core.agent.record_upstream_status(client_id, status.as_u16());
+    if let Some(err_hit) = core.cc_limiter.record_upstream_status_for_error_cc(
+        route,
+        &ctx.path,
+        status.as_u16(),
+        &ctx.client_ip,
+        ctx.header("user-agent").unwrap_or(""),
+        ctx.header("cookie"),
+        &ctx.header_map,
+        &ctx.query,
+        &cfg.cc_rules,
+        &cfg.ip_groups,
+    ) {
+        core.record_gate_event(
+            ctx,
+            Action::Block,
+            status.as_u16(),
+            "GATE-CC-ERROR-RATE",
+            "rate_abuse",
+            format!(
+                "Error-rate CC rule `{}` triggered ({}/{} HTTP {} in {}s; ban {}s)",
+                err_hit.rule_name,
+                err_hit.count,
+                err_hit.limit,
+                status.as_u16(),
+                err_hit.window_secs,
+                err_hit.ban_secs
+            ),
+        );
+    }
 
     let (resp_parts, mut resp_body) = upstream_resp.into_parts();
     let upstream_wants_close = resp_parts
@@ -1670,16 +2373,31 @@ async fn forward_to_upstream(
                 || l.contains("ecmascript")
         })
         .unwrap_or(true);
-    let should_buffer_text =
-        (cfg.response_guard.enabled || dynamic_eligible || route.tamper.enabled)
-            && !is_sse
-            && is_text_ct;
+    let has_response_custom_rules = cfg
+        .custom_rules
+        .iter()
+        .any(|r| r.enabled && r.is_response_phase());
+    let wants_compression =
+        (route.gzip_enabled || route.brotli_enabled) && !is_encoded_resp && !is_sse && is_text_ct;
+    let should_buffer_text = (cfg.response_guard.enabled
+        || dynamic_eligible
+        || route.tamper.enabled
+        || wants_compression
+        || has_response_custom_rules)
+        && !is_sse
+        && is_text_ct;
     let mut buffer_limit = 0usize;
     if cfg.response_guard.enabled {
         buffer_limit = buffer_limit.max(32_768);
     }
+    if has_response_custom_rules {
+        buffer_limit = buffer_limit.max(512 * 1024);
+    }
     if route.tamper.enabled {
         buffer_limit = buffer_limit.max(512 * 1024);
+    }
+    if wants_compression {
+        buffer_limit = buffer_limit.max(1024 * 1024);
     }
     if dynamic_eligible {
         buffer_limit = buffer_limit.max(route.dynamic_protect.effective_max_body_bytes());
@@ -1725,6 +2443,27 @@ async fn forward_to_upstream(
                 ));
             }
         }
+        if has_response_custom_rules {
+            if let Some((resp_act, resp_finding)) = core.evaluate_response_custom_rules(
+                ctx,
+                status.as_u16(),
+                &resp_parts.headers,
+                &inspect_buf,
+            ) {
+                if resp_act == Action::Block && eff_mode != GuardMode::Monitor {
+                    core.telemetry
+                        .record_http_status(&ctx.route_name, StatusCode::FORBIDDEN.as_u16());
+                    return Ok(json_response(
+                        StatusCode::FORBIDDEN,
+                        serde_json::json!({
+                            "blocked_by": "NanoWAF",
+                            "request_id": ctx.request_id,
+                            "reason": resp_finding.rule_id,
+                        }),
+                    ));
+                }
+            }
+        }
     }
 
     // Optional user-enabled HTML/robots lure injection (only on non-cached, small fully-buffered textual responses)
@@ -1743,6 +2482,12 @@ async fn forward_to_upstream(
             restore_content_type,
         } = vip::check_response_tamper(&route.tamper, &ctx.path, status.as_u16(), &inspect_buf)
         {
+            core.record_tamper_observed(
+                &route.id,
+                &t_path,
+                actual_sha256.clone(),
+                String::from_utf8_lossy(&inspect_buf).into_owned(),
+            );
             core.record_gate_event(
                 ctx,
                 if alert_only { Action::Monitor } else { Action::Block },
@@ -1850,6 +2595,39 @@ async fn forward_to_upstream(
         }
     }
 
+    // Optional dynamic SVG text watermark overlay on buffered HTML responses
+    if route.dynamic_protect.watermark_enabled
+        && !route.dynamic_protect.watermark_text.trim().is_empty()
+        && stream_exhausted
+        && mutated_encoding.is_none()
+        && !is_encoded_resp
+        && resp_ct
+            .as_deref()
+            .map(|ct| ct.to_ascii_lowercase().contains("text/html"))
+            .unwrap_or(false)
+    {
+        let src_bytes: &[u8] = mutated_body.as_deref().unwrap_or(&inspect_buf);
+        if let Some(wm) = vip::inject_html_watermark(
+            src_bytes,
+            &route.dynamic_protect.watermark_text,
+            &route.name,
+            &ctx.client_ip,
+        ) {
+            mutated_body = Some(wm);
+        }
+    }
+
+    // Optional Gzip / Brotli response compression for eligible buffered responses
+    if wants_compression && stream_exhausted && mutated_encoding.is_none() {
+        let source_bytes: &[u8] = mutated_body.as_deref().unwrap_or(&inspect_buf);
+        if let Some((enc, compressed)) =
+            maybe_compress_bytes(route, ctx.header("accept-encoding"), resp_ct.as_deref(), source_bytes)
+        {
+            mutated_body = Some(compressed);
+            mutated_encoding = Some(enc);
+        }
+    }
+
     // Determine whether active Fingerprint Chaos headers should be emitted on this response
     let should_poison_headers = eff_deceive
         && dec.fingerprint.enabled
@@ -1898,11 +2676,11 @@ async fn forward_to_upstream(
 
     if dynamic_protected {
         builder = builder.header("cache-control", "no-store, no-cache, must-revalidate, private");
-        if let Some(enc) = mutated_encoding {
-            builder = builder.header("content-encoding", enc);
-            if !has_vary_accept_encoding {
-                builder = builder.header("vary", "Accept-Encoding");
-            }
+    }
+    if let Some(enc) = mutated_encoding {
+        builder = builder.header("content-encoding", enc);
+        if !has_vary_accept_encoding {
+            builder = builder.header("vary", "Accept-Encoding");
         }
     }
 
@@ -1949,11 +2727,14 @@ async fn forward_to_upstream(
 
     if let Some(new_body) = mutated_body {
         if stream_exhausted && !upstream_wants_close {
-            upstream_pool.put(pool_key, upstream_sender);
+            if let Some(sender) = upstream_sender {
+                upstream_pool.put(pool_key, sender);
+            }
         }
         let bytes = Bytes::from(new_body);
         builder = builder.header("content-length", bytes.len().to_string());
         let mut resp = builder.body(full_body(bytes)).unwrap();
+        apply_hsts_if_enabled(route, is_https, resp.headers_mut());
         if !route.header_rules.is_empty() {
             vip::apply_header_rules_to_map(resp.headers_mut(), &route.header_rules, "response");
         }
@@ -1965,9 +2746,12 @@ async fn forward_to_upstream(
         || (!should_buffer_text && resp_body.is_end_stream())
     {
         if !upstream_wants_close {
-            upstream_pool.put(pool_key, upstream_sender);
+            if let Some(sender) = upstream_sender {
+                upstream_pool.put(pool_key, sender);
+            }
         }
         let mut resp = builder.body(full_body(Bytes::from(inspect_buf)))?;
+        apply_hsts_if_enabled(route, is_https, resp.headers_mut());
         if !route.header_rules.is_empty() {
             vip::apply_header_rules_to_map(resp.headers_mut(), &route.header_rules, "response");
         }
@@ -1978,6 +2762,7 @@ async fn forward_to_upstream(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(32);
     let pool_for_stream = Arc::clone(upstream_pool);
     tokio::spawn(async move {
+        let _keep_guard = _active_conn_guard;
         for frame in prefetched {
             if tx.send(Ok(frame)).await.is_err() {
                 return;
@@ -2000,15 +2785,537 @@ async fn forward_to_upstream(
             }
         }
         if drained_cleanly && !upstream_wants_close {
-            pool_for_stream.put(pool_key, upstream_sender);
+            if let Some(sender) = upstream_sender {
+                pool_for_stream.put(pool_key, sender);
+            }
         }
     });
 
     let mut resp = builder.body(BodyExt::boxed(StreamBody::new(ReceiverStream::new(rx))))?;
+    apply_hsts_if_enabled(route, is_https, resp.headers_mut());
     if !route.header_rules.is_empty() {
         vip::apply_header_rules_to_map(resp.headers_mut(), &route.header_rules, "response");
     }
     Ok(resp)
+}
+
+async fn dial_upstream_tcp(
+    mgr: &upstream::UpstreamManager,
+    connect_host: &str,
+    port: u16,
+    dynamic_resolve: bool,
+    timeout_dur: Duration,
+) -> Result<TcpStream> {
+    if !dynamic_resolve {
+        let tcp = tokio::time::timeout(timeout_dur, TcpStream::connect((connect_host, port)))
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "upstream TCP connect timed out after {}s",
+                    timeout_dur.as_secs()
+                )
+            })??;
+        let _ = tcp.set_nodelay(true);
+        return Ok(tcp);
+    }
+
+    let addrs = mgr
+        .resolve_connect_addrs(connect_host, port, true, false)
+        .await?;
+    let mut last_err = None;
+    for addr in addrs {
+        match tokio::time::timeout(timeout_dur, TcpStream::connect(addr)).await {
+            Ok(Ok(tcp)) => {
+                let _ = tcp.set_nodelay(true);
+                return Ok(tcp);
+            }
+            Ok(Err(e)) => last_err = Some(anyhow!("connect to {addr} failed: {e}")),
+            Err(_) => {
+                last_err = Some(anyhow!(
+                    "upstream TCP connect to {addr} timed out after {}s",
+                    timeout_dur.as_secs()
+                ))
+            }
+        }
+    }
+
+    // Force-refresh DNS once if cached IPs failed (e.g. cloud/container upstream IP rotated)
+    mgr.invalidate_dns(connect_host, port);
+    if let Ok(fresh_addrs) = mgr
+        .resolve_connect_addrs(connect_host, port, true, true)
+        .await
+    {
+        for addr in fresh_addrs {
+            if let Ok(Ok(tcp)) = tokio::time::timeout(timeout_dur, TcpStream::connect(addr)).await {
+                let _ = tcp.set_nodelay(true);
+                return Ok(tcp);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("failed to connect to {connect_host}:{port}")))
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    let has_ws_upgrade = headers
+        .get("upgrade")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false);
+    let has_conn_upgrade = headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
+            v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    has_ws_upgrade && has_conn_upgrade
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proxy_websocket_upgrade(
+    client_upgrade: OnUpgrade,
+    method: &Method,
+    orig_uri: &Uri,
+    orig_headers: &HeaderMap,
+    ctx: &RequestContext,
+    route: &RouteConfig,
+    upstream_candidates: &[String],
+    core: &Arc<NanoWafCore>,
+    tls_connector: &TlsConnector,
+    is_https: bool,
+) -> Result<Response<RespBody>> {
+    let cfg = core.get_config();
+    let timeout_dur = Duration::from_secs(cfg.server.upstream_timeout_secs.max(1));
+    let path_and_query = orig_uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let orig_client_host = ctx.header("host").filter(|h| !h.is_empty());
+
+    let candidates: Vec<String> = if upstream_candidates.is_empty() {
+        vec![ctx.upstream.clone()]
+    } else {
+        upstream_candidates.to_vec()
+    };
+
+    let mut last_err = None;
+    for cand_url in &candidates {
+        let upstream_uri: Uri = match cand_url.parse() {
+            Ok(u) => u,
+            Err(e) => {
+                last_err = Some(anyhow!("invalid upstream URL `{cand_url}`: {e}"));
+                continue;
+            }
+        };
+        let scheme = match upstream_uri.scheme_str().unwrap_or("http") {
+            "wss" | "https" => "https",
+            _ => "http",
+        };
+        let Some(host) = upstream_uri.host().map(|h| h.to_string()) else {
+            last_err = Some(anyhow!("missing upstream host in `{cand_url}`"));
+            continue;
+        };
+        let port = upstream_uri
+            .port_u16()
+            .unwrap_or(if scheme == "https" { 443 } else { 80 });
+        let connect_host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host.as_str())
+            .to_string();
+
+        let tcp = match dial_upstream_tcp(
+            &core.upstreams,
+            &connect_host,
+            port,
+            route.dynamic_resolve,
+            timeout_dur,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+
+        let mut req_builder = Request::builder().method(method).uri(path_and_query);
+        for (k, v) in orig_headers {
+            let kl = k.as_str().to_ascii_lowercase();
+            if matches!(
+                kl.as_str(),
+                "host" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "content-length"
+            ) {
+                continue;
+            }
+            req_builder = req_builder.header(k, v);
+        }
+        if let (true, Some(orig_host)) = (route.preserve_host, orig_client_host) {
+            req_builder = req_builder
+                .header("host", orig_host)
+                .header("x-forwarded-host", orig_host)
+                .header("x-real-ip", &ctx.client_ip)
+                .header("x-forwarded-proto", if is_https { "https" } else { "http" });
+        } else {
+            let host_header =
+                if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+                    host.clone()
+                } else {
+                    format!("{host}:{port}")
+                };
+            req_builder = req_builder.header("host", host_header);
+        }
+        let mut up_req = req_builder.body(Full::new(Bytes::new()))?;
+        if !route.header_rules.is_empty() {
+            vip::apply_header_rules_to_map(up_req.headers_mut(), &route.header_rules, "request");
+        }
+
+        let resp_res: Result<Response<Incoming>> = if scheme == "https" {
+            let server_name = rustls::pki_types::ServerName::try_from(connect_host.clone())
+                .map_err(|_| anyhow!("invalid TLS server name: {connect_host}"))?;
+            let tls_stream = tokio::time::timeout(timeout_dur, tls_connector.connect(server_name, tcp))
+                .await
+                .map_err(|_| anyhow!("upstream WS TLS handshake timed out"))??;
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(tls_stream)).await?;
+            tokio::spawn(async move {
+                let _ = conn.with_upgrades().await;
+            });
+            tokio::time::timeout(timeout_dur, sender.send_request(up_req))
+                .await
+                .map_err(|_| anyhow!("upstream WS handshake timed out"))?
+                .map_err(Into::into)
+        } else {
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
+            tokio::spawn(async move {
+                let _ = conn.with_upgrades().await;
+            });
+            tokio::time::timeout(timeout_dur, sender.send_request(up_req))
+                .await
+                .map_err(|_| anyhow!("upstream WS handshake timed out"))?
+                .map_err(Into::into)
+        };
+
+        let mut up_resp = match resp_res {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+
+        let status = up_resp.status();
+        let mut out_builder = Response::builder().status(status);
+        for (k, v) in up_resp.headers() {
+            out_builder = out_builder.header(k, v);
+        }
+        if status == StatusCode::SWITCHING_PROTOCOLS {
+            let upstream_upgrade = hyper::upgrade::on(&mut up_resp);
+            let conn_guard = core.upstreams.acquire_conn(&route.id, cand_url);
+            tokio::spawn(async move {
+                let _guard = conn_guard;
+                match tokio::try_join!(client_upgrade, upstream_upgrade) {
+                    Ok((c_up, u_up)) => {
+                        let mut c_io = TokioIo::new(c_up);
+                        let mut u_io = TokioIo::new(u_up);
+                        let _ = tokio::io::copy_bidirectional(&mut c_io, &mut u_io).await;
+                    }
+                    Err(e) => {
+                        warn!("WebSocket tunnel upgrade error: {e}");
+                    }
+                }
+            });
+            let mut resp = out_builder.body(full_body(Bytes::new()))?;
+            apply_hsts_if_enabled(route, is_https, resp.headers_mut());
+            return Ok(resp);
+        } else {
+            let err_bytes = up_resp
+                .into_body()
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .unwrap_or_default();
+            let mut resp = out_builder.body(full_body(err_bytes))?;
+            apply_hsts_if_enabled(route, is_https, resp.headers_mut());
+            return Ok(resp);
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow!("all WebSocket upstreams unavailable")))
+}
+
+fn serve_redirect_response(
+    route: &RouteConfig,
+    orig_uri: &Uri,
+    is_https: bool,
+    waiting_room_set_cookie: Option<String>,
+) -> Response<RespBody> {
+    let status = StatusCode::from_u16(route.redirect_code)
+        .ok()
+        .filter(|s| matches!(s.as_u16(), 301 | 302 | 307 | 308))
+        .unwrap_or(StatusCode::MOVED_PERMANENTLY);
+    let pq = orig_uri
+        .path_and_query()
+        .map(|x| x.as_str())
+        .unwrap_or("/");
+    let raw_target = route.redirect_url.trim();
+    let location = if raw_target.is_empty() {
+        "/".to_string()
+    } else if raw_target.contains("$request_uri") {
+        raw_target.replace("$request_uri", pq)
+    } else {
+        raw_target.to_string()
+    };
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header("location", location)
+        .header("cache-control", "no-store")
+        .header("x-protected-by", "NanoWAF");
+    if let Some(ref wr) = waiting_room_set_cookie {
+        if let Ok(hv) = HeaderValue::from_str(wr) {
+            builder = builder.header("set-cookie", hv);
+        }
+    }
+    let mut resp = builder.body(full_body(Bytes::new())).unwrap();
+    apply_hsts_if_enabled(route, is_https, resp.headers_mut());
+    if !route.header_rules.is_empty() {
+        vip::apply_header_rules_to_map(resp.headers_mut(), &route.header_rules, "response");
+    }
+    resp
+}
+
+async fn serve_static_response(
+    route: &RouteConfig,
+    ctx: &RequestContext,
+    is_https: bool,
+    waiting_room_set_cookie: Option<String>,
+) -> Response<RespBody> {
+    if !matches!(ctx.method.as_str(), "GET" | "HEAD") {
+        return json_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            serde_json::json!({ "error": "method_not_allowed" }),
+        );
+    }
+    let root_raw = route.static_root.trim();
+    if root_raw.is_empty() {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": "static_root_not_configured" }),
+        );
+    }
+    let Ok(canonical_root) = tokio::fs::canonicalize(FsPath::new(root_raw)).await else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": "static_root_missing" }),
+        );
+    };
+
+    let stripped = if route.path_prefix != "/" && ctx.path.starts_with(&route.path_prefix) {
+        &ctx.path[route.path_prefix.len()..]
+    } else {
+        ctx.path.as_str()
+    };
+
+    let Some(rel_path) = sanitize_relative_static_path(stripped) else {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "blocked_by": "NanoWAF",
+                "reason": "STATIC-PATH-TRAVERSAL",
+            }),
+        );
+    };
+
+    let mut candidate = canonical_root.join(&rel_path);
+    let mut resolved_file: Option<PathBuf> = None;
+
+    if let Ok(meta) = tokio::fs::metadata(&candidate).await {
+        if meta.is_dir() {
+            for idx in &route.index_files {
+                let try_path = candidate.join(idx);
+                if tokio::fs::metadata(&try_path)
+                    .await
+                    .map(|m| m.is_file())
+                    .unwrap_or(false)
+                {
+                    candidate = try_path;
+                    resolved_file = Some(candidate);
+                    break;
+                }
+            }
+        } else if meta.is_file() {
+            resolved_file = Some(candidate);
+        }
+    } else if route.spa_fallback {
+        if let Some(first_idx) = route.index_files.first() {
+            let fallback = canonical_root.join(first_idx);
+            if tokio::fs::metadata(&fallback)
+                .await
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+            {
+                resolved_file = Some(fallback);
+            }
+        }
+    }
+
+    let Some(target) = resolved_file else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": "not_found" }),
+        );
+    };
+
+    // Strict canonical jail check: block symlink escape outside `static_root`
+    let Ok(canonical_target) = tokio::fs::canonicalize(&target).await else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": "not_found" }),
+        );
+    };
+    if !canonical_target.starts_with(&canonical_root) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "blocked_by": "NanoWAF",
+                "reason": "STATIC-SYMLINK-ESCAPE",
+            }),
+        );
+    }
+
+    let Ok(data) = tokio::fs::read(&canonical_target).await else {
+        return json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": "static_read_failed" }),
+        );
+    };
+
+    let mime = mime_guess::from_path(&canonical_target)
+        .first_or_octet_stream()
+        .to_string();
+    let etag = format!("\"{:016x}\"", xxh3_64(&data));
+
+    let (body_vec, content_enc) = match maybe_compress_bytes(
+        route,
+        ctx.header("accept-encoding"),
+        Some(&mime),
+        &data,
+    ) {
+        Some((enc, comp)) => (comp, Some(enc)),
+        None => (data, None),
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", mime)
+        .header("etag", etag)
+        .header("content-length", body_vec.len().to_string())
+        .header("x-protected-by", "NanoWAF");
+    if let Some(enc) = content_enc {
+        builder = builder
+            .header("content-encoding", enc)
+            .header("vary", "Accept-Encoding");
+    }
+    if let Some(ref wr) = waiting_room_set_cookie {
+        if let Ok(hv) = HeaderValue::from_str(wr) {
+            builder = builder.header("set-cookie", hv);
+        }
+    }
+    let out_bytes = if ctx.method == "HEAD" {
+        Bytes::new()
+    } else {
+        Bytes::from(body_vec)
+    };
+    let mut resp = builder.body(full_body(out_bytes)).unwrap();
+    apply_hsts_if_enabled(route, is_https, resp.headers_mut());
+    if !route.header_rules.is_empty() {
+        vip::apply_header_rules_to_map(resp.headers_mut(), &route.header_rules, "response");
+    }
+    resp
+}
+
+fn sanitize_relative_static_path(raw: &str) -> Option<PathBuf> {
+    if raw.contains('\0') || raw.contains('\\') {
+        return None;
+    }
+    let trimmed = raw.trim_start_matches('/');
+    let mut out = PathBuf::new();
+    for comp in FsPath::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn maybe_compress_bytes(
+    route: &RouteConfig,
+    accept_encoding: Option<&str>,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Option<(&'static str, Vec<u8>)> {
+    if (!route.gzip_enabled && !route.brotli_enabled)
+        || body.len() < route.compress_min_bytes.max(64)
+    {
+        return None;
+    }
+    let ae = accept_encoding?.to_ascii_lowercase();
+    if let Some(ct) = content_type {
+        let ctl = ct.to_ascii_lowercase();
+        let compressible = ctl.contains("text/")
+            || ctl.contains("json")
+            || ctl.contains("javascript")
+            || ctl.contains("ecmascript")
+            || ctl.contains("xml")
+            || ctl.contains("svg");
+        if !compressible {
+            return None;
+        }
+    }
+
+    if route.brotli_enabled && ae.contains("br") {
+        let mut out = Vec::with_capacity(body.len() / 2);
+        {
+            let mut writer = brotli::CompressorWriter::new(&mut out, 4096, 4, 22);
+            writer.write_all(body).ok()?;
+            writer.flush().ok()?;
+        }
+        if out.len() < body.len() {
+            return Some(("br", out));
+        }
+    }
+
+    if route.gzip_enabled && ae.contains("gzip") {
+        let mut encoder = GzEncoder::new(Vec::with_capacity(body.len() / 2), Compression::fast());
+        encoder.write_all(body).ok()?;
+        let out = encoder.finish().ok()?;
+        if out.len() < body.len() {
+            return Some(("gzip", out));
+        }
+    }
+
+    None
+}
+
+fn apply_hsts_if_enabled(route: &RouteConfig, is_https: bool, headers: &mut HeaderMap) {
+    if !is_https || !route.hsts_enabled {
+        return;
+    }
+    let max_age = route.hsts_max_age.max(300);
+    let val = if route.hsts_include_subdomains {
+        format!("max-age={max_age}; includeSubDomains")
+    } else {
+        format!("max-age={max_age}")
+    };
+    if let Ok(hv) = HeaderValue::from_str(&val) {
+        headers.insert(HeaderName::from_static("strict-transport-security"), hv);
+    }
 }
 
 fn lure_trigger_matches(
@@ -2270,4 +3577,249 @@ fn json_response_with_chaos(
         builder = append_clear_cookies(builder, clear_cookies);
     }
     builder.body(full_body(bytes)).unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_external_sso_edge(
+    method: &Method,
+    path: &str,
+    query: &str,
+    body_bytes: &[u8],
+    core: &Arc<NanoWafCore>,
+    route: &RouteConfig,
+    client_ip: &str,
+    host_hdr: Option<&str>,
+) -> Option<Response<RespBody>> {
+    let cfg = core.get_config();
+    if !cfg.sso.enabled {
+        return None;
+    }
+
+    let get_q = |key: &str| -> Option<String> {
+        query.split('&').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            if k == key {
+                Some(v.replace("%2F", "/").replace("%3A", ":"))
+            } else {
+                None
+            }
+        })
+    };
+
+    if *method == Method::GET && path == "/_nanowaf/sso/providers" {
+        let providers: Vec<serde_json::Value> = cfg
+            .sso
+            .providers
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "kind": p.kind,
+                })
+            })
+            .collect();
+        return Some(json_response(
+            StatusCode::OK,
+            serde_json::json!({ "providers": providers }),
+        ));
+    }
+
+    if *method == Method::GET && path == "/_nanowaf/sso/start" {
+        let pid = get_q("provider_id").unwrap_or_default();
+        let Some(prov) = cfg
+            .sso
+            .providers
+            .iter()
+            .find(|p| p.enabled && p.id == pid)
+        else {
+            return Some(json_response(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "ok": false, "error": "SSO provider not found" }),
+            ));
+        };
+        let state_tok = format!("{}|{}", prov.id, uuid::Uuid::new_v4().simple());
+        let redir_uri = if !prov.redirect_uri.trim().is_empty() {
+            prov.redirect_uri.clone()
+        } else {
+            let h = host_hdr.unwrap_or("localhost");
+            format!("https://{h}/_nanowaf/sso/callback?provider_id={}", prov.id)
+        };
+        let target = sso_ext::build_authorize_url(
+            &prov.kind,
+            &prov.auth_url,
+            &prov.client_id,
+            &redir_uri,
+            &prov.scopes,
+            &state_tok,
+        );
+        return Some(
+            Response::builder()
+                .status(StatusCode::FOUND)
+                .header("location", target)
+                .header("cache-control", "no-store")
+                .body(full_body(Bytes::new()))
+                .unwrap(),
+        );
+    }
+
+    if *method == Method::GET && path == "/_nanowaf/sso/callback" {
+        let pid = get_q("provider_id").unwrap_or_default();
+        let Some(prov) = cfg
+            .sso
+            .providers
+            .iter()
+            .find(|p| p.enabled && p.id == pid)
+            .cloned()
+        else {
+            return Some(json_response(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "ok": false, "error": "SSO provider not found" }),
+            ));
+        };
+        let ident_res = if prov.kind == "cas" {
+            let ticket = get_q("ticket").unwrap_or_default();
+            sso_ext::validate_cas_ticket(&prov.auth_url, &prov.redirect_uri, &ticket).await
+        } else {
+            let code = get_q("code").unwrap_or_default();
+            sso_ext::exchange_oauth2_code(
+                &prov.kind,
+                &prov.token_url,
+                &prov.userinfo_url,
+                &prov.client_id,
+                &prov.client_secret,
+                &prov.redirect_uri,
+                &code,
+            )
+            .await
+        };
+        match ident_res {
+            Ok(ident) => {
+                // Check approval status if provider does not auto-approve
+                if !prov.auto_approve {
+                    let approved = cfg.sso.external_users.iter().any(|u| {
+                        u.provider_id == prov.id
+                            && u.username.eq_ignore_ascii_case(&ident.username)
+                            && u.status == "approved"
+                    });
+                    if !approved {
+                        core.update_config(|c| {
+                            if !c.sso.external_users.iter().any(|u| {
+                                u.provider_id == prov.id
+                                    && u.username.eq_ignore_ascii_case(&ident.username)
+                            }) {
+                                c.sso.external_users.push(crate::config::SsoUserApproval {
+                                    id: format!(
+                                        "extu-{}",
+                                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                                    ),
+                                    username: ident.username.clone(),
+                                    email: ident.email.clone(),
+                                    provider_id: prov.id.clone(),
+                                    status: "pending".to_string(),
+                                    totp_secret: None,
+                                    totp_enabled: false,
+                                    created_at: chrono::Utc::now().to_rfc3339(),
+                                });
+                            }
+                        });
+                        return Some(json_response(
+                            StatusCode::FORBIDDEN,
+                            serde_json::json!({
+                                "ok": false,
+                                "error": "Account pending administrator approval",
+                                "username": ident.username,
+                            }),
+                        ));
+                    }
+                }
+                let ttl = cfg.sso.ttl_secs.max(300);
+                let tok = vip::issue_sso_cookie(&ident.username, ttl);
+                let cookie = format!(
+                    "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+                    vip::SSO_COOKIE_NAME,
+                    tok,
+                    ttl
+                );
+                core.record_challenge_log(
+                    &uuid::Uuid::new_v4().to_string(),
+                    "auth",
+                    client_ip,
+                    &route.name,
+                    host_hdr.unwrap_or(""),
+                    path,
+                    &ident.username,
+                    "passed",
+                    format!("External SSO ({}) login succeeded", prov.name),
+                );
+                return Some(
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header("location", "/")
+                        .header("set-cookie", cookie)
+                        .header("cache-control", "no-store")
+                        .body(full_body(Bytes::new()))
+                        .unwrap(),
+                );
+            }
+            Err(e) => {
+                return Some(json_response(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::json!({ "ok": false, "error": e.to_string() }),
+                ));
+            }
+        }
+    }
+
+    if *method == Method::POST && path == "/_nanowaf/sso/ldap/login" {
+        #[derive(serde::Deserialize)]
+        struct LdapLoginReq {
+            provider_id: String,
+            username: String,
+            password: String,
+        }
+        let Ok(req_p) = serde_json::from_slice::<LdapLoginReq>(body_bytes) else {
+            return Some(json_response(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "ok": false, "error": "Invalid LDAP login payload" }),
+            ));
+        };
+        let Some(prov) = cfg
+            .sso
+            .providers
+            .iter()
+            .find(|p| p.enabled && p.kind == "ldap" && p.id == req_p.provider_id)
+        else {
+            return Some(json_response(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "ok": false, "error": "LDAP provider not found" }),
+            ));
+        };
+        match sso_ext::ldap_simple_bind_authenticate(prov, &req_p.username, &req_p.password).await {
+            Ok(ident) => {
+                let ttl = cfg.sso.ttl_secs.max(300);
+                let tok = vip::issue_sso_cookie(&ident.username, ttl);
+                let cookie = format!(
+                    "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+                    vip::SSO_COOKIE_NAME,
+                    tok,
+                    ttl
+                );
+                return Some(json_response_with_cookie(
+                    StatusCode::OK,
+                    serde_json::json!({ "ok": true, "username": ident.username, "sso": true }),
+                    &cookie,
+                ));
+            }
+            Err(e) => {
+                return Some(json_response(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::json!({ "ok": false, "error": e.to_string() }),
+                ));
+            }
+        }
+    }
+
+    None
 }

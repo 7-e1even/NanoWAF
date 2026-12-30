@@ -3066,6 +3066,7 @@ console.log(dynamicEvalScope());
             paths: Vec::new(),
             exclude_paths: Vec::new(),
             max_body_bytes: 2 * 1024 * 1024,
+            ..Default::default()
         };
 
         let out1 = obfuscate_html(html, &cfg).unwrap();

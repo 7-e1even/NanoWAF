@@ -1,21 +1,30 @@
 pub mod auth;
+pub mod rbac;
 
 use crate::admin::auth::{
     attach_cookie_header, is_auth_disabled, require_auth_middleware, AdminAuthManager, AdminState,
     ClientPeerIp,
 };
+use crate::admin::rbac::{
+    build_otpauth_uri, generate_totp_secret_base32, normalize_role, verify_totp_code,
+};
 use crate::config::{
-    parse_listen_host_port, AlertChannel, AlertConfig, CcRule, ConsoleSecurityConfig,
-    CustomErrorPagesConfig, CustomRule, GlobalSsoConfig, GuardMode, IpFeedGroup, IpListEntry,
-    Ja4BlacklistEntry, L1WebConfig, L2AgentConfig, NanoScoreConfig, PolicyModulesConfig,
-    ResponseGuardConfig, RouteConfig, RuleCondition, SchemaConfig, TamperBaseline,
+    constant_time_eq, hash_password, parse_listen_host_port, verify_password, AiConfig,
+    AlertChannel, AlertConfig, CcRule, ClusterConfig, ConsoleSecurityConfig,
+    CustomErrorPagesConfig, CustomRule, DnsProviderConfig, GlobalSsoConfig, GuardMode,
+    IpFeedGroup, IpListEntry, Ja4BlacklistEntry, L1WebConfig, L2AgentConfig, NanoScoreConfig,
+    PolicyModulesConfig, ReportSchedule, ResponseGuardConfig, RouteConfig, RuleCondition,
+    RuleSubscription, SchemaConfig, SiteGroup, SiteType, StorageConfig, StreamRouteConfig,
+    TamperBaseline,
 };
 use crate::deception::{LureDef, TrapDef};
 use crate::pipeline::{ListenerStatus, NanoWafCore};
+use crate::proxy::upstream::UpstreamHealthStatus;
 use crate::proxy::vip::{
     normalize_tamper_path, render_report_html, render_report_markdown, sha256_hex,
 };
 use crate::rules::{AgentUaSigDef, DeclarativeRule};
+use crate::storage::{AccessLogFilter, AuditLogFilter, ChallengeLogFilter, EventQueryFilter};
 use crate::telemetry::SiteTrafficCounter;
 use crate::types::RequestContext;
 use anyhow::Result;
@@ -66,6 +75,12 @@ pub fn build_admin_router(core: Arc<NanoWafCore>) -> Router {
         .route("/api/auth/me", get(auth_me_handler))
         .route("/api/auth/login", post(auth_login_handler))
         .route("/api/auth/logout", post(auth_logout_handler))
+        .route("/api/auth/captcha", get(auth_captcha_handler))
+        .route("/api/auth/sso/providers", get(auth_sso_providers_handler))
+        .route("/api/auth/oidc/start", get(auth_oidc_start_handler))
+        .route("/api/auth/oidc/callback", get(auth_oidc_callback_handler))
+        .route("/api/auth/cas/start", get(auth_cas_start_handler))
+        .route("/api/auth/cas/callback", get(auth_cas_callback_handler))
         // Protected auth endpoint
         .route("/api/auth/password", post(auth_password_handler))
         // Dashboard & Mode
@@ -73,21 +88,44 @@ pub fn build_admin_router(core: Arc<NanoWafCore>) -> Router {
         .route("/api/dashboard/posture", get(dashboard_posture_handler))
         .route("/api/stats", get(stats_handler))
         .route("/api/mode", post(set_mode_handler))
-        // Security Reports (SafeLine Commercial-parity, free in NanoWAF)
+        // Security Reports & Scheduled Reports (SafeLine Commercial-parity, free in NanoWAF)
         .route("/api/reports", get(list_reports_handler))
         .route("/api/reports/generate", post(generate_report_handler))
+        .route(
+            "/api/reports/schedules",
+            get(list_report_schedules_handler).post(upsert_report_schedule_handler),
+        )
+        .route(
+            "/api/reports/schedules/{id}",
+            put(update_report_schedule_handler).delete(delete_report_schedule_handler),
+        )
         .route("/api/reports/{id}/export", get(export_report_handler))
         .route("/api/reports/{id}", delete(delete_report_handler))
+        // Full Persistent Logs & Exports (SQLite WAL)
+        .route("/api/events/export", get(export_events_handler))
+        .route("/api/logs/access", get(list_access_logs_handler))
+        .route("/api/logs/challenges", get(list_challenge_logs_handler))
+        .route("/api/logs/audit", get(list_audit_logs_handler))
+        .route(
+            "/api/system/storage",
+            get(get_storage_handler).put(update_storage_handler),
+        )
+        .route("/api/system/storage/cleanup", post(cleanup_storage_handler))
         // Waiting Room (Unlimited Concurrency)
         .route("/api/waiting-room/status", get(waiting_room_status_handler))
         .route("/api/waiting-room/clear", post(waiting_room_clear_handler))
         // Sites (Multi-Domain + Multi-Port + SafeLine quick gates + Anti-Tamper + Nginx companion config)
         .route("/api/listeners", get(list_listeners_handler))
         .route("/api/sites", get(list_sites_handler).post(create_site_handler))
+        .route("/api/sites/health", get(sites_health_handler))
         .route("/api/sites/test-upstream", post(test_upstream_handler))
         .route(
             "/api/sites/{id}",
             put(update_site_handler).delete(delete_site_handler),
+        )
+        .route(
+            "/api/sites/{id}/health/probe",
+            post(probe_site_health_handler),
         )
         .route(
             "/api/sites/{id}/tamper/capture",
@@ -97,16 +135,47 @@ pub fn build_admin_router(core: Arc<NanoWafCore>) -> Router {
             "/api/sites/{id}/tamper/baselines",
             delete(delete_tamper_baseline_handler),
         )
+        .route("/api/sites/{id}/tamper/diff", get(tamper_diff_handler))
         .route("/api/sites/{id}/nginx", get(site_nginx_handler))
-        // SSL Certificates
+        // Site Groups
+        .route(
+            "/api/site-groups",
+            get(list_site_groups_handler).post(upsert_site_group_handler),
+        )
+        .route(
+            "/api/site-groups/{id}",
+            put(update_site_group_handler).delete(delete_site_group_handler),
+        )
+        // L4 TCP Stream Proxy Routes
+        .route(
+            "/api/stream-routes",
+            get(list_stream_routes_handler).post(upsert_stream_route_handler),
+        )
+        .route(
+            "/api/stream-routes/{id}",
+            put(update_stream_route_handler).delete(delete_stream_route_handler),
+        )
+        // SSL Certificates & ACME / DNS-01 Providers
         .route("/api/certs", get(list_certs_handler))
         .route("/api/certs/upload", post(upload_cert_handler))
         .route("/api/certs/self-signed", post(self_signed_cert_handler))
+        .route("/api/certs/acme", post(issue_acme_cert_handler))
+        .route("/api/certs/{id}/renew", post(renew_acme_cert_handler))
         .route("/api/certs/{id}", delete(delete_cert_handler))
+        .route(
+            "/api/dns-providers",
+            get(list_dns_providers_handler).post(upsert_dns_provider_handler),
+        )
+        .route(
+            "/api/dns-providers/{id}",
+            put(update_dns_provider_handler).delete(delete_dns_provider_handler),
+        )
         // Events, One-Click Whitelist & Quarantine
         .route("/api/events", get(events_handler))
         .route("/api/events/groups", get(event_groups_handler))
         .route("/api/events/{id}", get(event_detail_handler))
+        .route("/api/events/{id}/replay", post(event_replay_handler))
+        .route("/api/events/{id}/ai-analyze", post(event_ai_analyze_handler))
         .route("/api/events/{id}/whitelist", post(event_whitelist_handler))
         .route("/api/quarantine", get(list_quarantine_handler))
         .route("/api/quarantine/clear", post(clear_quarantine_handler))
@@ -123,6 +192,24 @@ pub fn build_admin_router(core: Arc<NanoWafCore>) -> Router {
             get(get_policy_modules_handler).put(update_policy_modules_handler),
         )
         .route("/api/rules", get(list_rules_handler).post(add_rule_handler))
+        .route("/api/rules/reorder", put(reorder_rules_handler))
+        .route("/api/rules/export", get(export_rules_handler))
+        .route("/api/rules/import", post(import_rules_handler))
+        .route("/api/geo/status", get(geo_status_handler))
+        .route("/api/geo/lookup", post(geo_lookup_handler))
+        .route("/api/geo/upload", post(geo_upload_handler))
+        .route(
+            "/api/rule-subscriptions",
+            get(list_rule_subscriptions_handler).post(upsert_rule_subscription_handler),
+        )
+        .route(
+            "/api/rule-subscriptions/{id}",
+            put(update_rule_subscription_handler).delete(delete_rule_subscription_handler),
+        )
+        .route(
+            "/api/rule-subscriptions/{id}/sync",
+            post(sync_rule_subscription_handler),
+        )
         .route("/api/rules/bundle", get(rule_bundle_handler))
         .route("/api/rules/bundle/web", post(upsert_bundle_web_rule_handler))
         .route(
@@ -232,6 +319,44 @@ pub fn build_admin_router(core: Arc<NanoWafCore>) -> Router {
             "/api/console/security",
             get(get_console_security_handler).put(update_console_security_handler),
         )
+        // Multi-User RBAC & TOTP 2FA Management
+        .route(
+            "/api/console/users",
+            get(list_console_users_handler).post(create_console_user_handler),
+        )
+        .route(
+            "/api/console/users/{id}",
+            put(update_console_user_handler).delete(delete_console_user_handler),
+        )
+        .route(
+            "/api/console/users/{id}/totp/setup",
+            post(setup_user_totp_handler),
+        )
+        .route(
+            "/api/console/users/{id}/totp/verify",
+            post(verify_user_totp_handler),
+        )
+        // Master-Slave Cluster Auto Sync
+        .route(
+            "/api/cluster",
+            get(get_cluster_handler).put(update_cluster_handler),
+        )
+        .route(
+            "/api/cluster/pairing-token",
+            post(regenerate_cluster_token_handler),
+        )
+        .route("/api/cluster/snapshot", get(cluster_snapshot_handler))
+        .route("/api/cluster/heartbeat", post(cluster_heartbeat_handler))
+        .route("/api/cluster/sync-now", post(cluster_sync_now_handler))
+        .route(
+            "/api/cluster/slaves/{id}",
+            delete(delete_cluster_slave_handler),
+        )
+        // AI Analyzer, Built-in MCP Server & Open Bypass Detection API
+        .route("/api/ai", get(get_ai_config_handler).put(update_ai_config_handler))
+        .route("/api/mcp", post(mcp_http_handler))
+        .route("/api/open/detect", post(open_detect_handler))
+        .route("/api/open/health", get(open_health_handler))
         // Prometheus metrics (public)
         .route("/metrics", get(prometheus_metrics_handler))
         // Embedded SPA assets (public) & API 404 fallback
@@ -326,20 +451,196 @@ fn api_not_found_response() -> Response {
 
 async fn auth_me_handler(State(state): State<AdminState>, headers: HeaderMap) -> impl IntoResponse {
     let auth_disabled = is_auth_disabled(&state.core);
-    let authenticated = auth_disabled || state.auth.has_valid_session(&headers);
-    let brand_name = state.core.get_config().console_security.brand_name;
+    let session = state.auth.resolve_session_identity(&headers);
+    let authenticated = auth_disabled || session.is_some();
+    let sec = state.core.get_config().console_security;
+    let username = session
+        .as_ref()
+        .map(|s| s.username.clone())
+        .unwrap_or_else(|| "admin".to_string());
+    let role = session
+        .as_ref()
+        .map(|s| s.role.clone())
+        .unwrap_or_else(|| "super_admin".to_string());
     Json(json!({
         "authenticated": authenticated,
         "auth_disabled": auth_disabled,
-        "username": "admin",
-        "brand_name": brand_name,
+        "username": username,
+        "role": role,
+        "brand_name": sec.brand_name,
+        "login_subtitle": sec.login_subtitle,
+        "accent_color": sec.accent_color,
+        "logo_light_data_url": sec.logo_light_data_url,
+        "logo_dark_data_url": sec.logo_dark_data_url,
+        "favicon_data_url": sec.favicon_data_url,
+        "login_captcha_enabled": sec.login_captcha_enabled,
+        "oidc_enabled": sec.oidc_enabled,
+        "cas_enabled": sec.cas_enabled,
         "version": env!("CARGO_PKG_VERSION"),
     }))
 }
 
+async fn auth_captcha_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    let (id, svg) = state.captcha.generate();
+    Json(json!({ "ok": true, "captcha_id": id, "svg": svg }))
+}
+
+async fn auth_sso_providers_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    let sec = state.core.get_config().console_security;
+    Json(json!({
+        "oidc_enabled": sec.oidc_enabled,
+        "cas_enabled": sec.cas_enabled,
+    }))
+}
+
+async fn auth_oidc_start_handler(State(state): State<AdminState>) -> Response {
+    let sec = state.core.get_config().console_security;
+    if !sec.oidc_enabled || sec.oidc_auth_url.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Console OIDC login is not enabled" })),
+        )
+            .into_response();
+    }
+    let st = uuid::Uuid::new_v4().simple().to_string();
+    let url = crate::proxy::sso_ext::build_authorize_url(
+        "oidc",
+        &sec.oidc_auth_url,
+        &sec.oidc_client_id,
+        &sec.oidc_redirect_uri,
+        "openid profile email",
+        &st,
+    );
+    axum::response::Redirect::temporary(&url).into_response()
+}
+
+#[derive(Deserialize)]
+struct OidcCallbackQuery {
+    #[serde(default)]
+    code: String,
+}
+
+async fn auth_oidc_callback_handler(
+    State(state): State<AdminState>,
+    Query(q): Query<OidcCallbackQuery>,
+) -> Response {
+    let sec = state.core.get_config().console_security;
+    if !sec.oidc_enabled {
+        return (StatusCode::BAD_REQUEST, "OIDC not enabled").into_response();
+    }
+    match crate::proxy::sso_ext::exchange_oauth2_code(
+        "oidc",
+        &sec.oidc_token_url,
+        &sec.oidc_userinfo_url,
+        &sec.oidc_client_id,
+        &sec.oidc_client_secret,
+        &sec.oidc_redirect_uri,
+        &q.code,
+    )
+    .await
+    {
+        Ok(ident) => {
+            let role = state
+                .core
+                .storage
+                .get_user_by_username(&ident.username)
+                .map(|u| u.role)
+                .unwrap_or_else(|| normalize_role(&sec.oidc_default_role));
+            let ttl_secs = sec.session_ttl_hours.max(1) * 3600;
+            let cookie = state
+                .auth
+                .build_set_cookie_header_with_role(&ident.username, &role, ttl_secs);
+            let mut resp = axum::response::Redirect::temporary("/").into_response();
+            attach_cookie_header(&mut resp, cookie);
+            resp
+        }
+        Err(e) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn auth_cas_start_handler(State(state): State<AdminState>) -> Response {
+    let sec = state.core.get_config().console_security;
+    if !sec.cas_enabled || sec.cas_server_url.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Console CAS login is not enabled" })),
+        )
+            .into_response();
+    }
+    let url = crate::proxy::sso_ext::build_authorize_url(
+        "cas",
+        &sec.cas_server_url,
+        "",
+        &sec.cas_service_url,
+        "",
+        "",
+    );
+    axum::response::Redirect::temporary(&url).into_response()
+}
+
+#[derive(Deserialize)]
+struct CasCallbackQuery {
+    #[serde(default)]
+    ticket: String,
+}
+
+async fn auth_cas_callback_handler(
+    State(state): State<AdminState>,
+    Query(q): Query<CasCallbackQuery>,
+) -> Response {
+    let sec = state.core.get_config().console_security;
+    if !sec.cas_enabled {
+        return (StatusCode::BAD_REQUEST, "CAS not enabled").into_response();
+    }
+    match crate::proxy::sso_ext::validate_cas_ticket(
+        &sec.cas_server_url,
+        &sec.cas_service_url,
+        &q.ticket,
+    )
+    .await
+    {
+        Ok(ident) => {
+            let role = state
+                .core
+                .storage
+                .get_user_by_username(&ident.username)
+                .map(|u| u.role)
+                .unwrap_or_else(|| normalize_role(&sec.cas_default_role));
+            let ttl_secs = sec.session_ttl_hours.max(1) * 3600;
+            let cookie = state
+                .auth
+                .build_set_cookie_header_with_role(&ident.username, &role, ttl_secs);
+            let mut resp = axum::response::Redirect::temporary("/").into_response();
+            attach_cookie_header(&mut resp, cookie);
+            resp
+        }
+        Err(e) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 struct LoginRequest {
+    #[serde(default = "default_admin_user")]
+    username: String,
     password: String,
+    #[serde(default)]
+    totp_code: Option<String>,
+    #[serde(default)]
+    captcha_id: Option<String>,
+    #[serde(default)]
+    captcha_code: Option<String>,
+}
+
+fn default_admin_user() -> String {
+    "admin".to_string()
 }
 
 async fn auth_login_handler(
@@ -364,18 +665,107 @@ async fn auth_login_handler(
     }
 
     let sec_cfg = state.core.get_config().console_security;
-    if state.core.verify_admin_password(&body.password) {
+    if sec_cfg.login_captcha_enabled {
+        let ok = match (body.captcha_id.as_deref(), body.captcha_code.as_deref()) {
+            (Some(cid), Some(code)) => state.captcha.verify(cid, code),
+            _ => false,
+        };
+        if !ok {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "Invalid or expired verification code",
+                    "require_captcha": true,
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let uname = if body.username.trim().is_empty() {
+        "admin".to_string()
+    } else {
+        body.username.trim().to_string()
+    };
+
+    // Check SQLite RBAC users table first; fall back to root admin password check for "admin"
+    let matched_user = if let Some(user) = state.core.storage.get_user_by_username(&uname) {
+        if !user.enabled {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Account is disabled" })),
+            )
+                .into_response();
+        }
+        let pw_ok = verify_password(&body.password, &user.password_hash)
+            || (uname.eq_ignore_ascii_case("admin")
+                && state.core.verify_admin_password(&body.password));
+        if pw_ok {
+            Some(user)
+        } else {
+            None
+        }
+    } else if uname.eq_ignore_ascii_case("admin") && state.core.verify_admin_password(&body.password)
+    {
+        Some(crate::storage::ConsoleUserRecord {
+            id: "user-admin".into(),
+            username: "admin".into(),
+            password_hash: String::new(),
+            role: "super_admin".into(),
+            enabled: true,
+            totp_secret: None,
+            totp_enabled: false,
+            must_change_password: false,
+            created_at: String::new(),
+            last_login_at: None,
+        })
+    } else {
+        None
+    };
+
+    if let Some(user) = matched_user {
+        if user.totp_enabled {
+            let secret = user.totp_secret.as_deref().unwrap_or("");
+            let code = body.totp_code.as_deref().unwrap_or("");
+            if code.trim().is_empty() {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "ok": false,
+                        "require_totp": true,
+                        "error": "Two-factor authentication code required",
+                    })),
+                )
+                    .into_response();
+            }
+            if !verify_totp_code(secret, code) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "ok": false,
+                        "require_totp": true,
+                        "error": "Invalid 2FA verification code",
+                    })),
+                )
+                    .into_response();
+            }
+        }
         state.auth.record_login_success(&peer_ip);
+        state.core.storage.update_user_last_login(&user.id);
         let mut resp = (
             StatusCode::OK,
             Json(json!({
                 "ok": true,
-                "username": "admin",
+                "username": user.username,
+                "role": user.role,
             })),
         )
             .into_response();
         let ttl_secs = sec_cfg.session_ttl_hours.max(1) * 3600;
-        let cookie = state.auth.build_set_cookie_header_with_ttl("admin", ttl_secs);
+        let cookie = state
+            .auth
+            .build_set_cookie_header_with_role(&user.username, &user.role, ttl_secs);
         attach_cookie_header(&mut resp, cookie);
         return resp;
     }
@@ -389,7 +779,7 @@ async fn auth_login_handler(
         StatusCode::UNAUTHORIZED,
         Json(json!({
             "ok": false,
-            "error": "Invalid password",
+            "error": "Invalid username or password",
         })),
     )
         .into_response()
@@ -537,6 +927,8 @@ struct SitesListResponse {
     sites: Vec<RouteConfig>,
     site_stats: HashMap<String, SiteTrafficCounter>,
     listeners: Vec<ListenerStatus>,
+    site_groups: Vec<SiteGroup>,
+    upstream_health: Vec<UpstreamHealthStatus>,
 }
 
 async fn list_listeners_handler(State(state): State<AdminState>) -> impl IntoResponse {
@@ -639,6 +1031,7 @@ fn prepare_site_auth_users(core: &NanoWafCore, site: &mut RouteConfig) -> Result
 
 async fn list_sites_handler(State(state): State<AdminState>) -> Json<SitesListResponse> {
     let cfg = state.core.get_config();
+    let upstream_health = state.core.upstreams.snapshot_for_routes(&cfg.routes);
     let sites = cfg.routes.into_iter().map(redact_site).collect();
     let site_stats = state.core.telemetry.site_stats();
     let listeners = state.core.get_listener_statuses();
@@ -646,7 +1039,191 @@ async fn list_sites_handler(State(state): State<AdminState>) -> Json<SitesListRe
         sites,
         site_stats,
         listeners,
+        site_groups: cfg.site_groups,
+        upstream_health,
     })
+}
+
+async fn sites_health_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    let cfg = state.core.get_config();
+    let items = state.core.upstreams.snapshot_for_routes(&cfg.routes);
+    Json(json!({ "items": items }))
+}
+
+async fn probe_site_health_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let cfg = state.core.get_config();
+    let Some(route) = cfg
+        .routes
+        .iter()
+        .find(|r| r.id == id || r.name == id)
+        .cloned()
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Site not found" })),
+        );
+    };
+    state.core.upstreams.probe_route_now(&route).await;
+    let items = state
+        .core
+        .upstreams
+        .snapshot_for_routes(std::slice::from_ref(&route));
+    (StatusCode::OK, Json(json!({ "ok": true, "items": items })))
+}
+
+async fn list_site_groups_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(json!({ "groups": state.core.get_config().site_groups }))
+}
+
+async fn upsert_site_group_handler(
+    State(state): State<AdminState>,
+    Json(group): Json<SiteGroup>,
+) -> impl IntoResponse {
+    if group.name.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Group name is required" })),
+        );
+    }
+    let saved = state.core.upsert_site_group(group);
+    (StatusCode::OK, Json(json!({ "ok": true, "group": saved })))
+}
+
+async fn update_site_group_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(mut group): Json<SiteGroup>,
+) -> impl IntoResponse {
+    group.id = id;
+    if group.name.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Group name is required" })),
+        );
+    }
+    let saved = state.core.upsert_site_group(group);
+    (StatusCode::OK, Json(json!({ "ok": true, "group": saved })))
+}
+
+async fn delete_site_group_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let deleted = state.core.delete_site_group(&id);
+    Json(json!({ "ok": deleted, "deleted": deleted, "id": id }))
+}
+
+async fn list_stream_routes_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(json!({
+        "routes": state.core.get_config().stream_routes,
+        "statuses": state.core.get_stream_listener_statuses(),
+    }))
+}
+
+async fn upsert_stream_route_handler(
+    State(state): State<AdminState>,
+    Json(route): Json<StreamRouteConfig>,
+) -> impl IntoResponse {
+    if route.listen_port == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "A valid listen_port (1-65535) is required" })),
+        );
+    }
+    let admin_port = parse_listen_host_port(&state.core.get_config().server.admin_listen).1;
+    if route.listen_port == admin_port {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("Port {} is reserved by Admin Console", route.listen_port) })),
+        );
+    }
+    if route.upstreams.iter().all(|u| u.trim().is_empty()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "At least one upstream host:port is required" })),
+        );
+    }
+    let saved = state.core.upsert_stream_route(route);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "route": saved,
+            "statuses": state.core.get_stream_listener_statuses(),
+        })),
+    )
+}
+
+async fn update_stream_route_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(mut route): Json<StreamRouteConfig>,
+) -> impl IntoResponse {
+    route.id = id;
+    if route.listen_port == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "A valid listen_port (1-65535) is required" })),
+        );
+    }
+    if route.upstreams.iter().all(|u| u.trim().is_empty()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "At least one upstream host:port is required" })),
+        );
+    }
+    let saved = state.core.upsert_stream_route(route);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "route": saved,
+            "statuses": state.core.get_stream_listener_statuses(),
+        })),
+    )
+}
+
+async fn delete_stream_route_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let deleted = state.core.delete_stream_route(&id);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    Json(json!({
+        "ok": deleted,
+        "deleted": deleted,
+        "id": id,
+        "statuses": state.core.get_stream_listener_statuses(),
+    }))
+}
+
+fn validate_site_delivery(site: &RouteConfig) -> Result<(), String> {
+    match site.site_type {
+        SiteType::ReverseProxy => {
+            if site.upstream.trim().is_empty()
+                && site.upstreams.iter().all(|u| u.trim().is_empty())
+                && site.upstream_targets.iter().all(|t| t.url.trim().is_empty())
+            {
+                return Err("At least one upstream URL is required for reverse proxy sites".into());
+            }
+        }
+        SiteType::Static => {
+            if site.static_root.trim().is_empty() {
+                return Err("A static_root directory path is required for static sites".into());
+            }
+        }
+        SiteType::Redirect => {
+            if site.redirect_url.trim().is_empty() {
+                return Err("A redirect_url is required for redirect sites".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn create_site_handler(
@@ -662,10 +1239,10 @@ async fn create_site_handler(
             );
         }
     };
-    if site.upstream.trim().is_empty() && site.upstreams.is_empty() {
+    if let Err(err) = validate_site_delivery(&site) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "At least one upstream URL is required" })),
+            Json(json!({ "ok": false, "error": err })),
         );
     }
     if site.name.trim().is_empty() {
@@ -697,6 +1274,7 @@ async fn create_site_handler(
 
     match state.core.create_site(site) {
         Ok(saved) => {
+            state.core.notify_tls_config_changed();
             tokio::time::sleep(Duration::from_millis(60)).await;
             (
                 StatusCode::CREATED,
@@ -729,10 +1307,10 @@ async fn update_site_handler(
         }
     };
     site.id = id;
-    if site.upstream.trim().is_empty() && site.upstreams.is_empty() {
+    if let Err(err) = validate_site_delivery(&site) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "At least one upstream URL is required" })),
+            Json(json!({ "ok": false, "error": err })),
         );
     }
     if let Err(err) = normalize_and_validate_listen_ports(&state.core, &mut site) {
@@ -749,6 +1327,7 @@ async fn update_site_handler(
     }
 
     let saved = redact_site(state.core.upsert_site(site));
+    state.core.notify_tls_config_changed();
     tokio::time::sleep(Duration::from_millis(60)).await;
     (
         StatusCode::OK,
@@ -1125,8 +1704,22 @@ async fn test_upstream_handler(
 
 async fn list_certs_handler(State(state): State<AdminState>) -> impl IntoResponse {
     let cfg = state.core.get_config();
+    let related_sites: HashMap<String, Vec<String>> = cfg
+        .certs
+        .iter()
+        .map(|c| {
+            let names = cfg
+                .routes
+                .iter()
+                .filter(|r| r.cert_id.as_deref() == Some(c.id.as_str()))
+                .map(|r| r.name.clone())
+                .collect();
+            (c.id.clone(), names)
+        })
+        .collect();
     Json(json!({
         "certs": cfg.certs,
+        "related_sites": related_sites,
         "tls_active": state.core.cert_resolver.has_any_cert(),
     }))
 }
@@ -1172,6 +1765,12 @@ struct SelfSignedCertRequest {
     #[serde(default)]
     name: String,
     domains: Vec<String>,
+    #[serde(default = "default_ecdsa_alg")]
+    key_algorithm: String,
+}
+
+fn default_ecdsa_alg() -> String {
+    "ECDSA".to_string()
 }
 
 async fn self_signed_cert_handler(
@@ -1179,10 +1778,11 @@ async fn self_signed_cert_handler(
     Json(body): Json<SelfSignedCertRequest>,
 ) -> impl IntoResponse {
     let cfg = state.core.get_config();
-    match crate::proxy::sni::generate_self_signed_cert(
+    match crate::proxy::sni::generate_self_signed_cert_with_alg(
         &cfg.server.certs_dir,
         &body.name,
         &body.domains,
+        &body.key_algorithm,
     ) {
         Ok(cert) => {
             state.core.add_cert(cert.clone());
@@ -1196,6 +1796,133 @@ async fn self_signed_cert_handler(
             Json(json!({ "ok": false, "error": e.to_string() })),
         ),
     }
+}
+
+async fn issue_acme_cert_handler(
+    State(state): State<AdminState>,
+    Json(req): Json<crate::proxy::acme::AcmeOrderRequest>,
+) -> impl IntoResponse {
+    match crate::proxy::acme::issue_or_renew_acme_cert(&state.core, &req, None).await {
+        Ok(cert) => (
+            StatusCode::CREATED,
+            Json(json!({ "ok": true, "cert": cert })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn renew_acme_cert_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let cfg = state.core.get_config();
+    let Some(cert) = cfg.certs.into_iter().find(|c| c.id == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Certificate not found" })),
+        );
+    };
+    if cert.source != "acme" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Only ACME certificates can be automatically renewed" })),
+        );
+    }
+    let req = crate::proxy::acme::AcmeOrderRequest {
+        name: cert.name.clone(),
+        domains: cert.domains.clone(),
+        email: cert.acme_email.clone().unwrap_or_default(),
+        challenge_type: cert
+            .challenge_type
+            .clone()
+            .unwrap_or_else(|| "http-01".to_string()),
+        dns_provider_id: cert.dns_provider_id.clone(),
+        key_algorithm: if cert.key_algorithm.contains("RSA") {
+            "RSA".to_string()
+        } else {
+            "ECDSA".to_string()
+        },
+        directory_url: cert.acme_directory.clone(),
+        auto_renew: cert.auto_renew,
+    };
+    match crate::proxy::acme::issue_or_renew_acme_cert(&state.core, &req, Some(&cert)).await {
+        Ok(renewed) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "cert": renewed })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+fn redact_dns_provider(mut p: DnsProviderConfig) -> DnsProviderConfig {
+    if !p.api_token.is_empty() {
+        p.api_token = "••••••••".to_string();
+    }
+    if !p.access_key_secret.is_empty() {
+        p.access_key_secret = "••••••••".to_string();
+    }
+    p
+}
+
+async fn list_dns_providers_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    let providers: Vec<DnsProviderConfig> = state
+        .core
+        .get_config()
+        .dns_providers
+        .into_iter()
+        .map(redact_dns_provider)
+        .collect();
+    Json(json!({ "providers": providers }))
+}
+
+async fn upsert_dns_provider_handler(
+    State(state): State<AdminState>,
+    Json(mut prov): Json<DnsProviderConfig>,
+) -> impl IntoResponse {
+    if prov.name.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "DNS provider name is required" })),
+        );
+    }
+    if prov.api_token == "••••••••" {
+        prov.api_token.clear();
+    }
+    if prov.access_key_secret == "••••••••" {
+        prov.access_key_secret.clear();
+    }
+    let saved = redact_dns_provider(state.core.upsert_dns_provider(prov));
+    (StatusCode::OK, Json(json!({ "ok": true, "provider": saved })))
+}
+
+async fn update_dns_provider_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(mut prov): Json<DnsProviderConfig>,
+) -> impl IntoResponse {
+    prov.id = id;
+    if prov.api_token == "••••••••" {
+        prov.api_token.clear();
+    }
+    if prov.access_key_secret == "••••••••" {
+        prov.access_key_secret.clear();
+    }
+    let saved = redact_dns_provider(state.core.upsert_dns_provider(prov));
+    (StatusCode::OK, Json(json!({ "ok": true, "provider": saved })))
+}
+
+async fn delete_dns_provider_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let deleted = state.core.delete_dns_provider(&id);
+    Json(json!({ "ok": deleted, "deleted": deleted, "id": id }))
 }
 
 async fn delete_cert_handler(
@@ -1227,7 +1954,19 @@ struct EventsQuery {
     #[serde(default)]
     category: Option<String>,
     #[serde(default)]
+    rule_id: Option<String>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    asn: Option<u32>,
+    #[serde(default)]
+    from_ts: Option<i64>,
+    #[serde(default)]
+    to_ts: Option<i64>,
+    #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1256,6 +1995,31 @@ async fn events_handler(
     State(state): State<AdminState>,
     Query(q): Query<EventsQuery>,
 ) -> impl IntoResponse {
+    // Use SQLite WAL index for extended filters (rule_id, country, asn, time window) or deep pages
+    let needs_db = q.rule_id.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+        || q.country.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+        || q.asn.is_some()
+        || q.from_ts.is_some()
+        || q.to_ts.is_some();
+    if needs_db {
+        state.core.storage.flush();
+        let filter = EventQueryFilter {
+            page: q.page,
+            page_size: q.page_size,
+            ip: q.ip,
+            path: q.path,
+            site: q.site,
+            action: q.action,
+            category: q.category,
+            rule_id: q.rule_id,
+            scope: q.scope,
+            country: q.country,
+            asn: q.asn,
+            from_ts: q.from_ts,
+            to_ts: q.to_ts,
+        };
+        return Json(state.core.storage.query_security_events(&filter));
+    }
     Json(state.core.telemetry.query_events(
         q.page,
         q.page_size,
@@ -1266,6 +2030,236 @@ async fn events_handler(
         q.category.as_deref(),
         q.scope.as_deref(),
     ))
+}
+
+async fn export_events_handler(
+    State(state): State<AdminState>,
+    Query(q): Query<EventsQuery>,
+) -> Response {
+    state.core.storage.flush();
+    let fmt = q
+        .format
+        .as_deref()
+        .unwrap_or("csv")
+        .to_ascii_lowercase();
+    let filter = EventQueryFilter {
+        page: 1,
+        page_size: 200,
+        ip: q.ip,
+        path: q.path,
+        site: q.site,
+        action: q.action,
+        category: q.category,
+        rule_id: q.rule_id,
+        scope: q.scope,
+        country: q.country,
+        asn: q.asn,
+        from_ts: q.from_ts,
+        to_ts: q.to_ts,
+    };
+    if fmt == "jsonl" || fmt == "json" {
+        let body = state.core.storage.export_security_events_jsonl(&filter, 20_000);
+        return (
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, "application/x-ndjson; charset=utf-8"),
+                (
+                    axum::http::header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"nanowaf-events.jsonl\"",
+                ),
+            ],
+            body,
+        )
+            .into_response();
+    }
+    let body = state.core.storage.export_security_events_csv(&filter, 20_000);
+    (
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"nanowaf-events.csv\"",
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct AccessLogsQuery {
+    #[serde(default = "default_page")]
+    page: usize,
+    #[serde(default = "default_page_size")]
+    page_size: usize,
+    #[serde(default)]
+    site: Option<String>,
+    #[serde(default)]
+    ip: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    status_min: Option<u16>,
+    #[serde(default)]
+    status_max: Option<u16>,
+    #[serde(default)]
+    is_waf_response: Option<bool>,
+    #[serde(default)]
+    from_ts: Option<i64>,
+    #[serde(default)]
+    to_ts: Option<i64>,
+}
+
+async fn list_access_logs_handler(
+    State(state): State<AdminState>,
+    Query(q): Query<AccessLogsQuery>,
+) -> impl IntoResponse {
+    state.core.storage.flush();
+    Json(state.core.storage.query_access_logs(&AccessLogFilter {
+        page: q.page,
+        page_size: q.page_size,
+        site: q.site,
+        ip: q.ip,
+        path: q.path,
+        status_min: q.status_min,
+        status_max: q.status_max,
+        is_waf_response: q.is_waf_response,
+        from_ts: q.from_ts,
+        to_ts: q.to_ts,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ChallengeLogsQuery {
+    #[serde(default = "default_page")]
+    page: usize,
+    #[serde(default = "default_page_size")]
+    page_size: usize,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    ip: Option<String>,
+    #[serde(default)]
+    site: Option<String>,
+    #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
+    from_ts: Option<i64>,
+    #[serde(default)]
+    to_ts: Option<i64>,
+}
+
+async fn list_challenge_logs_handler(
+    State(state): State<AdminState>,
+    Query(q): Query<ChallengeLogsQuery>,
+) -> impl IntoResponse {
+    state.core.storage.flush();
+    Json(state.core.storage.query_challenge_logs(&ChallengeLogFilter {
+        page: q.page,
+        page_size: q.page_size,
+        kind: q.kind,
+        ip: q.ip,
+        site: q.site,
+        outcome: q.outcome,
+        from_ts: q.from_ts,
+        to_ts: q.to_ts,
+    }))
+}
+
+#[derive(Deserialize)]
+struct AuditLogsQuery {
+    #[serde(default = "default_page")]
+    page: usize,
+    #[serde(default = "default_page_size")]
+    page_size: usize,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    resource: Option<String>,
+    #[serde(default)]
+    from_ts: Option<i64>,
+    #[serde(default)]
+    to_ts: Option<i64>,
+}
+
+async fn list_audit_logs_handler(
+    State(state): State<AdminState>,
+    Query(q): Query<AuditLogsQuery>,
+) -> impl IntoResponse {
+    state.core.storage.flush();
+    Json(state.core.storage.query_audit_logs(&AuditLogFilter {
+        page: q.page,
+        page_size: q.page_size,
+        actor: q.actor,
+        resource: q.resource,
+        from_ts: q.from_ts,
+        to_ts: q.to_ts,
+    }))
+}
+
+async fn list_report_schedules_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(json!({ "schedules": state.core.get_config().report_schedules }))
+}
+
+async fn upsert_report_schedule_handler(
+    State(state): State<AdminState>,
+    Json(sched): Json<ReportSchedule>,
+) -> impl IntoResponse {
+    let saved = state.core.upsert_report_schedule(sched);
+    Json(json!({ "ok": true, "schedule": saved }))
+}
+
+async fn update_report_schedule_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(mut sched): Json<ReportSchedule>,
+) -> impl IntoResponse {
+    sched.id = id;
+    let saved = state.core.upsert_report_schedule(sched);
+    Json(json!({ "ok": true, "schedule": saved }))
+}
+
+async fn delete_report_schedule_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let deleted = state.core.delete_report_schedule(&id);
+    Json(json!({ "ok": deleted, "deleted": deleted, "id": id }))
+}
+
+async fn get_storage_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    state.core.storage.flush();
+    let cfg = state.core.get_config().storage;
+    let stats = state.core.storage.stats();
+    Json(json!({ "config": cfg, "stats": stats }))
+}
+
+async fn update_storage_handler(
+    State(state): State<AdminState>,
+    Json(sc): Json<StorageConfig>,
+) -> impl IntoResponse {
+    state.core.update_storage_config(sc);
+    Json(json!({
+        "ok": true,
+        "config": state.core.get_config().storage,
+        "stats": state.core.storage.stats(),
+    }))
+}
+
+async fn cleanup_storage_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    state.core.storage.flush();
+    let sc = state.core.get_config().storage;
+    let (ev_deleted, acc_deleted) = state
+        .core
+        .storage
+        .cleanup_expired(sc.retention_days, sc.access_log_retention_days);
+    Json(json!({
+        "ok": true,
+        "deleted_events": ev_deleted,
+        "deleted_access_logs": acc_deleted,
+        "stats": state.core.storage.stats(),
+    }))
 }
 
 async fn event_groups_handler(
@@ -1285,7 +2279,12 @@ async fn event_detail_handler(
     State(state): State<AdminState>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.core.telemetry.get_event(&id) {
+    let found = state
+        .core
+        .telemetry
+        .get_event(&id)
+        .or_else(|| state.core.storage.get_security_event(&id));
+    match found {
         Some(ev) => (StatusCode::OK, Json(ev)).into_response(),
         None => (
             StatusCode::NOT_FOUND,
@@ -1293,6 +2292,67 @@ async fn event_detail_handler(
         )
             .into_response(),
     }
+}
+
+async fn event_replay_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let found = state
+        .core
+        .telemetry
+        .get_event(&id)
+        .or_else(|| state.core.storage.get_security_event(&id));
+    let Some(ev) = found else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Event not found" })),
+        );
+    };
+    let mut header_map = HashMap::new();
+    let mut headers = ev.req_headers.clone();
+    for (k, v) in &headers {
+        header_map.insert(k.to_ascii_lowercase(), v.clone());
+    }
+    if !ev.host.is_empty() && !header_map.contains_key("host") {
+        header_map.insert("host".into(), ev.host.clone());
+        headers.push(("host".into(), ev.host.clone()));
+    }
+    if !ev.user_agent.is_empty() && !header_map.contains_key("user-agent") {
+        header_map.insert("user-agent".into(), ev.user_agent.clone());
+        headers.push(("user-agent".into(), ev.user_agent.clone()));
+    }
+    let raw_uri = if ev.query.is_empty() {
+        ev.path.clone()
+    } else {
+        format!("{}?{}", ev.path, ev.query)
+    };
+    let ctx = RequestContext {
+        request_id: format!("replay-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+        client_ip: ev.client_ip.clone(),
+        method: ev.method.clone(),
+        raw_uri,
+        path: ev.path.clone(),
+        query: ev.query.clone(),
+        version: "HTTP/1.1".into(),
+        headers,
+        header_map,
+        body: ev.req_body_preview.as_bytes().to_vec(),
+        route_name: ev.route_name.clone(),
+        upstream: String::new(),
+        ja4: ev.ja4.clone(),
+    };
+    let decision = state.core.inspect_request(&ctx);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "original_request_id": ev.request_id,
+            "original_action": ev.action,
+            "original_score": ev.total_score,
+            "replay": decision,
+        })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -1434,6 +2494,9 @@ fn build_exact_path_allow_rule(path: &str, request_id: &str) -> CustomRule {
         id: format!("wl-path-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
         name: format!("Whitelist {path}"),
         enabled: true,
+        priority: 1,
+        author: "admin".to_string(),
+        phase: "request".to_string(),
         target: "path".to_string(),
         header_name: None,
         match_type: "exact".to_string(),
@@ -1701,8 +2764,252 @@ async fn update_policy_modules_handler(
     Json(json!({ "ok": true, "modules": modules }))
 }
 
+#[derive(Serialize)]
+struct CustomRuleWithHits {
+    #[serde(flatten)]
+    rule: CustomRule,
+    hits_today: u64,
+    hits_total: u64,
+}
+
 async fn list_rules_handler(State(state): State<AdminState>) -> impl IntoResponse {
-    Json(state.core.get_config().custom_rules)
+    let mut rules = state.core.get_config().custom_rules;
+    rules.sort_by_key(|r| r.priority);
+    let counts = state.core.storage.get_rule_hit_counts();
+    let enriched: Vec<CustomRuleWithHits> = rules
+        .into_iter()
+        .map(|rule| {
+            let key = format!("CUSTOM-{}", rule.id);
+            let (hits_today, hits_total) = counts
+                .get(&key)
+                .or_else(|| counts.get(&rule.id))
+                .copied()
+                .unwrap_or((0, 0));
+            CustomRuleWithHits {
+                rule,
+                hits_today,
+                hits_total,
+            }
+        })
+        .collect();
+    Json(enriched)
+}
+
+#[derive(Deserialize)]
+struct ReorderRulesRequest {
+    ids: Vec<String>,
+}
+
+async fn reorder_rules_handler(
+    State(state): State<AdminState>,
+    Json(body): Json<ReorderRulesRequest>,
+) -> impl IntoResponse {
+    state.core.reorder_custom_rules(&body.ids);
+    Json(json!({ "ok": true, "rules": state.core.get_config().custom_rules }))
+}
+
+async fn export_rules_handler(State(state): State<AdminState>) -> Response {
+    let rules = state.core.get_config().custom_rules;
+    let body = serde_json::to_string_pretty(&rules).unwrap_or_else(|_| "[]".to_string());
+    (
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, "application/json; charset=utf-8"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"nanowaf-custom-rules.json\"",
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ImportRulesRequest {
+    rules: Vec<CustomRule>,
+    #[serde(default)]
+    replace: bool,
+}
+
+async fn import_rules_handler(
+    State(state): State<AdminState>,
+    Json(body): Json<ImportRulesRequest>,
+) -> impl IntoResponse {
+    let count = state.core.import_custom_rules(body.rules, body.replace);
+    Json(json!({
+        "ok": true,
+        "imported": count,
+        "total": state.core.get_config().custom_rules.len(),
+    }))
+}
+
+async fn geo_status_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    let status = state.core.geo.status();
+    let cfg_geo = state.core.get_config().geo;
+    Json(json!({
+        "status": status,
+        "config": cfg_geo,
+    }))
+}
+
+#[derive(Deserialize)]
+struct GeoLookupRequest {
+    ip: String,
+}
+
+async fn geo_lookup_handler(
+    State(state): State<AdminState>,
+    Json(body): Json<GeoLookupRequest>,
+) -> impl IntoResponse {
+    let info = state.core.geo.lookup(&body.ip);
+    Json(json!({ "ok": true, "ip": body.ip, "geo": info }))
+}
+
+#[derive(Deserialize)]
+struct GeoUploadRequest {
+    /// "city" | "asn"
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    data_base64: Option<String>,
+    #[serde(default)]
+    city_db_path: Option<String>,
+    #[serde(default)]
+    asn_db_path: Option<String>,
+}
+
+async fn geo_upload_handler(
+    State(state): State<AdminState>,
+    Json(body): Json<GeoUploadRequest>,
+) -> impl IntoResponse {
+    use base64::Engine;
+    if let Some(ref b64) = body.data_base64 {
+        let raw = match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("invalid base64 MMDB payload: {e}") })),
+                );
+            }
+        };
+        let dir = std::path::PathBuf::from("data/geo");
+        let _ = std::fs::create_dir_all(&dir);
+        let is_asn = body.kind.eq_ignore_ascii_case("asn");
+        let dest = dir.join(if is_asn {
+            "GeoLite2-ASN.mmdb"
+        } else {
+            "GeoLite2-City.mmdb"
+        });
+        let load_res = if is_asn {
+            state.core.geo.load_asn_bytes(&dest.display().to_string(), raw.clone())
+        } else {
+            state.core.geo.load_city_bytes(&dest.display().to_string(), raw.clone())
+        };
+        if let Err(e) = load_res {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            );
+        }
+        if let Err(e) = std::fs::write(&dest, &raw) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("failed writing MMDB file: {e}") })),
+            );
+        }
+        let path_str = dest.display().to_string();
+        state.core.update_config(|cfg| {
+            if is_asn {
+                cfg.geo.asn_db_path = Some(path_str.clone());
+            } else {
+                cfg.geo.city_db_path = Some(path_str.clone());
+            }
+        });
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "status": state.core.geo.status() })),
+        );
+    }
+
+    if let Some(ref cp) = body.city_db_path {
+        if !cp.trim().is_empty() {
+            if let Err(e) = state.core.geo.load_city_db(cp.trim()) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e.to_string() })),
+                );
+            }
+            let p = cp.trim().to_string();
+            state.core.update_config(|cfg| cfg.geo.city_db_path = Some(p));
+        }
+    }
+    if let Some(ref ap) = body.asn_db_path {
+        if !ap.trim().is_empty() {
+            if let Err(e) = state.core.geo.load_asn_db(ap.trim()) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e.to_string() })),
+                );
+            }
+            let p = ap.trim().to_string();
+            state.core.update_config(|cfg| cfg.geo.asn_db_path = Some(p));
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "status": state.core.geo.status() })),
+    )
+}
+
+async fn list_rule_subscriptions_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(json!({ "subscriptions": state.core.get_config().rule_subscriptions }))
+}
+
+async fn upsert_rule_subscription_handler(
+    State(state): State<AdminState>,
+    Json(sub): Json<RuleSubscription>,
+) -> impl IntoResponse {
+    if sub.name.trim().is_empty() || sub.url.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "name and url are required" })),
+        );
+    }
+    let saved = state.core.upsert_rule_subscription(sub);
+    (StatusCode::OK, Json(json!({ "ok": true, "subscription": saved })))
+}
+
+async fn update_rule_subscription_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(mut sub): Json<RuleSubscription>,
+) -> impl IntoResponse {
+    sub.id = id;
+    let saved = state.core.upsert_rule_subscription(sub);
+    (StatusCode::OK, Json(json!({ "ok": true, "subscription": saved })))
+}
+
+async fn delete_rule_subscription_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let deleted = state.core.delete_rule_subscription(&id);
+    Json(json!({ "ok": deleted, "deleted": deleted, "id": id }))
+}
+
+async fn sync_rule_subscription_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.core.sync_rule_subscription(&id).await {
+        Ok(sub) => (StatusCode::OK, Json(json!({ "ok": true, "subscription": sub }))),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
 }
 
 fn parse_custom_rule_payload(mut raw: Value, forced_id: Option<String>) -> Result<CustomRule, String> {
@@ -2377,6 +3684,9 @@ struct PublicServerSettings {
     audit_log_path: Option<String>,
     rules_dir: Option<String>,
     certs_dir: String,
+    ssl_protocols: Vec<String>,
+    ssl_cipher_profile: String,
+    proxy_protocol_enabled: bool,
     admin_no_auth: bool,
 }
 
@@ -2414,6 +3724,9 @@ async fn get_system_settings_handler(
             audit_log_path: cfg.server.audit_log_path,
             rules_dir: cfg.server.rules_dir,
             certs_dir: cfg.server.certs_dir,
+            ssl_protocols: cfg.server.ssl_protocols,
+            ssl_cipher_profile: cfg.server.ssl_cipher_profile,
+            proxy_protocol_enabled: cfg.server.proxy_protocol_enabled,
             admin_no_auth: cfg.server.admin_no_auth,
         },
         listeners: state.core.get_listener_statuses(),
@@ -2464,6 +3777,9 @@ struct ServerSettingsPatch {
     #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
     rules_dir: Option<Option<String>>,
     certs_dir: Option<String>,
+    ssl_protocols: Option<Vec<String>>,
+    ssl_cipher_profile: Option<String>,
+    proxy_protocol_enabled: Option<bool>,
     admin_no_auth: Option<bool>,
 }
 
@@ -2649,6 +3965,24 @@ async fn update_system_settings_handler(
                 if !v.trim().is_empty() {
                     cfg.server.certs_dir = v.trim().to_string();
                 }
+            }
+            if let Some(v) = srv.ssl_protocols {
+                let cleaned: Vec<String> = v
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !cleaned.is_empty() {
+                    cfg.server.ssl_protocols = cleaned;
+                }
+            }
+            if let Some(v) = srv.ssl_cipher_profile {
+                if matches!(v.as_str(), "modern" | "intermediate" | "compatible") {
+                    cfg.server.ssl_cipher_profile = v;
+                }
+            }
+            if let Some(v) = srv.proxy_protocol_enabled {
+                cfg.server.proxy_protocol_enabled = v;
             }
             if let Some(v) = srv.admin_no_auth {
                 cfg.server.admin_no_auth = v;
@@ -2949,6 +4283,86 @@ async fn delete_tamper_baseline_handler(
     Json(json!({ "ok": deleted, "deleted": deleted, "path": q.path }))
 }
 
+#[derive(Deserialize)]
+struct TamperDiffQuery {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    live: bool,
+}
+
+async fn tamper_diff_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Query(q): Query<TamperDiffQuery>,
+) -> impl IntoResponse {
+    let cfg = state.core.get_config();
+    let Some(route) = cfg.routes.into_iter().find(|r| r.id == id || r.name == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Site not found" })),
+        );
+    };
+    let path = normalize_tamper_path(if q.path.trim().is_empty() { "/" } else { q.path.trim() });
+    let Some(baseline) = route
+        .tamper
+        .baselines
+        .iter()
+        .find(|b| normalize_tamper_path(&b.path) == path)
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("No tamper baseline found for `{path}`") })),
+        );
+    };
+
+    let (actual_sha256, actual_body, observed_at) = if q.live {
+        let base_upstream = route
+            .upstreams
+            .first()
+            .cloned()
+            .unwrap_or_else(|| route.upstream.clone());
+        let url = format!("{}{}", base_upstream.trim_end_matches('/'), path);
+        match fetch_url_text(&url, 512 * 1024).await {
+            Ok((_, _, content)) => (
+                sha256_hex(content.as_bytes()),
+                content,
+                chrono::Utc::now().to_rfc3339(),
+            ),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": format!("Failed to fetch live upstream page: {e}") })),
+                );
+            }
+        }
+    } else if let Some(entry) = state.core.tamper_last_observed.get(&(route.id.clone(), path.clone())) {
+        entry.value().clone()
+    } else {
+        (
+            baseline.sha256.clone(),
+            baseline.snapshot_body.clone(),
+            baseline.updated_at.clone(),
+        )
+    };
+
+    let tampered = actual_sha256 != baseline.sha256;
+    let diff = crate::proxy::vip::compute_line_diff(&baseline.snapshot_body, &actual_body, 300);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "site_id": route.id,
+            "path": path,
+            "tampered": tampered,
+            "expected_sha256": baseline.sha256,
+            "actual_sha256": actual_sha256,
+            "observed_at": observed_at,
+            "diff": diff,
+        })),
+    )
+}
+
 async fn get_sso_handler(State(state): State<AdminState>) -> impl IntoResponse {
     let mut sso = state.core.get_config().sso;
     for u in &mut sso.users {
@@ -3221,7 +4635,545 @@ async fn update_console_security_handler(
     Json(json!({ "ok": true, "console_security": sec }))
 }
 
-async fn fetch_url_text(raw_url: &str, max_bytes: usize) -> Result<(u16, String, String)> {
+// ---------------------------------------------------------------------------
+// 11. Multi-User RBAC, TOTP 2FA, Cluster Auto Sync, AI, MCP & Bypass Open API
+// ---------------------------------------------------------------------------
+
+fn redact_user(u: crate::storage::ConsoleUserRecord) -> Value {
+    json!({
+        "id": u.id,
+        "username": u.username,
+        "role": u.role,
+        "enabled": u.enabled,
+        "totp_enabled": u.totp_enabled,
+        "must_change_password": u.must_change_password,
+        "created_at": u.created_at,
+        "last_login_at": u.last_login_at,
+    })
+}
+
+async fn list_console_users_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    let users: Vec<Value> = state
+        .core
+        .storage
+        .list_users()
+        .into_iter()
+        .map(redact_user)
+        .collect();
+    Json(json!({ "users": users, "roles": crate::admin::rbac::VALID_ROLES }))
+}
+
+#[derive(Deserialize)]
+struct CreateUserRequest {
+    username: String,
+    password: String,
+    #[serde(default = "default_op_role")]
+    role: String,
+    #[serde(default = "default_true_b")]
+    enabled: bool,
+}
+
+fn default_op_role() -> String {
+    "operator".to_string()
+}
+
+fn default_true_b() -> bool {
+    true
+}
+
+async fn create_console_user_handler(
+    State(state): State<AdminState>,
+    Json(body): Json<CreateUserRequest>,
+) -> impl IntoResponse {
+    let uname = body.username.trim().to_string();
+    if uname.len() < 2 || body.password.len() < 6 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Username (>=2 chars) and password (>=6 chars) required" })),
+        );
+    }
+    if state.core.storage.get_user_by_username(&uname).is_some() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": format!("User `{uname}` already exists") })),
+        );
+    }
+    let rec = crate::storage::ConsoleUserRecord {
+        id: format!("user-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+        username: uname,
+        password_hash: hash_password(&body.password),
+        role: normalize_role(&body.role),
+        enabled: body.enabled,
+        totp_secret: None,
+        totp_enabled: false,
+        must_change_password: false,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        last_login_at: None,
+    };
+    match state.core.storage.upsert_user(&rec) {
+        Ok(()) => (
+            StatusCode::CREATED,
+            Json(json!({ "ok": true, "user": redact_user(rec) })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateUserRequest {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    totp_enabled: Option<bool>,
+}
+
+async fn update_console_user_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateUserRequest>,
+) -> impl IntoResponse {
+    let Some(mut user) = state.core.storage.get_user_by_id(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "User not found" })),
+        );
+    };
+    if let Some(r) = body.role {
+        if user.username != "admin" {
+            user.role = normalize_role(&r);
+        }
+    }
+    if let Some(en) = body.enabled {
+        if user.username != "admin" {
+            user.enabled = en;
+        }
+    }
+    if let Some(pw) = body.password {
+        if !pw.is_empty() {
+            if pw.len() < 6 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "Password must be at least 6 characters" })),
+                );
+            }
+            user.password_hash = hash_password(&pw);
+            if user.username == "admin" {
+                let _ = state.core.set_admin_password(&pw);
+            }
+        }
+    }
+    if let Some(te) = body.totp_enabled {
+        if !te {
+            user.totp_enabled = false;
+            user.totp_secret = None;
+        }
+    }
+    match state.core.storage.upsert_user(&user) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "user": redact_user(user) })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn delete_console_user_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(u) = state.core.storage.get_user_by_id(&id) {
+        if u.username == "admin" {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "Built-in super_admin `admin` cannot be deleted" })),
+            );
+        }
+    }
+    let deleted = state.core.storage.delete_user(&id).unwrap_or(false);
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": deleted, "deleted": deleted, "id": id })),
+    )
+}
+
+async fn setup_user_totp_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let Some(mut user) = state.core.storage.get_user_by_id(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "User not found" })),
+        );
+    };
+    let secret = generate_totp_secret_base32();
+    let issuer = state.core.get_config().console_security.brand_name;
+    let uri = build_otpauth_uri(&issuer, &user.username, &secret);
+    user.totp_secret = Some(secret.clone());
+    user.totp_enabled = false;
+    let _ = state.core.storage.upsert_user(&user);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "secret": secret,
+            "otpauth_uri": uri,
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct VerifyTotpRequest {
+    code: String,
+}
+
+async fn verify_user_totp_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(body): Json<VerifyTotpRequest>,
+) -> impl IntoResponse {
+    let Some(mut user) = state.core.storage.get_user_by_id(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "User not found" })),
+        );
+    };
+    let Some(ref secret) = user.totp_secret else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Run TOTP setup first" })),
+        );
+    };
+    if !verify_totp_code(secret, &body.code) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Invalid 6-digit TOTP code" })),
+        );
+    }
+    user.totp_enabled = true;
+    let _ = state.core.storage.upsert_user(&user);
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "totp_enabled": true, "user": redact_user(user) })),
+    )
+}
+
+// --- Cluster Auto Sync Endpoints ---
+
+async fn get_cluster_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    let cl = state.core.get_config().cluster;
+    let slaves = state.core.cluster.list_slaves();
+    Json(json!({
+        "config": cl,
+        "slaves": slaves,
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn update_cluster_handler(
+    State(state): State<AdminState>,
+    Json(mut cl): Json<ClusterConfig>,
+) -> impl IntoResponse {
+    if !matches!(cl.role.as_str(), "standalone" | "master" | "slave") {
+        cl.role = "standalone".to_string();
+    }
+    cl.sync_interval_secs = cl.sync_interval_secs.clamp(5, 3600);
+    if cl.role == "master" && cl.pairing_token.trim().is_empty() {
+        cl.pairing_token = format!("nwcl_{}{}", uuid::Uuid::new_v4().simple(), &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    }
+    state.core.update_config(|cfg| {
+        if cl.node_id.trim().is_empty() {
+            cl.node_id = cfg.cluster.node_id.clone();
+        }
+        cfg.cluster = cl.clone();
+    });
+    Json(json!({ "ok": true, "config": state.core.get_config().cluster }))
+}
+
+async fn regenerate_cluster_token_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    let tok = format!(
+        "nwcl_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    state.core.update_config(|cfg| {
+        cfg.cluster.pairing_token = tok.clone();
+    });
+    Json(json!({ "ok": true, "pairing_token": tok }))
+}
+
+fn check_cluster_token(headers: &HeaderMap, expected: &str) -> bool {
+    if expected.trim().is_empty() {
+        return false;
+    }
+    let Some(got) = headers
+        .get("x-nanowaf-cluster-token")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    constant_time_eq(got.trim().as_bytes(), expected.trim().as_bytes())
+}
+
+async fn cluster_snapshot_handler(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Response {
+    let cl = state.core.get_config().cluster;
+    if !cl.role.eq_ignore_ascii_case("master") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Node is not in master role" })),
+        )
+            .into_response();
+    }
+    if !check_cluster_token(&headers, &cl.pairing_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Invalid cluster pairing token" })),
+        )
+            .into_response();
+    }
+    match crate::cluster::build_signed_snapshot(&state.core, &cl.pairing_token) {
+        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SlaveHeartbeatRequest {
+    node_id: String,
+    #[serde(default)]
+    node_name: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default = "default_true_b")]
+    last_sync_ok: bool,
+    #[serde(default)]
+    last_sync_error: Option<String>,
+    #[serde(default)]
+    snapshot_hash: String,
+}
+
+async fn cluster_heartbeat_handler(
+    State(state): State<AdminState>,
+    ClientPeerIp(peer_ip): ClientPeerIp,
+    headers: HeaderMap,
+    Json(body): Json<SlaveHeartbeatRequest>,
+) -> impl IntoResponse {
+    let cl = state.core.get_config().cluster;
+    if !cl.role.eq_ignore_ascii_case("master") || !check_cluster_token(&headers, &cl.pairing_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Unauthorized cluster heartbeat" })),
+        );
+    }
+    state.core.cluster.record_heartbeat(crate::cluster::SlaveNodeStatus {
+        node_id: body.node_id,
+        node_name: body.node_name,
+        version: body.version,
+        remote_ip: peer_ip,
+        last_seen_at: chrono::Utc::now().to_rfc3339(),
+        last_sync_ok: body.last_sync_ok,
+        last_sync_error: body.last_sync_error,
+        snapshot_hash: body.snapshot_hash,
+    });
+    (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+async fn cluster_sync_now_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    match crate::cluster::pull_once_from_master(&state.core).await {
+        Ok(applied) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "applied": applied, "config": state.core.get_config().cluster })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn delete_cluster_slave_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let deleted = state.core.cluster.remove_slave(&id);
+    Json(json!({ "ok": deleted, "deleted": deleted, "id": id }))
+}
+
+// --- AI Log Analyzer, Built-in MCP Endpoint & Open Bypass Detection API ---
+
+async fn get_ai_config_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    let mut ai = state.core.get_config().ai;
+    if !ai.api_key.is_empty() {
+        ai.api_key = "••••••••".to_string();
+    }
+    Json(ai)
+}
+
+async fn update_ai_config_handler(
+    State(state): State<AdminState>,
+    Json(mut ai): Json<AiConfig>,
+) -> impl IntoResponse {
+    state.core.update_config(|cfg| {
+        if ai.api_key == "••••••••" || ai.api_key.trim().is_empty() {
+            ai.api_key = cfg.ai.api_key.clone();
+        }
+        cfg.ai = ai.clone();
+    });
+    if !ai.api_key.is_empty() {
+        ai.api_key = "••••••••".to_string();
+    }
+    Json(json!({ "ok": true, "ai": ai }))
+}
+
+async fn event_ai_analyze_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let found = state
+        .core
+        .telemetry
+        .get_event(&id)
+        .or_else(|| state.core.storage.get_security_event(&id));
+    let Some(ev) = found else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Event not found" })),
+        );
+    };
+    let ai_cfg = state.core.get_config().ai;
+    let analysis = crate::mcp::analyze_security_event(&ai_cfg, &ev).await;
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "request_id": ev.request_id, "analysis": analysis })),
+    )
+}
+
+async fn mcp_http_handler(
+    State(state): State<AdminState>,
+    Json(req): Json<Value>,
+) -> impl IntoResponse {
+    if !state.core.get_config().ai.mcp_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "jsonrpc": "2.0", "id": req.get("id").cloned().unwrap_or(Value::Null), "error": { "code": -32000, "message": "MCP endpoint is disabled" } })),
+        );
+    }
+    let resp = crate::mcp::handle_mcp_jsonrpc(&state.core, &req);
+    (StatusCode::OK, Json(resp))
+}
+
+#[derive(Deserialize)]
+struct OpenDetectRequest {
+    #[serde(default = "default_open_method")]
+    method: String,
+    #[serde(default = "default_open_path")]
+    path: String,
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    host: String,
+    #[serde(default = "default_open_ip")]
+    client_ip: String,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    ja4: Option<String>,
+    #[serde(default)]
+    site: Option<String>,
+}
+
+fn default_open_method() -> String {
+    "GET".to_string()
+}
+
+fn default_open_path() -> String {
+    "/".to_string()
+}
+
+fn default_open_ip() -> String {
+    "127.0.0.1".to_string()
+}
+
+async fn open_detect_handler(
+    State(state): State<AdminState>,
+    Json(body): Json<OpenDetectRequest>,
+) -> impl IntoResponse {
+    let mut header_map = HashMap::new();
+    let mut headers_vec = Vec::new();
+    for (k, v) in body.headers {
+        header_map.insert(k.to_ascii_lowercase(), v.clone());
+        headers_vec.push((k, v));
+    }
+    if !body.host.trim().is_empty() && !header_map.contains_key("host") {
+        header_map.insert("host".into(), body.host.clone());
+        headers_vec.push(("host".into(), body.host.clone()));
+    }
+    let raw_uri = if body.query.is_empty() {
+        body.path.clone()
+    } else {
+        format!("{}?{}", body.path, body.query)
+    };
+    let ctx = RequestContext {
+        request_id: format!("ext-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+        client_ip: body.client_ip,
+        method: body.method,
+        raw_uri,
+        path: body.path,
+        query: body.query,
+        version: "HTTP/1.1".into(),
+        headers: headers_vec,
+        header_map,
+        body: body.body.into_bytes(),
+        route_name: body.site.unwrap_or_else(|| "external-gateway".to_string()),
+        upstream: String::new(),
+        ja4: body.ja4,
+    };
+    let decision = state.core.inspect_request(&ctx);
+    let allow = matches!(
+        decision.action,
+        crate::types::Action::Allow | crate::types::Action::Monitor
+    );
+    Json(json!({
+        "allow": allow,
+        "action": decision.action,
+        "status_code": decision.status_code,
+        "score": decision.total_score,
+        "reason": decision.reason,
+        "request_id": decision.request_id,
+        "latency_us": decision.latency_us,
+        "findings": decision.findings,
+    }))
+}
+
+async fn open_health_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(json!({
+        "ok": true,
+        "engine": "NanoWAF",
+        "version": env!("CARGO_PKG_VERSION"),
+        "mode": state.core.get_config().server.mode,
+    }))
+}
+
+pub(crate) async fn fetch_url_text(raw_url: &str, max_bytes: usize) -> Result<(u16, String, String)> {
     use http_body_util::{BodyExt, Full};
     use hyper::body::Bytes;
     use hyper::Request as HyperReq;
@@ -4087,6 +6039,11 @@ mod tests {
             ja4: None,
             nanoscore: None,
             nanoscore_top: Vec::new(),
+            country: None,
+            province: None,
+            city: None,
+            asn: None,
+            asn_org: None,
         };
 
         // Two attacks from same IP + site separated by 125 seconds
@@ -4359,6 +6316,7 @@ mod tests {
                 snapshot_body: safe_html.into(),
                 updated_at: "2026-01-01T00:00:00Z".into(),
             }],
+            ..Default::default()
         };
         assert!(matches!(
             check_response_tamper(&tamper_cfg, "/", 200, safe_html.as_bytes()),

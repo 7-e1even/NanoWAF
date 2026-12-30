@@ -18,6 +18,7 @@ import {
 } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
 import {
   Table,
   TableBody,
@@ -357,6 +358,24 @@ export function VipConsolePanels() {
                 className='max-w-2xl font-mono text-xs'
               />
             </div>
+
+            <label className='flex max-w-md items-center justify-between rounded-lg border px-3.5 py-2.5 text-xs'>
+              <div>
+                <div className='font-medium'>
+                  {t('Require SVG CAPTCHA on Login', '登录页启用图形验证码')}
+                </div>
+                <div className='text-muted-foreground'>
+                  {t(
+                    'Display a 4-character SVG verification challenge on the console sign-in page',
+                    '在管理控制台登录页展示 4 位 SVG 图形验证码，进一步防御撞库爆破'
+                  )}
+                </div>
+              </div>
+              <Switch
+                checked={Boolean(sec.login_captcha_enabled)}
+                onCheckedChange={(v) => setSec({ ...sec, login_captcha_enabled: v })}
+              />
+            </label>
           </CardContent>
           <CardFooter className='justify-end border-t pt-4'>
             <Button type='submit' size='sm' disabled={savingSec}>

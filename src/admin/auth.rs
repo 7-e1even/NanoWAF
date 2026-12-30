@@ -1,6 +1,7 @@
 //! Admin Console authentication: HMAC-SHA256 signed HttpOnly session cookies,
 //! per-IP login brute-force throttling, and Axum auth enforcement middleware.
 
+use crate::admin::rbac::{role_allows, LoginCaptchaStore};
 use crate::config::{bytes_to_hex, constant_time_eq};
 use crate::normalize::ip_matches_any_cidr;
 use crate::pipeline::NanoWafCore;
@@ -31,6 +32,7 @@ const MAX_TRACKED_LOGIN_IPS: usize = 10_000;
 pub struct AdminState {
     pub core: Arc<NanoWafCore>,
     pub auth: Arc<AdminAuthManager>,
+    pub captcha: Arc<LoginCaptchaStore>,
 }
 
 impl AdminState {
@@ -38,8 +40,15 @@ impl AdminState {
         Self {
             core,
             auth: Arc::new(AdminAuthManager::new()),
+            captcha: Arc::new(LoginCaptchaStore::new()),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionIdentity {
+    pub username: String,
+    pub role: String,
 }
 
 struct LoginAttemptState {
@@ -89,44 +98,71 @@ impl AdminAuthManager {
     }
 
     pub fn issue_session_token(&self, username: &str) -> String {
-        self.issue_session_token_with_ttl(username, ADMIN_SESSION_TTL_SECS)
+        self.issue_session_token_with_role(username, "super_admin", ADMIN_SESSION_TTL_SECS)
     }
 
     pub fn issue_session_token_with_ttl(&self, username: &str, ttl_secs: u64) -> String {
+        self.issue_session_token_with_role(username, "super_admin", ttl_secs)
+    }
+
+    pub fn issue_session_token_with_role(
+        &self,
+        username: &str,
+        role: &str,
+        ttl_secs: u64,
+    ) -> String {
         let now = now_unix_secs();
         let exp = now + ttl_secs.max(300);
         let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let payload = format!("{username}|{now}|{exp}|{}", &nonce[..16]);
+        let payload = format!("{username}|{role}|{now}|{exp}|{}", &nonce[..16]);
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.as_bytes());
         let mac = self.hmac_sha256_hex(&format!("admin_session:{payload}"));
         format!("{encoded}.{mac}")
     }
 
-    pub fn verify_session_token(&self, token: &str) -> bool {
-        let Some((encoded, mac)) = token.split_once('.') else {
-            return false;
-        };
-        let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded) else {
-            return false;
-        };
-        let Ok(payload) = String::from_utf8(bytes) else {
-            return false;
-        };
+    pub fn verify_session_identity(&self, token: &str) -> Option<SessionIdentity> {
+        let (encoded, mac) = token.split_once('.')?;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(encoded)
+            .ok()?;
+        let payload = String::from_utf8(bytes).ok()?;
         let expected_mac = self.hmac_sha256_hex(&format!("admin_session:{payload}"));
         if !constant_time_eq(mac.as_bytes(), expected_mac.as_bytes()) {
-            return false;
+            return None;
         }
         let parts: Vec<&str> = payload.split('|').collect();
-        if parts.len() != 4 || parts[0] != "admin" {
-            return false;
+        match parts.len() {
+            // Legacy 4-part format: username|iat|exp|nonce
+            4 => {
+                let exp = parts[2].parse::<u64>().ok()?;
+                if now_unix_secs() > exp || parts[0].is_empty() {
+                    return None;
+                }
+                Some(SessionIdentity {
+                    username: parts[0].to_string(),
+                    role: "super_admin".to_string(),
+                })
+            }
+            // RBAC 5-part format: username|role|iat|exp|nonce
+            5 => {
+                let exp = parts[3].parse::<u64>().ok()?;
+                if now_unix_secs() > exp || parts[0].is_empty() {
+                    return None;
+                }
+                Some(SessionIdentity {
+                    username: parts[0].to_string(),
+                    role: parts[1].to_string(),
+                })
+            }
+            _ => None,
         }
-        let Ok(exp) = parts[2].parse::<u64>() else {
-            return false;
-        };
-        now_unix_secs() <= exp
     }
 
-    pub fn has_valid_session(&self, headers: &HeaderMap) -> bool {
+    pub fn verify_session_token(&self, token: &str) -> bool {
+        self.verify_session_identity(token).is_some()
+    }
+
+    pub fn resolve_session_identity(&self, headers: &HeaderMap) -> Option<SessionIdentity> {
         for value in headers.get_all(COOKIE) {
             let Ok(cookie_str) = value.to_str() else {
                 continue;
@@ -134,22 +170,37 @@ impl AdminAuthManager {
             for pair in cookie_str.split(';') {
                 let p = pair.trim();
                 if let Some((k, v)) = p.split_once('=') {
-                    if k.trim() == ADMIN_COOKIE_NAME && self.verify_session_token(v.trim()) {
-                        return true;
+                    if k.trim() == ADMIN_COOKIE_NAME {
+                        if let Some(id) = self.verify_session_identity(v.trim()) {
+                            return Some(id);
+                        }
                     }
                 }
             }
         }
-        false
+        None
+    }
+
+    pub fn has_valid_session(&self, headers: &HeaderMap) -> bool {
+        self.resolve_session_identity(headers).is_some()
     }
 
     pub fn build_set_cookie_header(&self, username: &str) -> HeaderValue {
-        self.build_set_cookie_header_with_ttl(username, ADMIN_SESSION_TTL_SECS)
+        self.build_set_cookie_header_with_role(username, "super_admin", ADMIN_SESSION_TTL_SECS)
     }
 
     pub fn build_set_cookie_header_with_ttl(&self, username: &str, ttl_secs: u64) -> HeaderValue {
+        self.build_set_cookie_header_with_role(username, "super_admin", ttl_secs)
+    }
+
+    pub fn build_set_cookie_header_with_role(
+        &self,
+        username: &str,
+        role: &str,
+        ttl_secs: u64,
+    ) -> HeaderValue {
         let ttl = ttl_secs.max(300);
-        let token = self.issue_session_token_with_ttl(username, ttl);
+        let token = self.issue_session_token_with_role(username, role, ttl);
         let raw = format!(
             "{ADMIN_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl}"
         );
@@ -266,7 +317,21 @@ pub fn is_auth_disabled(core: &NanoWafCore) -> bool {
 }
 
 fn is_public_path(path: &str) -> bool {
-    if path == "/api/auth/me" || path == "/api/auth/login" || path == "/api/auth/logout" {
+    if path == "/api/auth/me"
+        || path == "/api/auth/login"
+        || path == "/api/auth/logout"
+        || path == "/api/auth/captcha"
+        || path == "/api/auth/sso/providers"
+        || path == "/api/auth/oidc/start"
+        || path == "/api/auth/oidc/callback"
+        || path == "/api/auth/cas/start"
+        || path == "/api/auth/cas/callback"
+        || path == "/api/open/health"
+    {
+        return true;
+    }
+    // Cluster slave-to-master endpoints authenticate using `X-NanoWAF-Cluster-Token` in their handlers
+    if path == "/api/cluster/snapshot" || path == "/api/cluster/heartbeat" {
         return true;
     }
     // Any API path (including malformed leading double-slash or traversal attempts) requires auth
@@ -345,14 +410,71 @@ pub async fn require_auth_middleware(
         }
     }
 
-    if is_public_path(path)
-        || is_auth_disabled(&state.core)
-        || state.auth.has_valid_session(req.headers())
-        || extract_api_token(req.headers())
-            .map(|tok| state.core.verify_api_token(tok))
-            .unwrap_or(false)
-    {
-        return next.run(req).await;
+    let method_str = req.method().to_string();
+    let path_owned = path.to_string();
+    let peer_ip = extract_peer_ip_from_req(&req);
+    let is_mutating_api = path_owned.starts_with("/api/")
+        && matches!(method_str.as_str(), "POST" | "PUT" | "DELETE" | "PATCH");
+
+    let resolved_session = state.auth.resolve_session_identity(req.headers());
+    let has_api_tok = extract_api_token(req.headers())
+        .map(|tok| state.core.verify_api_token(tok))
+        .unwrap_or(false);
+
+    if is_public_path(path) || is_auth_disabled(&state.core) || resolved_session.is_some() || has_api_tok {
+        let (actor, actor_role) = if let Some(ref s) = resolved_session {
+            // Enforce RBAC permission matrix on authenticated console users
+            if path_owned.starts_with("/api/")
+                && !is_public_path(path)
+                && !role_allows(&s.role, &method_str, &path_owned)
+            {
+                state.core.record_audit_log(
+                    &s.username,
+                    &s.role,
+                    &peer_ip,
+                    &method_str,
+                    &path_owned,
+                    format!("RBAC denied {method_str} {path_owned}"),
+                    "forbidden(403)",
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("Role `{}` does not have permission for {} {}", s.role, method_str, path_owned)
+                    })),
+                )
+                    .into_response();
+            }
+            (s.username.clone(), s.role.clone())
+        } else if has_api_tok {
+            ("api-token".to_string(), "admin".to_string())
+        } else {
+            ("admin".to_string(), "super_admin".to_string())
+        };
+
+        let resp = next.run(req).await;
+        if is_mutating_api
+            && path_owned != "/api/simulate"
+            && path_owned != "/api/open/detect"
+            && path_owned != "/api/cluster/heartbeat"
+        {
+            let status_s = if resp.status().is_success() {
+                format!("ok({})", resp.status().as_u16())
+            } else {
+                format!("err({})", resp.status().as_u16())
+            };
+            state.core.record_audit_log(
+                &actor,
+                &actor_role,
+                &peer_ip,
+                &method_str,
+                &path_owned,
+                format!("{method_str} {path_owned}"),
+                &status_s,
+            );
+        }
+        return resp;
     }
 
     (

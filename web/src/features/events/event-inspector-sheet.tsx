@@ -5,10 +5,13 @@ import {
   Ban,
   ChevronDown,
   Fingerprint,
+  Globe2,
+  Play,
   ShieldCheck,
+  Sparkles,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import type { SecurityEvent } from '@/types/api'
+import type { AiEventAnalysis, InspectionDecision, SecurityEvent } from '@/types/api'
 import { api } from '@/lib/api'
 import {
   buildCurlFromEvent,
@@ -58,6 +61,15 @@ export function EventInspectorSheet({
   const { t } = useI18n()
   const [blockingIp, setBlockingIp] = useState(false)
   const [whitelisting, setWhitelisting] = useState(false)
+  const [replaying, setReplaying] = useState(false)
+  const [replayRes, setReplayRes] = useState<InspectionDecision | null>(null)
+  const [analyzing, setAnalyzing] = useState(false)
+  const [aiAnalysis, setAiAnalysis] = useState<AiEventAnalysis | null>(null)
+
+  useEffect(() => {
+    setReplayRes(null)
+    setAiAnalysis(null)
+  }, [event?.request_id])
 
   const hasPrev = currentIndex > 0
   const hasNext = currentIndex >= 0 && currentIndex < totalCount - 1
@@ -143,6 +155,36 @@ export function EventInspectorSheet({
       )
     } finally {
       setWhitelisting(false)
+    }
+  }
+
+  const handleReplay = async () => {
+    setReplaying(true)
+    try {
+      const res = await api.replayEvent(event.request_id)
+      setReplayRes(res.replay)
+      toast.success(
+        t(
+          `Replayed: ${res.replay.action.toUpperCase()} (score ${res.replay.total_score})`,
+          `重放结果：${res.replay.action.toUpperCase()}（风险分 ${res.replay.total_score}）`
+        )
+      )
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('Replay failed', '重放失败'))
+    } finally {
+      setReplaying(false)
+    }
+  }
+
+  const handleAiAnalyze = async () => {
+    setAnalyzing(true)
+    try {
+      const res = await api.aiAnalyzeEvent(event.request_id)
+      setAiAnalysis(res.analysis)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('AI analysis failed', 'AI 分析失败'))
+    } finally {
+      setAnalyzing(false)
     }
   }
 
@@ -252,6 +294,20 @@ export function EventInspectorSheet({
                 </div>
               </div>
             </div>
+            {(event.country || event.asn) && (
+              <div className='flex flex-wrap items-center gap-2 border-t px-3.5 py-2 text-xs'>
+                <Globe2 className='size-3.5 text-muted-foreground' />
+                <span className='text-muted-foreground'>{t('GeoIP / ASN', '归属地 / ASN')}</span>
+                <span className='font-medium'>
+                  {[event.country, event.province, event.city].filter(Boolean).join(' · ') || '-'}
+                </span>
+                {event.asn && (
+                  <Badge variant='outline' className='font-mono text-[11px]'>
+                    AS{event.asn} {event.asn_org || ''}
+                  </Badge>
+                )}
+              </div>
+            )}
             {event.ja4 && (
               <div className='flex items-center gap-2 border-t px-3.5 py-2 text-xs'>
                 <Fingerprint className='size-3.5 text-muted-foreground' />
@@ -380,6 +436,54 @@ export function EventInspectorSheet({
             )}
           </div>
 
+          {/* Replay Result & AI Analysis Panels */}
+          {replayRes && (
+            <div className='space-y-1.5 rounded-lg border border-blue-500/35 bg-blue-500/5 p-3.5 text-xs'>
+              <div className='flex items-center justify-between'>
+                <span className='font-semibold'>
+                  {t('Live Request Replay Result', '实时请求重放验证结果')}
+                </span>
+                <div className='flex items-center gap-2'>
+                  <ActionBadge action={replayRes.action} />
+                  <span className='font-mono'>{replayRes.total_score} pts</span>
+                </div>
+              </div>
+              <div className='text-muted-foreground'>
+                {t('Reason', '原因')}: <span className='font-mono'>{replayRes.reason}</span> · HTTP{' '}
+                {replayRes.status_code} ({formatLatencyUs(replayRes.latency_us)})
+              </div>
+            </div>
+          )}
+
+          {aiAnalysis && (
+            <div className='space-y-2 rounded-lg border border-primary/35 bg-primary/5 p-3.5 text-xs'>
+              <div className='flex items-center justify-between'>
+                <span className='flex items-center gap-1.5 font-semibold'>
+                  <Sparkles className='size-3.5 text-primary' />
+                  {t('AI Security Assessment', 'AI 智能安全研判')}
+                </span>
+                <Badge variant='outline' className='font-mono text-[11px]'>
+                  {aiAnalysis.risk_level.toUpperCase()} · {aiAnalysis.provider}
+                </Badge>
+              </div>
+              <p className='leading-relaxed'>{aiAnalysis.summary}</p>
+              <div className='text-muted-foreground'>
+                <strong>{t('Vector', '攻击向量')}:</strong> {aiAnalysis.attack_vector}
+              </div>
+              <div className='text-muted-foreground'>
+                <strong>{t('False Positive Check', '误报研判')}:</strong>{' '}
+                {aiAnalysis.false_positive_assessment}
+              </div>
+              {aiAnalysis.recommended_actions.length > 0 && (
+                <ul className='list-disc space-y-1 ps-4 text-muted-foreground'>
+                  {aiAnalysis.recommended_actions.map((act, i) => (
+                    <li key={i}>{act}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
           {/* Raw HTTP Request */}
           <div className='space-y-2'>
             <div className='flex items-center justify-between'>
@@ -406,6 +510,14 @@ export function EventInspectorSheet({
               label='Copy as cURL'
               toastMessage={t('cURL command copied', '已复制 cURL 命令')}
             />
+            <Button variant='outline' size='sm' disabled={replaying} onClick={handleReplay}>
+              <Play className='size-3.5' />
+              {replaying ? t('Replaying...', '重放中...') : t('Replay', '请求重放')}
+            </Button>
+            <Button variant='outline' size='sm' disabled={analyzing} onClick={handleAiAnalyze}>
+              <Sparkles className='size-3.5' />
+              {analyzing ? t('Analyzing...', '研判中...') : t('AI Analyze', 'AI 研判')}
+            </Button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button variant='outline' size='sm' disabled={whitelisting}>

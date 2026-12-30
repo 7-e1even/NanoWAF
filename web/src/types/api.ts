@@ -21,7 +21,13 @@ export interface AuthMeResponse {
   authenticated: boolean;
   auth_disabled: boolean;
   username: string;
+  role?: string;
   brand_name?: string;
+  login_subtitle?: string;
+  accent_color?: string;
+  login_captcha_enabled?: boolean;
+  oidc_enabled?: boolean;
+  cas_enabled?: boolean;
   version: string;
 }
 
@@ -136,6 +142,7 @@ export interface DashboardResponse {
 
 export interface SiteCaptchaConfig {
   enabled: boolean;
+  mode?: 'pow' | 'slide' | 'strict' | string;
   difficulty: number;
   ttl_secs: number;
   paths: string[];
@@ -164,6 +171,8 @@ export interface SiteDynamicConfig {
   protect_js: boolean;
   strength?: DynamicStrength;
   anti_debug?: boolean;
+  watermark_enabled?: boolean;
+  watermark_text?: string;
   paths: string[];
   exclude_paths?: string[];
   max_body_bytes?: number;
@@ -196,6 +205,7 @@ export interface SiteTamperConfig {
   enabled: boolean;
   auto_restore: boolean;
   alert_only: boolean;
+  check_interval_secs?: number;
   paths: string[];
   baselines: TamperBaseline[];
 }
@@ -225,17 +235,105 @@ export interface ListenerStatus {
   error?: string | null;
 }
 
+export type SiteType = 'reverse_proxy' | 'static' | 'redirect';
+export type LoadBalanceStrategy = 'round_robin' | 'active_standby' | 'ip_hash' | 'least_conn';
+
+export interface UpstreamTarget {
+  url: string;
+  weight: number;
+  backup: boolean;
+  enabled: boolean;
+}
+
+export interface HealthCheckConfig {
+  enabled: boolean;
+  path: string;
+  interval_secs: number;
+  timeout_secs: number;
+  rise: number;
+  fall: number;
+  expected_statuses: number[];
+}
+
+export interface UpstreamHealthStatus {
+  site_id: string;
+  site_name: string;
+  url: string;
+  weight: number;
+  backup: boolean;
+  enabled: boolean;
+  healthy: boolean;
+  active_conns: number;
+  last_status?: number | null;
+  last_latency_ms?: number | null;
+  last_error?: string | null;
+  last_checked_at?: string | null;
+}
+
+export interface SiteGroup {
+  id: string;
+  name: string;
+  comment: string;
+  sort_order: number;
+}
+
+export interface StreamRouteConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  listen_port: number;
+  upstreams: string[];
+  lb_strategy: LoadBalanceStrategy;
+  proxy_protocol: boolean;
+  connect_timeout_secs: number;
+  comment: string;
+}
+
+export interface StreamListenerStatus {
+  id: string;
+  name: string;
+  listen_addr: string;
+  port: number;
+  active: boolean;
+  active_conns: number;
+  error?: string | null;
+}
+
 export interface RouteConfig {
   id: string;
   name: string;
   enabled: boolean;
   comment: string;
+  site_type?: SiteType;
+  group_id?: string | null;
   hosts: string[];
   listen_ports?: number[];
   path_prefix: string;
   upstream: string;
   upstreams: string[];
+  upstream_targets?: UpstreamTarget[];
+  lb_strategy?: LoadBalanceStrategy;
+  health_check?: HealthCheckConfig;
+  dynamic_resolve?: boolean;
+  static_root?: string;
+  index_files?: string[];
+  spa_fallback?: boolean;
+  redirect_url?: string;
+  redirect_code?: number;
   preserve_host: boolean;
+  force_https?: boolean;
+  https_port?: number | null;
+  hsts_enabled?: boolean;
+  hsts_max_age?: number;
+  hsts_include_subdomains?: boolean;
+  http2_enabled?: boolean;
+  upstream_http2?: boolean;
+  websocket_enabled?: boolean;
+  gzip_enabled?: boolean;
+  brotli_enabled?: boolean;
+  compress_min_bytes?: number;
+  proxy_protocol?: boolean;
+  ssl_protocols?: string[];
   mode: GuardMode | null;
   cert_id: string | null;
   deceive_enabled: boolean;
@@ -256,6 +354,19 @@ export interface SitesListResponse {
   sites: RouteConfig[];
   site_stats: Record<string, SiteTrafficCounter>;
   listeners?: ListenerStatus[];
+  site_groups?: SiteGroup[];
+  upstream_health?: UpstreamHealthStatus[];
+}
+
+export interface DnsProviderConfig {
+  id: string;
+  name: string;
+  provider: 'cloudflare' | 'aliyun' | 'dnspod' | string;
+  api_token: string;
+  access_key_id: string;
+  access_key_secret: string;
+  comment: string;
+  created_at: string;
 }
 
 export interface SslCertConfig {
@@ -265,12 +376,23 @@ export interface SslCertConfig {
   cert_path: string;
   key_path: string;
   self_signed: boolean;
+  source?: 'upload' | 'self_signed' | 'acme' | string;
+  key_algorithm?: string;
+  issuer?: string;
+  fingerprint_sha256?: string;
+  acme_directory?: string | null;
+  acme_email?: string | null;
+  challenge_type?: string | null;
+  dns_provider_id?: string | null;
+  auto_renew?: boolean;
+  last_renew_error?: string | null;
   created_at: string;
   expires_at: string | null;
 }
 
 export interface CertsListResponse {
   certs: SslCertConfig[];
+  related_sites?: Record<string, string[]>;
   tls_active: boolean;
 }
 
@@ -312,6 +434,11 @@ export interface SecurityEvent {
   ja4?: string | null;
   nanoscore?: number | null;
   nanoscore_top: [string, number][];
+  country?: string | null;
+  province?: string | null;
+  city?: string | null;
+  asn?: number | null;
+  asn_org?: string | null;
 }
 
 export interface PagedEventsResponse {
@@ -388,13 +515,18 @@ export interface PolicyModulesConfig {
   sqli: ModuleMode;
   xss: ModuleMode;
   rce: ModuleMode;
+  code_injection?: ModuleMode;
   path_traversal: ModuleMode;
+  file_include?: ModuleMode;
+  file_upload?: ModuleMode;
   ssti: ModuleMode;
   ssrf: ModuleMode;
   xxe: ModuleMode;
   deserialization: ModuleMode;
+  dotnet_deser?: ModuleMode;
   graphql: ModuleMode;
   protocol: ModuleMode;
+  csrf?: ModuleMode;
   response_dlp: ModuleMode;
   anti_ai_scanner: ModuleMode;
 }
@@ -410,6 +542,9 @@ export interface CustomRule {
   id: string;
   name: string;
   enabled: boolean;
+  priority?: number;
+  author?: string;
+  phase?: 'request' | 'response' | string;
   target: string;
   header_name?: string | null;
   match_type: string;
@@ -419,6 +554,8 @@ export interface CustomRule {
   action: string;
   score: number;
   comment: string;
+  hits_today?: number;
+  hits_total?: number;
 }
 
 export interface IpListEntry {
@@ -436,6 +573,14 @@ export interface CcRule {
   enabled: boolean;
   site_id: string | null;
   path_prefix: string;
+  rule_type?: 'rate' | 'error_rate' | string;
+  error_status_codes?: number[];
+  count_by?: 'ip' | 'session_cookie' | 'session_header' | 'session_query' | string;
+  session_key?: string;
+  block_scope?: 'site' | 'matched_url' | string;
+  user_agent_contains?: string;
+  ip_group_id?: string | null;
+  exempt_ip_groups?: string[];
   window_secs: number;
   max_requests: number;
   action: CcAction;
@@ -576,6 +721,9 @@ export interface ServerSettings {
   audit_log_path: string | null;
   rules_dir: string | null;
   certs_dir: string;
+  ssl_protocols?: string[];
+  ssl_cipher_profile?: string;
+  proxy_protocol_enabled?: boolean;
   admin_no_auth: boolean;
 }
 
@@ -746,10 +894,17 @@ export interface GlobalSsoConfig {
 export interface AlertChannel {
   id: string;
   name: string;
-  kind: 'dingtalk' | 'feishu' | 'wecom' | 'webhook' | 'syslog';
+  kind: 'dingtalk' | 'feishu' | 'wecom' | 'webhook' | 'syslog' | 'email' | 'telegram' | 'discord';
   enabled: boolean;
   endpoint: string;
   secret?: string | null;
+  site_ids?: string[];
+  categories?: string[];
+  smtp_username?: string;
+  smtp_from?: string;
+  smtp_to?: string[];
+  smtp_use_tls?: boolean;
+  telegram_chat_id?: string;
 }
 
 export interface AlertConfig {
@@ -759,6 +914,11 @@ export interface AlertConfig {
   on_tamper: boolean;
   on_cc_ban: boolean;
   on_honeypot: boolean;
+  on_bot?: boolean;
+  on_auth?: boolean;
+  on_waiting_room?: boolean;
+  on_report?: boolean;
+  on_system?: boolean;
   channels: AlertChannel[];
 }
 
@@ -803,8 +963,189 @@ export interface ApiTokenItem {
 
 export interface ConsoleSecurityConfig {
   brand_name: string;
+  login_subtitle?: string;
+  accent_color?: string;
+  logo_light_data_url?: string;
+  logo_dark_data_url?: string;
+  favicon_data_url?: string;
+  login_captcha_enabled?: boolean;
   max_login_failures: number;
   lockout_secs: number;
   session_ttl_hours: number;
   allow_ips: string[];
+  oidc_enabled?: boolean;
+  oidc_auth_url?: string;
+  oidc_token_url?: string;
+  oidc_userinfo_url?: string;
+  oidc_client_id?: string;
+  oidc_client_secret?: string;
+  oidc_redirect_uri?: string;
+  oidc_default_role?: string;
+  cas_enabled?: boolean;
+  cas_server_url?: string;
+  cas_service_url?: string;
+  cas_default_role?: string;
+}
+
+// --- Phase 2-6 Types (Storage, Logs, Schedules, GeoIP, Subscriptions, RBAC, Cluster, AI/MCP) ---
+
+export interface StorageConfig {
+  enabled: boolean;
+  db_path: string;
+  retention_days: number;
+  access_log_retention_days: number;
+  access_log_enabled: boolean;
+  max_db_mb: number;
+}
+
+export interface StorageStats {
+  backend: string;
+  db_path: string;
+  file_size_bytes: number;
+  security_events_count: number;
+  access_logs_count: number;
+  challenge_logs_count: number;
+  audit_logs_count: number;
+  reports_count: number;
+  minute_metrics_count: number;
+  dropped_writes: number;
+}
+
+export interface ReportSchedule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  frequency: 'daily' | 'weekly' | 'monthly' | string;
+  hour_utc: number;
+  site_filter: string | null;
+  notify_alerts: boolean;
+  last_run_at: string | null;
+}
+
+export interface AccessLogEntry {
+  id: number;
+  timestamp: string;
+  request_id: string;
+  client_ip: string;
+  country?: string | null;
+  asn?: number | null;
+  method: string;
+  host: string;
+  path: string;
+  query: string;
+  route_name: string;
+  status_code: number;
+  is_waf_response: boolean;
+  bytes_sent: number;
+  latency_ms: number;
+  user_agent: string;
+  protocol: string;
+}
+
+export interface ChallengeLogEntry {
+  id: number;
+  timestamp: string;
+  request_id: string;
+  kind: 'captcha' | 'auth' | 'waiting_room' | string;
+  client_ip: string;
+  route_name: string;
+  host: string;
+  path: string;
+  username: string;
+  outcome: string;
+  detail: string;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  timestamp: string;
+  actor: string;
+  actor_role: string;
+  client_ip: string;
+  action: string;
+  resource: string;
+  detail: string;
+  status: string;
+}
+
+export interface GeoInfo {
+  continent_code?: string | null;
+  country_code?: string | null;
+  country_name?: string | null;
+  province?: string | null;
+  city?: string | null;
+  asn?: number | null;
+  asn_org?: string | null;
+}
+
+export interface GeoDbStatus {
+  city_db_loaded: boolean;
+  city_db_path?: string | null;
+  asn_db_loaded: boolean;
+  asn_db_path?: string | null;
+}
+
+export interface RuleSubscription {
+  id: string;
+  name: string;
+  kind: 'ip_group' | 'ja4' | 'web_rules' | string;
+  url: string;
+  enabled: boolean;
+  interval_mins: number;
+  last_sync_at?: string | null;
+  last_error?: string | null;
+  item_count: number;
+}
+
+export interface ConsoleUserItem {
+  id: string;
+  username: string;
+  role: 'super_admin' | 'admin' | 'operator' | 'auditor' | 'read_only' | string;
+  enabled: boolean;
+  totp_enabled: boolean;
+  created_at: string;
+  last_login_at?: string | null;
+}
+
+export interface ClusterConfig {
+  role: 'standalone' | 'master' | 'slave' | string;
+  node_id: string;
+  node_name: string;
+  master_url: string;
+  pairing_token: string;
+  sync_interval_secs: number;
+  sync_sites: boolean;
+  sync_certs: boolean;
+  sync_rules: boolean;
+  last_sync_at?: string | null;
+  last_sync_error?: string | null;
+  last_snapshot_hash?: string | null;
+}
+
+export interface SlaveNodeStatus {
+  node_id: string;
+  node_name: string;
+  version: string;
+  remote_ip: string;
+  last_seen_at: string;
+  last_sync_ok: boolean;
+  last_sync_error?: string | null;
+  snapshot_hash: string;
+}
+
+export interface AiConfig {
+  enabled: boolean;
+  api_base_url: string;
+  api_key: string;
+  model: string;
+  mcp_enabled: boolean;
+}
+
+export interface AiEventAnalysis {
+  provider: string;
+  risk_level: string;
+  summary: string;
+  attack_vector: string;
+  false_positive_assessment: string;
+  recommended_actions: string[];
 }

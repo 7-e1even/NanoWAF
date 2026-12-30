@@ -113,13 +113,38 @@ pub fn inspect_path_traversal(location: &str, input: &str) -> Option<Finding> {
         });
     }
 
+    // Dangerous script file upload extensions on multipart filenames
+    if location.starts_with("multipart.filename") {
+        let trim_l = lower.trim_end_matches([' ', '.', '\0']);
+        for ext in [
+            ".php", ".phtml", ".php5", ".phar", ".jsp", ".jspx", ".asp", ".aspx", ".ashx",
+            ".asmx", ".cer", ".htaccess", ".war",
+        ] {
+            if trim_l.ends_with(ext) {
+                return Some(Finding {
+                    layer: Layer::L1WebSemantic,
+                    category: "file_upload".into(),
+                    rule_id: "L1-FILE-UPLOAD-EXT".into(),
+                    severity: Severity::Critical,
+                    score: 90,
+                    location: location.into(),
+                    matched_sample: truncate(input, 100),
+                    explanation: format!(
+                        "Executable server-side script upload filename extension (`{ext}`) detected"
+                    ),
+                    token_trace: Some(format!("upload_ext={ext}")),
+                });
+            }
+        }
+    }
+
     // Double-extension executable upload/access bypass (`.php.jpg`, `.jsp.png`, `.jspx.gif`)
     if location == "uri.path" || location.starts_with("multipart.filename") {
         for ext in [".php.", ".phtml.", ".jsp.", ".jspx.", ".asp.", ".aspx."] {
             if lower.contains(ext) {
                 return Some(Finding {
                     layer: Layer::L1WebSemantic,
-                    category: "webshell_bypass".into(),
+                    category: "file_upload".into(),
                     rule_id: "L1-PATH-DOUBLE-EXT".into(),
                     severity: Severity::High,
                     score: 80,
@@ -1023,6 +1048,36 @@ pub fn inspect_xxe_and_deser(location: &str, input: &str) -> Option<Finding> {
                 "Java binary ObjectInputStream serialization stream (`rO0AB` / `aced0005`) detected"
                     .into(),
             token_trace: Some("magic=java_serialization".into()),
+        });
+    }
+
+    // 3B. .NET BinaryFormatter / Json.NET / XAML / SOAP unsafe deserialization indicators
+    let is_dotnet_binary = input.contains("AAEAAAD/////") || input.contains("AAEAAAD%2F%2F%2F%2F%2F");
+    let is_dotnet_type_gadget = (lower.contains("\"$type\"") || lower.contains("typenamehandling"))
+        && [
+            "system.windows.data.objectdataprovider",
+            "system.diagnostics.process",
+            "system.web.ui.losformatter",
+            "system.runtime.serialization.formatters",
+            "system.management.automation",
+            "microsoft.visualbasic",
+        ]
+        .iter()
+        .any(|g| lower.contains(g));
+    let is_dotnet_xaml_soap = (lower.contains("objectdataprovider") && lower.contains("methodname"))
+        || (lower.contains("soap-env") && lower.contains("system.diagnostics.process"));
+    if is_dotnet_binary || is_dotnet_type_gadget || is_dotnet_xaml_soap {
+        return Some(Finding {
+            layer: Layer::L1WebSemantic,
+            category: "dotnet_deser".into(),
+            rule_id: "L1-DESER-DOTNET".into(),
+            severity: Severity::Critical,
+            score: 95,
+            location: location.into(),
+            matched_sample: truncate(input, 120),
+            explanation: ".NET unsafe deserialization stream or type-binding indicator detected"
+                .into(),
+            token_trace: Some("deser=dotnet".into()),
         });
     }
 
