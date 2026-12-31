@@ -33,6 +33,14 @@ import { useWafStore } from '@/stores/waf-store'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Main } from '@/components/layout/main'
 import { PageHeader } from '@/components/layout/page-header'
@@ -513,8 +521,8 @@ export function PatchesPage() {
           }
         />
 
-        {/* Filter & Repo Bar */}
-        <div className='rounded-xl border border-border/70 bg-card shadow-2xs'>
+        {/* Unified Filter Bar + Row-by-Row Table */}
+        <div className='overflow-hidden rounded-xl border border-border/70 bg-card shadow-2xs'>
           <div className='flex flex-col justify-between gap-3 px-5 py-3.5 lg:flex-row lg:items-center'>
             <div className='flex flex-wrap items-center gap-1.5'>
               <button
@@ -564,15 +572,15 @@ export function PatchesPage() {
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder={t(
-                  'Search CVE, vendor, or rule pack...',
-                  '搜索 CVE、厂商或规则包...'
+                  'Search ID, CVE, vendor, or name...',
+                  '搜索插件 ID、CVE 或名称...'
                 )}
                 className='h-8 bg-background ps-8 text-xs'
               />
             </div>
           </div>
 
-          <div className='flex flex-wrap items-center justify-between gap-2 border-t border-border/60 bg-muted/20 px-5 py-2 text-xs text-muted-foreground'>
+          <div className='flex flex-wrap items-center justify-between gap-2 border-y border-border/60 bg-muted/20 px-5 py-2 text-xs text-muted-foreground'>
             <div className='flex flex-wrap items-center gap-2'>
               <span>
                 {t(
@@ -607,246 +615,261 @@ export function PatchesPage() {
               )}
             </div>
           </div>
-        </div>
 
-        {/* Rule Pack Cards Grid */}
-        {loading && plugins.length === 0 ? (
-          <div className='flex h-52 items-center justify-center rounded-xl border border-border/70 bg-card text-sm text-muted-foreground'>
-            <Loader2 className='me-2 size-4 animate-spin' />
-            {t('Loading Rule Hub...', '正在加载规则仓库...')}
-          </div>
-        ) : filtered.length === 0 ? (
-          <div className='flex flex-col items-center justify-center gap-3 rounded-xl border border-border/70 bg-card px-6 py-16 text-center'>
-            <Package className='size-8 text-muted-foreground/50' />
-            <div className='space-y-1'>
-              <p className='text-sm font-medium'>
-                {plugins.length === 0
-                  ? t('No rule packs synced or installed yet', '尚未同步远程仓库或安装任何规则包')
-                  : t('No matching rule packs found', '没有找到符合条件的规则包')}
-              </p>
-              <p className='max-w-md text-xs text-muted-foreground'>
-                {plugins.length === 0
-                  ? t(
-                      'Sync the open-source GitHub repository to install recommended essential packs, or import a custom YAML rule pack directly.',
-                      'NanoWAF 不再内置硬编码规则。你可以一键从 GitHub 同步并安装推荐必装规则包，或直接导入自定义 YAML 文件。'
-                    )
-                  : t('Try clearing your search or category filters.', '可尝试清空关键词或分类筛选条件。')}
-              </p>
+          {loading && plugins.length === 0 ? (
+            <div className='flex h-52 items-center justify-center text-sm text-muted-foreground'>
+              <Loader2 className='me-2 size-4 animate-spin' />
+              {t('Loading Plugin Market...', '正在加载插件市场...')}
             </div>
-            {plugins.length === 0 ? (
-              <div className='mt-1 flex flex-wrap items-center justify-center gap-2'>
-                <Button
-                  size='sm'
-                  className='h-8 text-xs'
-                  onClick={handleInstallRecommended}
-                  disabled={installingRec}
-                >
-                  {installingRec ? (
-                    <Loader2 className='size-3.5 animate-spin' />
-                  ) : (
-                    <Sparkles className='size-3.5' />
-                  )}
-                  {t('Sync & Install Essential Packs', '同步并安装推荐必装包')}
-                </Button>
+          ) : filtered.length === 0 ? (
+            <div className='flex flex-col items-center justify-center gap-3 px-6 py-16 text-center'>
+              <Package className='size-8 text-muted-foreground/50' />
+              <div className='space-y-1'>
+                <p className='text-sm font-medium'>
+                  {plugins.length === 0
+                    ? t('No plugins synced or installed yet', '尚未同步远程仓库或安装任何插件')
+                    : t('No matching plugins found', '没有找到符合条件的插件')}
+                </p>
+                <p className='max-w-md text-xs text-muted-foreground'>
+                  {plugins.length === 0
+                    ? t(
+                        'Sync the open-source GitHub repository to install recommended essential packs, or import a custom YAML pack directly.',
+                        'NanoWAF 内核零内置规则。你可以一键从 GitHub 同步并安装推荐必装插件，或直接导入自定义 YAML 文件。'
+                      )
+                    : t('Try clearing your search or category filters.', '可尝试清空关键词或分类筛选条件。')}
+                </p>
+              </div>
+              {plugins.length === 0 ? (
+                <div className='mt-1 flex flex-wrap items-center justify-center gap-2'>
+                  <Button
+                    size='sm'
+                    className='h-8 text-xs'
+                    onClick={handleInstallRecommended}
+                    disabled={installingRec}
+                  >
+                    {installingRec ? (
+                      <Loader2 className='size-3.5 animate-spin' />
+                    ) : (
+                      <Sparkles className='size-3.5' />
+                    )}
+                    {t('Sync & Install Essential Packs', '同步并安装推荐必装包')}
+                  </Button>
+                  <Button
+                    variant='outline'
+                    size='sm'
+                    className='h-8 text-xs'
+                    onClick={() => {
+                      setEditInitialYaml(undefined)
+                      setImportOpen(true)
+                    }}
+                  >
+                    <Upload className='size-3.5' />
+                    {t('Import / New YAML', '导入 / 新建 YAML')}
+                  </Button>
+                </div>
+              ) : (
                 <Button
                   variant='outline'
                   size='sm'
-                  className='h-8 text-xs'
                   onClick={() => {
-                    setEditInitialYaml(undefined)
-                    setImportOpen(true)
+                    setSearch('')
+                    setCategoryFilter('all')
+                    setOnlyInstalled(false)
                   }}
                 >
-                  <Upload className='size-3.5' />
-                  {t('Import / New YAML', '导入 / 新建 YAML')}
+                  {t('Clear Filters', '清空筛选')}
                 </Button>
-              </div>
-            ) : (
-              <Button
-                variant='outline'
-                size='sm'
-                onClick={() => {
-                  setSearch('')
-                  setCategoryFilter('all')
-                  setOnlyInstalled(false)
-                }}
-              >
-                {t('Clear Filters', '清空筛选')}
-              </Button>
-            )}
-          </div>
-        ) : (
-          <div className='grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3'>
-            {filtered.map((p) => {
-              const isBusy = busyId === p.id
-              return (
-                <div
-                  key={p.id}
-                  className={`flex flex-col justify-between rounded-xl border bg-card p-5 shadow-2xs transition-colors ${
-                    p.installed
-                      ? 'border-emerald-500/40 ring-1 ring-emerald-500/15'
-                      : 'border-border/70 hover:border-border'
-                  }`}
-                >
-                  <div className='space-y-3'>
-                    <div className='flex items-start justify-between gap-2'>
-                      <div className='min-w-0'>
-                        <div className='flex flex-wrap items-center gap-1.5'>
-                          <h3 className='truncate text-sm font-semibold'>
-                            {p.name}
-                          </h3>
-                          <span className='font-mono text-[11px] text-muted-foreground'>
-                            v{p.version}
+              )}
+            </div>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow className='bg-muted/30 hover:bg-muted/30'>
+                  <TableHead className='w-32 ps-5'>{t('Status', '状态')}</TableHead>
+                  <TableHead className='w-56'>{t('Plugin ID', '插件 ID')}</TableHead>
+                  <TableHead>{t('Name & Description', '名称与说明')}</TableHead>
+                  <TableHead className='w-52'>{t('Category & Tags', '分类与标签')}</TableHead>
+                  <TableHead className='w-44'>{t('Contents', '包含内容')}</TableHead>
+                  <TableHead className='w-48 pe-5 text-right'>{t('Actions', '操作')}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {filtered.map((p) => {
+                  const isBusy = busyId === p.id
+                  return (
+                    <TableRow key={p.id} className='hover:bg-muted/25'>
+                      <TableCell className='ps-5 whitespace-nowrap'>
+                        <div className='flex flex-wrap items-center gap-1'>
+                          {p.installed ? (
+                            <Badge className='gap-1 border-emerald-500/30 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300'>
+                              <CheckCircle2 className='size-3' />
+                              {t('Installed', '已安装')}
+                            </Badge>
+                          ) : (
+                            <Badge variant='outline' className='font-normal text-muted-foreground'>
+                              {t('Available', '未安装')}
+                            </Badge>
+                          )}
+                          {p.recommended && (
+                            <Badge
+                              variant='outline'
+                              className='border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] text-amber-800 dark:text-amber-300'
+                            >
+                              {t('Core', '推荐')}
+                            </Badge>
+                          )}
+                        </div>
+                      </TableCell>
+
+                      <TableCell className='whitespace-nowrap'>
+                        <button
+                          type='button'
+                          onClick={() => openDetail(p.id)}
+                          className='block text-left font-mono text-xs font-medium text-foreground underline-offset-4 hover:text-primary hover:underline'
+                        >
+                          {p.id}
+                        </button>
+                        <div className='mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground'>
+                          <span className='font-mono'>v{p.version}</span>
+                          <span>·</span>
+                          <span className='max-w-[140px] truncate' title={p.source_registry}>
+                            {p.source_registry}
                           </span>
                         </div>
-                        <div className='mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground'>
-                          <span className='font-mono'>{p.id}</span>
-                          <span>·</span>
-                          <span>{p.source_registry}</span>
-                        </div>
-                      </div>
-                      <div className='flex shrink-0 items-center gap-1'>
-                        {p.recommended && (
-                          <Badge
-                            variant='outline'
-                            className='border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-800 dark:text-amber-300'
-                          >
-                            {t('Essential', '推荐')}
-                          </Badge>
-                        )}
-                        {p.installed ? (
-                          <Badge className='gap-1 border-emerald-500/30 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300'>
-                            <CheckCircle2 className='size-3' />
-                            {t('Installed', '已安装')}
-                          </Badge>
-                        ) : (
-                          <Badge variant='outline' className='text-muted-foreground'>
+                      </TableCell>
+
+                      <TableCell className='max-w-[380px] whitespace-normal'>
+                        <button
+                          type='button'
+                          onClick={() => openDetail(p.id)}
+                          className='text-left text-sm font-medium leading-snug hover:text-primary hover:underline underline-offset-4'
+                        >
+                          {p.name}
+                        </button>
+                        <p
+                          className='mt-0.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground'
+                          title={p.description}
+                        >
+                          {p.description || t('No description provided', '暂无说明')}
+                        </p>
+                      </TableCell>
+
+                      <TableCell className='whitespace-normal'>
+                        <div className='flex flex-wrap gap-1'>
+                          <Badge variant='secondary' className='text-[10px] font-normal'>
                             {labelOfCategory(p.category)}
                           </Badge>
-                        )}
-                      </div>
-                    </div>
+                          {p.cves.slice(0, 2).map((cve) => (
+                            <span
+                              key={cve}
+                              className='rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-800 dark:text-amber-300'
+                            >
+                              {cve}
+                            </span>
+                          ))}
+                          {p.tags.slice(0, 2).map((tag) => (
+                            <span
+                              key={tag}
+                              className='rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 text-[10px] text-muted-foreground'
+                            >
+                              {tag}
+                            </span>
+                          ))}
+                        </div>
+                      </TableCell>
 
-                    <p className='line-clamp-3 text-xs leading-relaxed text-muted-foreground'>
-                      {p.description || t('No description provided', '暂无说明')}
-                    </p>
-
-                    {(p.cves.length > 0 || p.tags.length > 0) && (
-                      <div className='flex flex-wrap gap-1'>
-                        {p.cves.slice(0, 3).map((cve) => (
-                          <span
-                            key={cve}
-                            className='rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-800 dark:text-amber-300'
-                          >
-                            {cve}
-                          </span>
-                        ))}
-                        {p.tags.slice(0, 4).map((tag) => (
-                          <span
-                            key={tag}
-                            className='rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 text-[10px] text-muted-foreground'
-                          >
-                            {tag}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-
-                    <div className='flex flex-wrap items-center gap-2 pt-1 text-[11px] text-muted-foreground'>
-                      {p.rules_count > 0 && (
-                        <span className='inline-flex items-center gap-1 rounded-md bg-primary/8 px-2 py-0.5 font-medium text-primary'>
-                          <ShieldCheck className='size-3' />
-                          {p.installed && p.enabled_rules_count < p.rules_count
-                            ? t(
-                                `${p.enabled_rules_count}/${p.rules_count} rules active`,
-                                `已启用 ${p.enabled_rules_count}/${p.rules_count} 条规则`
-                              )
-                            : t(`${p.rules_count} rules`, `${p.rules_count} 条防护规则`)}
-                        </span>
-                      )}
-                      {p.traps_count > 0 && (
-                        <span className='inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5'>
-                          {t(`${p.traps_count} traps`, `${p.traps_count} 个蜜罐陷阱`)}
-                        </span>
-                      )}
-                      {p.lures_count > 0 && (
-                        <span className='inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5'>
-                          {t(`${p.lures_count} lures`, `${p.lures_count} 条诱饵`)}
-                        </span>
-                      )}
-                      {p.ua_sigs_count > 0 && (
-                        <span className='inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5'>
-                          {t(
-                            `${p.ua_sigs_count} UA sigs`,
-                            `${p.ua_sigs_count} 条扫描器特征`
+                      <TableCell className='whitespace-normal'>
+                        <div className='flex flex-wrap gap-1 text-[11px] text-muted-foreground'>
+                          {p.rules_count > 0 && (
+                            <span className='inline-flex items-center gap-1 rounded bg-primary/8 px-1.5 py-0.5 font-medium text-primary'>
+                              <ShieldCheck className='size-3' />
+                              {p.installed && p.enabled_rules_count < p.rules_count
+                                ? `${p.enabled_rules_count}/${p.rules_count} 条规则`
+                                : `${p.rules_count} 条规则`}
+                            </span>
                           )}
-                        </span>
-                      )}
-                    </div>
-                  </div>
+                          {p.traps_count > 0 && (
+                            <span className='rounded bg-muted px-1.5 py-0.5'>
+                              {p.traps_count} 个蜜罐
+                            </span>
+                          )}
+                          {p.lures_count > 0 && (
+                            <span className='rounded bg-muted px-1.5 py-0.5'>
+                              {p.lures_count} 条诱饵
+                            </span>
+                          )}
+                          {p.ua_sigs_count > 0 && (
+                            <span className='rounded bg-muted px-1.5 py-0.5'>
+                              {p.ua_sigs_count} 条特征
+                            </span>
+                          )}
+                        </div>
+                      </TableCell>
 
-                  <div className='mt-4 flex items-center justify-between gap-2 border-t border-border/50 pt-3'>
-                    <Button
-                      variant='ghost'
-                      size='sm'
-                      className='h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground'
-                      onClick={() => openDetail(p.id)}
-                    >
-                      <ListChecks className='size-3.5' />
-                      {p.installed
-                        ? t('Manage Rules', '规则明细 / YAML')
-                        : t('Inspect Rules', '查看规则 / YAML')}
-                    </Button>
-
-                    {p.installed ? (
-                      <div className='flex items-center gap-1.5'>
-                        {p.has_update && (
+                      <TableCell className='pe-5 text-right whitespace-nowrap'>
+                        <div className='inline-flex items-center justify-end gap-1.5'>
                           <Button
+                            variant='ghost'
                             size='sm'
-                            className='h-8 text-xs'
-                            onClick={() => handleInstall(p)}
-                            disabled={isBusy}
+                            className='h-8 px-2 text-xs text-muted-foreground hover:text-foreground'
+                            onClick={() => openDetail(p.id)}
                           >
-                            {isBusy ? (
-                              <Loader2 className='size-3.5 animate-spin' />
-                            ) : (
-                              <ArrowUpCircle className='size-3.5' />
-                            )}
-                            {t(`Update v${p.version}`, `更新 v${p.version}`)}
+                            <ListChecks className='size-3.5' />
+                            {t('Details', '明细')}
                           </Button>
-                        )}
-                        <Button
-                          variant='outline'
-                          size='sm'
-                          className='h-8 border-destructive/30 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive'
-                          onClick={() => setUninstallTarget(p)}
-                          disabled={isBusy}
-                        >
-                          <Trash2 className='size-3.5' />
-                          {t('Uninstall', '卸载')}
-                        </Button>
-                      </div>
-                    ) : (
-                      <Button
-                        size='sm'
-                        className='h-8 text-xs'
-                        onClick={() => handleInstall(p)}
-                        disabled={isBusy}
-                      >
-                        {isBusy ? (
-                          <Loader2 className='size-3.5 animate-spin' />
-                        ) : (
-                          <CloudDownload className='size-3.5' />
-                        )}
-                        {isBusy ? t('Installing...', '安装中...') : t('Install', '一键安装')}
-                      </Button>
-                    )}
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        )}
+
+                          {p.installed ? (
+                            <>
+                              {p.has_update && (
+                                <Button
+                                  size='sm'
+                                  className='h-8 px-2.5 text-xs'
+                                  onClick={() => handleInstall(p)}
+                                  disabled={isBusy}
+                                >
+                                  {isBusy ? (
+                                    <Loader2 className='size-3.5 animate-spin' />
+                                  ) : (
+                                    <ArrowUpCircle className='size-3.5' />
+                                  )}
+                                  {t('Update', '更新')}
+                                </Button>
+                              )}
+                              <Button
+                                variant='outline'
+                                size='sm'
+                                className='h-8 border-destructive/30 px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive'
+                                onClick={() => setUninstallTarget(p)}
+                                disabled={isBusy}
+                              >
+                                <Trash2 className='size-3.5' />
+                                {t('Uninstall', '卸载')}
+                              </Button>
+                            </>
+                          ) : (
+                            <Button
+                              size='sm'
+                              className='h-8 px-3 text-xs'
+                              onClick={() => handleInstall(p)}
+                              disabled={isBusy}
+                            >
+                              {isBusy ? (
+                                <Loader2 className='size-3.5 animate-spin' />
+                              ) : (
+                                <CloudDownload className='size-3.5' />
+                              )}
+                              {isBusy ? t('Installing...', '安装中') : t('Install', '安装')}
+                            </Button>
+                          )}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  )
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </div>
 
         <PluginDetailDialog
           open={detailOpen}
