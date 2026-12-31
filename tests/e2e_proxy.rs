@@ -4883,3 +4883,307 @@ traps:
     );
     assert!(!hdrs_wp.iter().any(|(k, _)| k == "x-jenkins" || k == "server"));
 }
+
+#[tokio::test]
+async fn test_e2e_unauthorized_access_hardening() {
+    use nanowaf::config::{ExternalAuthProvider, GlobalSsoConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Upstream echoes back all received `x-nanowaf-auth-user` header values and requested path
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_app = Router::new().fallback(|req: axum::extract::Request| async move {
+        let auth_vals: Vec<String> = req
+            .headers()
+            .get_all("x-nanowaf-auth-user")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(str::to_string)
+            .collect();
+        let path = req.uri().path().to_string();
+        axum::Json(serde_json::json!({
+            "path": path,
+            "auth_users": auth_vals,
+        }))
+    });
+    tokio::spawn(async move {
+        axum::serve(up_listener, up_app).await.unwrap();
+    });
+
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+
+    let mut cfg = AppConfig::default();
+    cfg.server.proxy_listen = proxy_addr.clone();
+    cfg.server.mode = GuardMode::Block;
+    cfg.server.proxy_protocol_enabled = true;
+    // Intentionally exclude 127.0.0.1 from trusted_proxies to verify untrusted peer cannot spoof PROXY Protocol!
+    cfg.server.trusted_proxies = vec!["10.99.99.99/32".into()];
+    cfg.server.ip_allowlist = vec!["203.0.113.200/32".into()];
+    cfg.l2_agent.enabled = false;
+    cfg.sso = GlobalSsoConfig {
+        enabled: true,
+        title: "Corp SSO".into(),
+        ttl_secs: 3600,
+        pass_headers_to_upstream: true,
+        users: vec![SiteAuthUser {
+            username: "bob".into(),
+            password_hash: nanowaf::config::hash_password("bob-sso-pass"),
+        }],
+        providers: vec![ExternalAuthProvider {
+            id: "oidc-corp".into(),
+            name: "Corp OIDC".into(),
+            kind: "oidc".into(),
+            enabled: true,
+            client_id: "cid".into(),
+            auth_url: "https://idp.example.com/auth".into(),
+            redirect_uri: String::new(),
+            auto_approve: false,
+            ..Default::default()
+        }],
+        external_users: Vec::new(),
+    };
+    cfg.routes = vec![
+        // Public root route on app.local
+        RouteConfig {
+            id: "site-public".into(),
+            name: "Public Root".into(),
+            hosts: vec!["app.local".into()],
+            path_prefix: "/".into(),
+            upstream: format!("http://{up_addr}"),
+            upstreams: vec![format!("http://{up_addr}")],
+            ..Default::default()
+        },
+        // Auth-protected /admin prefix on same host app.local
+        RouteConfig {
+            id: "site-admin-prefix".into(),
+            name: "Admin Prefix".into(),
+            hosts: vec!["app.local".into()],
+            path_prefix: "/admin".into(),
+            upstream: format!("http://{up_addr}"),
+            upstreams: vec![format!("http://{up_addr}")],
+            auth: SiteAuthConfig {
+                enabled: true,
+                title: "Admin Gate".into(),
+                exclude_paths: vec!["/admin/health".into()],
+                users: vec![SiteAuthUser {
+                    username: "local_admin".into(),
+                    password_hash: nanowaf::config::hash_password("local-pass-123"),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        // SSO-enabled site that also has a legacy local auth user (must NOT mint global SSO cookie!)
+        RouteConfig {
+            id: "site-sso-a".into(),
+            name: "SSO Site A".into(),
+            hosts: vec!["sso-a.local".into()],
+            path_prefix: "/".into(),
+            upstream: format!("http://{up_addr}"),
+            upstreams: vec![format!("http://{up_addr}")],
+            sso_enabled: true,
+            auth: SiteAuthConfig {
+                enabled: true,
+                users: vec![SiteAuthUser {
+                    username: "site_a_local".into(),
+                    password_hash: nanowaf::config::hash_password("site-a-pass"),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        // Second SSO-enabled site
+        RouteConfig {
+            id: "site-sso-b".into(),
+            name: "SSO Site B".into(),
+            hosts: vec!["sso-b.local".into()],
+            path_prefix: "/".into(),
+            upstream: format!("http://{up_addr}"),
+            upstreams: vec![format!("http://{up_addr}")],
+            sso_enabled: true,
+            ..Default::default()
+        },
+        // Catch-all wildcard site with empty redirect_uri for Host header injection test
+        RouteConfig {
+            id: "site-wildcard".into(),
+            name: "Wildcard".into(),
+            hosts: vec!["*".into()],
+            path_prefix: "/".into(),
+            upstream: format!("http://{up_addr}"),
+            upstreams: vec![format!("http://{up_addr}")],
+            ..Default::default()
+        },
+    ];
+
+    let core = NanoWafCore::new(cfg);
+    let p_core = core.clone();
+    tokio::spawn(async move {
+        let _ = run_proxy_server(p_core).await;
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // 1. Spoofed X-NanoWAF-Auth-User header MUST be stripped on non-SSO route
+    let (st, _, body) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/hello",
+        &[("host", "app.local"), ("x-nanowaf-auth-user", "superadmin")],
+        "",
+    )
+    .await;
+    assert_eq!(st, 200);
+    let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(j["auth_users"], serde_json::json!([]), "spoofed auth header must be stripped");
+
+    // 2. Path & Host normalization bypass attempts CANNOT bypass /admin Site Auth
+    for bypass_path in [
+        "/admin/secret",
+        "//admin/secret",
+        "/./admin/secret",
+        "/%61dmin/secret",
+        "/Admin/secret",
+        "/admin;foo/secret",
+        "/admin/health_secret",
+    ] {
+        let (st, _, _) = send_http_full(
+            &proxy_addr,
+            "GET",
+            bypass_path,
+            &[("host", "app.local")],
+            "",
+        )
+        .await;
+        assert_eq!(st, 401, "path `{bypass_path}` must not bypass /admin site auth");
+    }
+
+    // Trailing FQDN dot on Host MUST still match exact host route (sso-b.local) and require SSO!
+    let (st, _, _) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/dashboard",
+        &[("host", "sso-b.local.")],
+        "",
+    )
+    .await;
+    assert_eq!(st, 401, "trailing FQDN dot must not bypass exact host SSO route");
+
+    // 3. Untrusted TCP peer sending PROXY Protocol with allowlisted IP MUST NOT bypass Site Auth
+    {
+        let mut s = TcpStream::connect(&proxy_addr).await.unwrap();
+        s.write_all(
+            b"PROXY TCP4 203.0.113.200 10.0.0.1 55555 80\r\nGET /admin/secret HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out).await;
+        let resp = String::from_utf8_lossy(&out);
+        assert!(
+            !resp.contains("200 OK"),
+            "Untrusted peer must not spoof PROXY Protocol to reach upstream, got: {resp}"
+        );
+    }
+
+    // 4. Local user on SSO-enabled Site A MUST NOT mint a global SSO cookie
+    let (st_local_sso, _, _) = send_http_full(
+        &proxy_addr,
+        "POST",
+        "/_nanowaf/auth/login",
+        &[("host", "sso-a.local"), ("content-type", "application/json")],
+        r#"{"username":"site_a_local","password":"site-a-pass"}"#,
+    )
+    .await;
+    assert_eq!(st_local_sso, 401, "site-local user must not authenticate as global SSO");
+
+    // 5. Real SSO user `bob` logs in -> spoofed X-NanoWAF-Auth-User header stripped, upstream sees ONLY ["bob"]
+    let (st_bob, hdrs_bob, _) = send_http_full(
+        &proxy_addr,
+        "POST",
+        "/_nanowaf/auth/login",
+        &[("host", "sso-a.local"), ("content-type", "application/json")],
+        r#"{"username":"bob","password":"bob-sso-pass"}"#,
+    )
+    .await;
+    assert_eq!(st_bob, 200);
+    let bob_sso_ck = extract_set_cookie_pair(&hdrs_bob, "nanowaf_sso");
+
+    let (st_b_ok, _, body_b_ok) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/whoami",
+        &[
+            ("host", "sso-b.local"),
+            ("cookie", &bob_sso_ck),
+            ("x-nanowaf-auth-user", "admin"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_b_ok, 200);
+    let jb: serde_json::Value = serde_json::from_slice(&body_b_ok).unwrap();
+    assert_eq!(
+        jb["auth_users"],
+        serde_json::json!(["bob"]),
+        "upstream must receive only verified SSO user, never spoofed header"
+    );
+
+    // 6. Removing `bob` from cfg.sso.users immediately revokes existing `nanowaf_sso` cookie!
+    core.update_config(|c| {
+        c.sso.users.retain(|u| u.username != "bob");
+    });
+    let (st_revoked, _, _) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/whoami",
+        &[("host", "sso-b.local"), ("cookie", &bob_sso_ck)],
+        "",
+    )
+    .await;
+    assert_eq!(st_revoked, 401, "deleted SSO user cookie must be revoked immediately");
+
+    // 7. Edge OIDC callback without valid state cookie/nonce is rejected (400),
+    //    and `/_nanowaf/sso/start` on wildcard route without redirect_uri rejects untrusted Host header (400)
+    let (st_cb, _, _) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/_nanowaf/sso/callback?provider_id=oidc-corp&code=abc&state=forged",
+        &[("host", "sso-a.local")],
+        "",
+    )
+    .await;
+    assert_eq!(st_cb, 400);
+
+    let (st_host_inj, _, _) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/_nanowaf/sso/start?provider_id=oidc-corp",
+        &[("host", "evil.attacker.com")],
+        "",
+    )
+    .await;
+    assert_eq!(st_host_inj, 400, "wildcard route without explicit redirect_uri must not trust raw Host header");
+
+    // 8. Brute-force throttling on `/_nanowaf/auth/login` triggers 429 after 5 failed attempts
+    for _ in 0..5 {
+        let (st_f, _, _) = send_http_full(
+            &proxy_addr,
+            "POST",
+            "/_nanowaf/auth/login",
+            &[("host", "app.local"), ("content-type", "application/json")],
+            r#"{"username":"local_admin","password":"wrong-password","redirect":"/admin"}"#,
+        )
+        .await;
+        assert_eq!(st_f, 401);
+    }
+    let (st_429, _, _) = send_http_full(
+        &proxy_addr,
+        "POST",
+        "/_nanowaf/auth/login",
+        &[("host", "app.local"), ("content-type", "application/json")],
+        r#"{"username":"local_admin","password":"local-pass-123","redirect":"/admin"}"#,
+    )
+    .await;
+    assert_eq!(st_429, 429, "edge login brute-force must lock out with 429");
+}

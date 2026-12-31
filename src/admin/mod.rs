@@ -2,11 +2,11 @@ pub mod auth;
 pub mod rbac;
 
 use crate::admin::auth::{
-    attach_cookie_header, is_auth_disabled, require_auth_middleware, AdminAuthManager, AdminState,
-    ClientPeerIp,
+    attach_cookie_header, compute_password_tag, is_auth_disabled, require_auth_middleware,
+    AdminAuthManager, AdminState, AuthContext, ClientPeerIp, OIDC_STATE_COOKIE_NAME,
 };
 use crate::admin::rbac::{
-    build_otpauth_uri, generate_totp_secret_base32, normalize_role, verify_totp_code,
+    build_otpauth_uri, generate_totp_secret_base32, normalize_role, role_rank, verify_totp_code,
 };
 use crate::config::{
     constant_time_eq, hash_password, parse_listen_host_port, verify_password, AiConfig,
@@ -29,7 +29,7 @@ use crate::storage::{AccessLogFilter, AuditLogFilter, ChallengeLogFilter, EventQ
 use crate::telemetry::SiteTrafficCounter;
 use crate::types::RequestContext;
 use anyhow::Result;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware;
@@ -493,7 +493,7 @@ fn api_not_found_response() -> Response {
 
 async fn auth_me_handler(State(state): State<AdminState>, headers: HeaderMap) -> impl IntoResponse {
     let auth_disabled = is_auth_disabled(&state.core);
-    let session = state.auth.resolve_session_identity(&headers);
+    let session = state.auth.resolve_live_session(&headers, &state.core);
     let authenticated = auth_disabled || session.is_some();
     let sec = state.core.get_config().console_security;
     let username = session
@@ -544,7 +544,7 @@ async fn auth_oidc_start_handler(State(state): State<AdminState>) -> Response {
         )
             .into_response();
     }
-    let st = uuid::Uuid::new_v4().simple().to_string();
+    let st = state.auth.issue_oidc_state();
     let url = crate::proxy::sso_ext::build_authorize_url(
         "oidc",
         &sec.oidc_auth_url,
@@ -553,22 +553,85 @@ async fn auth_oidc_start_handler(State(state): State<AdminState>) -> Response {
         "openid profile email",
         &st,
     );
-    axum::response::Redirect::temporary(&url).into_response()
+    let mut resp = axum::response::Redirect::temporary(&url).into_response();
+    attach_cookie_header(&mut resp, AdminAuthManager::build_oidc_state_cookie(&st));
+    resp
 }
 
 #[derive(Deserialize)]
 struct OidcCallbackQuery {
     #[serde(default)]
     code: String,
+    #[serde(default)]
+    state: String,
+}
+
+fn finalize_console_external_login(
+    state: &AdminState,
+    ident_username: &str,
+    default_role: &str,
+    ttl_secs: u64,
+    clear_oidc_state: bool,
+) -> Response {
+    let (role, pw_tag) = if let Some(u) = state.core.storage.get_user_by_username(ident_username) {
+        if !u.enabled {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Account is disabled" })),
+            )
+                .into_response();
+        }
+        if u.totp_enabled {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "require_totp": true,
+                    "error": "Account has local TOTP 2FA enabled; complete password + 2FA login instead of SSO bypass"
+                })),
+            )
+                .into_response();
+        }
+        state.core.storage.update_user_last_login(&u.id);
+        (u.role, compute_password_tag(&u.password_hash))
+    } else {
+        (normalize_role(default_role), "ext".to_string())
+    };
+    let cookie = state.auth.build_set_cookie_header_with_role_and_pw(
+        ident_username,
+        &role,
+        ttl_secs,
+        &pw_tag,
+    );
+    let mut resp = axum::response::Redirect::temporary("/").into_response();
+    attach_cookie_header(&mut resp, cookie);
+    if clear_oidc_state {
+        attach_cookie_header(&mut resp, AdminAuthManager::build_clear_oidc_state_cookie());
+    }
+    resp
 }
 
 async fn auth_oidc_callback_handler(
     State(state): State<AdminState>,
+    headers: HeaderMap,
     Query(q): Query<OidcCallbackQuery>,
 ) -> Response {
     let sec = state.core.get_config().console_security;
     if !sec.oidc_enabled {
         return (StatusCode::BAD_REQUEST, "OIDC not enabled").into_response();
+    }
+    let cookie_state =
+        AdminAuthManager::extract_named_cookie(&headers, OIDC_STATE_COOKIE_NAME).unwrap_or_default();
+    if q.state.trim().is_empty()
+        || cookie_state.is_empty()
+        || !constant_time_eq(q.state.trim().as_bytes(), cookie_state.as_bytes())
+        || !state.auth.consume_oidc_state(&q.state)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Invalid or expired OIDC state parameter" })),
+        )
+            .into_response();
     }
     match crate::proxy::sso_ext::exchange_oauth2_code(
         "oidc",
@@ -582,19 +645,14 @@ async fn auth_oidc_callback_handler(
     .await
     {
         Ok(ident) => {
-            let role = state
-                .core
-                .storage
-                .get_user_by_username(&ident.username)
-                .map(|u| u.role)
-                .unwrap_or_else(|| normalize_role(&sec.oidc_default_role));
             let ttl_secs = sec.session_ttl_hours.max(1) * 3600;
-            let cookie = state
-                .auth
-                .build_set_cookie_header_with_role(&ident.username, &role, ttl_secs);
-            let mut resp = axum::response::Redirect::temporary("/").into_response();
-            attach_cookie_header(&mut resp, cookie);
-            resp
+            finalize_console_external_login(
+                &state,
+                &ident.username,
+                &sec.oidc_default_role,
+                ttl_secs,
+                true,
+            )
         }
         Err(e) => (
             StatusCode::UNAUTHORIZED,
@@ -646,19 +704,14 @@ async fn auth_cas_callback_handler(
     .await
     {
         Ok(ident) => {
-            let role = state
-                .core
-                .storage
-                .get_user_by_username(&ident.username)
-                .map(|u| u.role)
-                .unwrap_or_else(|| normalize_role(&sec.cas_default_role));
             let ttl_secs = sec.session_ttl_hours.max(1) * 3600;
-            let cookie = state
-                .auth
-                .build_set_cookie_header_with_role(&ident.username, &role, ttl_secs);
-            let mut resp = axum::response::Redirect::temporary("/").into_response();
-            attach_cookie_header(&mut resp, cookie);
-            resp
+            finalize_console_external_login(
+                &state,
+                &ident.username,
+                &sec.cas_default_role,
+                ttl_secs,
+                false,
+            )
         }
         Err(e) => (
             StatusCode::UNAUTHORIZED,
@@ -782,6 +835,11 @@ async fn auth_login_handler(
                     .into_response();
             }
             if !verify_totp_code(secret, code) {
+                let _locked = state.auth.record_login_failure_with_policy(
+                    &peer_ip,
+                    sec_cfg.max_login_failures.max(1),
+                    sec_cfg.lockout_secs.max(10),
+                );
                 return (
                     StatusCode::UNAUTHORIZED,
                     Json(json!({
@@ -795,6 +853,11 @@ async fn auth_login_handler(
         }
         state.auth.record_login_success(&peer_ip);
         state.core.storage.update_user_last_login(&user.id);
+        let pw_tag = if !user.password_hash.is_empty() {
+            compute_password_tag(&user.password_hash)
+        } else {
+            compute_password_tag(&state.core.current_admin_password_hash())
+        };
         let mut resp = (
             StatusCode::OK,
             Json(json!({
@@ -805,9 +868,12 @@ async fn auth_login_handler(
         )
             .into_response();
         let ttl_secs = sec_cfg.session_ttl_hours.max(1) * 3600;
-        let cookie = state
-            .auth
-            .build_set_cookie_header_with_role(&user.username, &user.role, ttl_secs);
+        let cookie = state.auth.build_set_cookie_header_with_role_and_pw(
+            &user.username,
+            &user.role,
+            ttl_secs,
+            &pw_tag,
+        );
         attach_cookie_header(&mut resp, cookie);
         return resp;
     }
@@ -827,7 +893,8 @@ async fn auth_login_handler(
         .into_response()
 }
 
-async fn auth_logout_handler() -> Response {
+async fn auth_logout_handler(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    state.auth.revoke_session_from_headers(&headers);
     let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
     attach_cookie_header(&mut resp, AdminAuthManager::build_clear_cookie_header());
     resp
@@ -842,17 +909,15 @@ struct ChangePasswordRequest {
 
 async fn auth_password_handler(
     State(state): State<AdminState>,
+    Extension(auth): Extension<AuthContext>,
     Json(body): Json<ChangePasswordRequest>,
-) -> impl IntoResponse {
-    let auth_disabled = is_auth_disabled(&state.core);
-    if !auth_disabled && !state.core.verify_admin_password(&body.current_password) {
+) -> Response {
+    if auth.is_api_token {
         return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": "Current password is incorrect",
-            })),
-        );
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "API tokens cannot change user passwords" })),
+        )
+            .into_response();
     }
     if body.new_password.len() < 6 {
         return (
@@ -861,15 +926,85 @@ async fn auth_password_handler(
                 "ok": false,
                 "error": "New password must be at least 6 characters",
             })),
-        );
+        )
+            .into_response();
     }
 
-    match state.core.set_admin_password(&body.new_password) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+    let auth_disabled = is_auth_disabled(&state.core);
+    let sec_cfg = state.core.get_config().console_security;
+    let ttl_secs = sec_cfg.session_ttl_hours.max(1) * 3600;
+
+    if auth_disabled || auth.username.eq_ignore_ascii_case("admin") {
+        if !auth_disabled && !state.core.verify_admin_password(&body.current_password) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "Current password is incorrect",
+                })),
+            )
+                .into_response();
+        }
+        return match state.core.set_admin_password(&body.new_password) {
+            Ok(()) => {
+                let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+                if !auth_disabled {
+                    let pw_tag = compute_password_tag(&state.core.current_admin_password_hash());
+                    let cookie = state.auth.build_set_cookie_header_with_role_and_pw(
+                        "admin",
+                        "super_admin",
+                        ttl_secs,
+                        &pw_tag,
+                    );
+                    attach_cookie_header(&mut resp, cookie);
+                }
+                resp
+            }
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response(),
+        };
+    }
+
+    let Some(mut user) = state.core.storage.get_user_by_username(&auth.username) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "User account not found" })),
+        )
+            .into_response();
+    };
+    if !verify_password(&body.current_password, &user.password_hash) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Current password is incorrect",
+            })),
+        )
+            .into_response();
+    }
+    user.password_hash = hash_password(&body.new_password);
+    user.must_change_password = false;
+    match state.core.storage.upsert_user(&user) {
+        Ok(()) => {
+            let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+            let pw_tag = compute_password_tag(&user.password_hash);
+            let cookie = state.auth.build_set_cookie_header_with_role_and_pw(
+                &user.username,
+                &user.role,
+                ttl_secs,
+                &pw_tag,
+            );
+            attach_cookie_header(&mut resp, cookie);
+            resp
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -1244,24 +1379,172 @@ async fn delete_stream_route_handler(
     }))
 }
 
-fn validate_site_delivery(site: &RouteConfig) -> Result<(), String> {
+fn resolve_normalized_path(raw: &str) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let p = PathBuf::from(raw);
+    let abs = if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p)
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn validate_static_root(
+    core: &NanoWafCore,
+    raw_root: &str,
+    caller_role: &str,
+) -> Result<(), (StatusCode, String)> {
+    let trimmed = raw_root.trim();
+    if trimmed.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "A static_root directory path is required for static sites".into(),
+        ));
+    }
+    if trimmed.contains('\0')
+        || std::path::Path::new(trimmed)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "static_root cannot contain null bytes or `..` traversal segments".into(),
+        ));
+    }
+
+    let resolved = resolve_normalized_path(trimmed);
+    let resolved_s = resolved.to_string_lossy();
+
+    // Unconditionally forbid OS root and sensitive system directories
+    if resolved.parent().is_none() || resolved_s == "/" {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "static_root cannot point to filesystem root".into(),
+        ));
+    }
+    for forbidden_prefix in [
+        "/etc",
+        "/private/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/boot",
+        "/root",
+        "/var/run",
+        "/private/var/run",
+        "/System",
+        "/usr",
+        "/bin",
+        "/sbin",
+    ] {
+        let fp = resolve_normalized_path(forbidden_prefix);
+        if resolved == fp || resolved.starts_with(&fp) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("static_root cannot point to sensitive system directory `{forbidden_prefix}`"),
+            ));
+        }
+    }
+
+    // Never allow serving NanoWAF's own certs, rules, config, or SQLite DB directories (nor any ancestor containing them)
+    let cfg = core.get_config();
+    let mut protected_dirs = vec![resolve_normalized_path(&cfg.server.certs_dir)];
+    if let Some(ref rd) = cfg.server.rules_dir {
+        if !rd.trim().is_empty() {
+            protected_dirs.push(resolve_normalized_path(rd));
+        }
+    }
+    if !cfg.storage.db_path.trim().is_empty() {
+        let db_p = resolve_normalized_path(&cfg.storage.db_path);
+        if let Some(parent) = db_p.parent() {
+            protected_dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Some(cfg_p) = core.config_path.read().as_ref() {
+        let cp = resolve_normalized_path(&cfg_p.display().to_string());
+        if let Some(parent) = cp.parent() {
+            protected_dirs.push(parent.to_path_buf());
+        }
+    }
+    for pdir in &protected_dirs {
+        if resolved == *pdir || resolved.starts_with(pdir) || pdir.starts_with(&resolved) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "static_root cannot overlap NanoWAF configuration, certificate, rule, or database directories".into(),
+            ));
+        }
+    }
+
+    // Enforce configured `static_base_dir` for all roles, or `./www` jail for non-super_admin roles
+    if let Some(ref base_raw) = cfg.server.static_base_dir {
+        if !base_raw.trim().is_empty() {
+            let base = resolve_normalized_path(base_raw.trim());
+            if !resolved.starts_with(&base) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "static_root must reside inside configured server.static_base_dir (`{}`)",
+                        base.display()
+                    ),
+                ));
+            }
+        }
+    } else if caller_role != "super_admin" {
+        let default_base = resolve_normalized_path("www");
+        if !resolved.starts_with(&default_base) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "Role `{caller_role}` may only configure static_root inside `{}` (or ask super_admin to set server.static_base_dir)",
+                    default_base.display()
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_site_delivery(
+    core: &NanoWafCore,
+    site: &RouteConfig,
+    caller_role: &str,
+) -> Result<(), (StatusCode, String)> {
     match site.site_type {
         SiteType::ReverseProxy => {
             if site.upstream.trim().is_empty()
                 && site.upstreams.iter().all(|u| u.trim().is_empty())
                 && site.upstream_targets.iter().all(|t| t.url.trim().is_empty())
             {
-                return Err("At least one upstream URL is required for reverse proxy sites".into());
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "At least one upstream URL is required for reverse proxy sites".into(),
+                ));
             }
         }
         SiteType::Static => {
-            if site.static_root.trim().is_empty() {
-                return Err("A static_root directory path is required for static sites".into());
-            }
+            validate_static_root(core, &site.static_root, caller_role)?;
         }
         SiteType::Redirect => {
             if site.redirect_url.trim().is_empty() {
-                return Err("A redirect_url is required for redirect sites".into());
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "A redirect_url is required for redirect sites".into(),
+                ));
             }
         }
     }
@@ -1270,6 +1553,7 @@ fn validate_site_delivery(site: &RouteConfig) -> Result<(), String> {
 
 async fn create_site_handler(
     State(state): State<AdminState>,
+    Extension(auth): Extension<AuthContext>,
     Json(raw): Json<Value>,
 ) -> impl IntoResponse {
     let mut site = match parse_site_payload(raw) {
@@ -1281,11 +1565,8 @@ async fn create_site_handler(
             );
         }
     };
-    if let Err(err) = validate_site_delivery(&site) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err })),
-        );
+    if let Err((st, err)) = validate_site_delivery(&state.core, &site, &auth.role) {
+        return (st, Json(json!({ "ok": false, "error": err })));
     }
     if site.name.trim().is_empty() {
         site.name = site
@@ -1336,6 +1617,7 @@ async fn create_site_handler(
 
 async fn update_site_handler(
     State(state): State<AdminState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     Json(raw): Json<Value>,
 ) -> impl IntoResponse {
@@ -1349,11 +1631,8 @@ async fn update_site_handler(
         }
     };
     site.id = id;
-    if let Err(err) = validate_site_delivery(&site) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err })),
-        );
+    if let Err((st, err)) = validate_site_delivery(&state.core, &site, &auth.role) {
+        return (st, Json(json!({ "ok": false, "error": err })));
     }
     if let Err(err) = normalize_and_validate_listen_ports(&state.core, &mut site) {
         return (
@@ -4168,6 +4447,7 @@ struct PublicServerSettings {
     audit_log_path: Option<String>,
     rules_dir: Option<String>,
     certs_dir: String,
+    static_base_dir: Option<String>,
     ssl_protocols: Vec<String>,
     ssl_cipher_profile: String,
     proxy_protocol_enabled: bool,
@@ -4209,6 +4489,7 @@ async fn get_system_settings_handler(
             audit_log_path: cfg.server.audit_log_path,
             rules_dir: cfg.server.rules_dir,
             certs_dir: cfg.server.certs_dir,
+            static_base_dir: cfg.server.static_base_dir,
             ssl_protocols: cfg.server.ssl_protocols,
             ssl_cipher_profile: cfg.server.ssl_cipher_profile,
             proxy_protocol_enabled: cfg.server.proxy_protocol_enabled,
@@ -4263,6 +4544,8 @@ struct ServerSettingsPatch {
     #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
     rules_dir: Option<Option<String>>,
     certs_dir: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    static_base_dir: Option<Option<String>>,
     ssl_protocols: Option<Vec<String>>,
     ssl_cipher_profile: Option<String>,
     proxy_protocol_enabled: Option<bool>,
@@ -4298,11 +4581,31 @@ fn merge_struct_patch<T: Serialize + serde::de::DeserializeOwned>(
 
 async fn update_system_settings_handler(
     State(state): State<AdminState>,
+    Extension(auth): Extension<AuthContext>,
     Json(patch): Json<SystemSettingsPatch>,
 ) -> impl IntoResponse {
     let current = state.core.get_config();
 
     if let Some(ref srv) = patch.server {
+        // Never permit disabling Admin Console authentication over HTTP API
+        if srv.admin_no_auth == Some(true) && !current.server.admin_no_auth {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "error": "Disabling Admin Console authentication via HTTP API is prohibited; use CLI --no-auth or local config file",
+                })),
+            );
+        }
+        if srv.static_base_dir.is_some() && auth.role != "super_admin" {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "error": "Only super_admin may modify server.static_base_dir",
+                })),
+            );
+        }
         if let Some(ref m) = srv.src_ip_mode {
             if !matches!(m.as_str(), "trusted_proxy" | "socket_ip" | "header") {
                 return (
@@ -4468,6 +4771,9 @@ async fn update_system_settings_handler(
                     cfg.server.certs_dir = v.trim().to_string();
                 }
             }
+            if let Some(v) = srv.static_base_dir {
+                cfg.server.static_base_dir = v;
+            }
             if let Some(v) = srv.ssl_protocols {
                 let cleaned: Vec<String> = v
                     .into_iter()
@@ -4486,8 +4792,8 @@ async fn update_system_settings_handler(
             if let Some(v) = srv.proxy_protocol_enabled {
                 cfg.server.proxy_protocol_enabled = v;
             }
-            if let Some(v) = srv.admin_no_auth {
-                cfg.server.admin_no_auth = v;
+            if let Some(false) = srv.admin_no_auth {
+                cfg.server.admin_no_auth = false;
             }
         }
         if let Some(s) = next_schema {
@@ -4868,36 +5174,66 @@ async fn tamper_diff_handler(
     )
 }
 
-async fn get_sso_handler(State(state): State<AdminState>) -> impl IntoResponse {
-    let mut sso = state.core.get_config().sso;
+fn redact_sso(mut sso: GlobalSsoConfig) -> GlobalSsoConfig {
     for u in &mut sso.users {
         u.password_hash = String::new();
     }
-    Json(sso)
+    for p in &mut sso.providers {
+        if !p.client_secret.is_empty() {
+            p.client_secret = "••••••••".to_string();
+        }
+        if !p.ldap_bind_password.is_empty() {
+            p.ldap_bind_password = "••••••••".to_string();
+        }
+    }
+    for eu in &mut sso.external_users {
+        eu.totp_secret = None;
+    }
+    sso
+}
+
+async fn get_sso_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(redact_sso(state.core.get_config().sso))
 }
 
 async fn update_sso_handler(
     State(state): State<AdminState>,
     Json(sso): Json<GlobalSsoConfig>,
 ) -> impl IntoResponse {
-    state.core.update_sso(sso);
-    let mut out = state.core.get_config().sso;
-    for u in &mut out.users {
-        u.password_hash = String::new();
+    match state.core.update_sso(sso) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "sso": redact_sso(state.core.get_config().sso) })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
     }
-    Json(json!({ "ok": true, "sso": out }))
+}
+
+fn redact_alerts(mut alerts: AlertConfig) -> AlertConfig {
+    for ch in &mut alerts.channels {
+        if ch.secret.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
+            ch.secret = Some("••••••••".to_string());
+        }
+        if ch.kind.eq_ignore_ascii_case("telegram") && !ch.endpoint.is_empty() {
+            ch.endpoint = "••••••••".to_string();
+        }
+    }
+    alerts
 }
 
 async fn get_alerts_handler(State(state): State<AdminState>) -> impl IntoResponse {
-    Json(state.core.get_config().alerts)
+    Json(redact_alerts(state.core.get_config().alerts))
 }
 
 async fn update_alerts_handler(
     State(state): State<AdminState>,
     Json(alerts): Json<AlertConfig>,
 ) -> impl IntoResponse {
-    state.core.update_alerts(alerts.clone());
-    Json(json!({ "ok": true, "alerts": alerts }))
+    state.core.update_alerts(alerts);
+    Json(json!({ "ok": true, "alerts": redact_alerts(state.core.get_config().alerts) }))
 }
 
 async fn test_alert_handler(
@@ -5069,6 +5405,7 @@ async fn list_api_tokens_handler(State(state): State<AdminState>) -> impl IntoRe
                 "id": t.id,
                 "name": t.name,
                 "prefix": t.prefix,
+                "role": t.role,
                 "enabled": t.enabled,
                 "created_at": t.created_at,
                 "last_used_at": t.last_used_at,
@@ -5082,13 +5419,32 @@ async fn list_api_tokens_handler(State(state): State<AdminState>) -> impl IntoRe
 struct CreateTokenPayload {
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    role: Option<String>,
 }
 
 async fn create_api_token_handler(
     State(state): State<AdminState>,
+    Extension(auth): Extension<AuthContext>,
     Json(body): Json<CreateTokenPayload>,
 ) -> impl IntoResponse {
-    let (plain, meta) = state.core.create_api_token(body.name);
+    let requested_role = body
+        .role
+        .as_deref()
+        .map(normalize_role)
+        .unwrap_or_else(|| "admin".to_string());
+    if role_rank(&requested_role) > role_rank(&auth.role) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": format!("Cannot issue API token with role `{requested_role}` exceeding caller role `{}`", auth.role),
+            })),
+        );
+    }
+    let (plain, meta) = state
+        .core
+        .create_api_token_with_role(body.name, requested_role);
     (
         StatusCode::OK,
         Json(json!({
@@ -5098,6 +5454,7 @@ async fn create_api_token_handler(
                 "id": meta.id,
                 "name": meta.name,
                 "prefix": meta.prefix,
+                "role": meta.role,
                 "enabled": meta.enabled,
                 "created_at": meta.created_at,
                 "last_used_at": meta.last_used_at,
@@ -5114,8 +5471,17 @@ async fn delete_api_token_handler(
     Json(json!({ "ok": deleted, "deleted": deleted, "id": id }))
 }
 
+fn redact_console_security(mut sec: ConsoleSecurityConfig) -> ConsoleSecurityConfig {
+    if !sec.oidc_client_secret.is_empty() {
+        sec.oidc_client_secret = "••••••••".to_string();
+    }
+    sec
+}
+
 async fn get_console_security_handler(State(state): State<AdminState>) -> impl IntoResponse {
-    Json(state.core.get_config().console_security)
+    Json(redact_console_security(
+        state.core.get_config().console_security,
+    ))
 }
 
 async fn update_console_security_handler(
@@ -5136,8 +5502,11 @@ async fn update_console_security_handler(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    state.core.update_console_security(sec.clone());
-    Json(json!({ "ok": true, "console_security": sec }))
+    state.core.update_console_security(sec);
+    Json(json!({
+        "ok": true,
+        "console_security": redact_console_security(state.core.get_config().console_security)
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -5188,6 +5557,7 @@ fn default_true_b() -> bool {
 
 async fn create_console_user_handler(
     State(state): State<AdminState>,
+    Extension(auth): Extension<AuthContext>,
     Json(body): Json<CreateUserRequest>,
 ) -> impl IntoResponse {
     let uname = body.username.trim().to_string();
@@ -5195,6 +5565,19 @@ async fn create_console_user_handler(
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": "Username (>=2 chars) and password (>=6 chars) required" })),
+        );
+    }
+    if uname.contains('|') {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Username cannot contain `|` character" })),
+        );
+    }
+    let target_role = normalize_role(&body.role);
+    if target_role == "super_admin" && auth.role != "super_admin" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Only super_admin may create a super_admin user" })),
         );
     }
     if state.core.storage.get_user_by_username(&uname).is_some() {
@@ -5207,7 +5590,7 @@ async fn create_console_user_handler(
         id: format!("user-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
         username: uname,
         password_hash: hash_password(&body.password),
-        role: normalize_role(&body.role),
+        role: target_role,
         enabled: body.enabled,
         totp_secret: None,
         totp_enabled: false,
@@ -5241,6 +5624,7 @@ struct UpdateUserRequest {
 
 async fn update_console_user_handler(
     State(state): State<AdminState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     Json(body): Json<UpdateUserRequest>,
 ) -> impl IntoResponse {
@@ -5250,9 +5634,22 @@ async fn update_console_user_handler(
             Json(json!({ "ok": false, "error": "User not found" })),
         );
     };
+    if (user.role == "super_admin" || user.username == "admin") && auth.role != "super_admin" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Only super_admin may modify a super_admin account" })),
+        );
+    }
     if let Some(r) = body.role {
+        let next_role = normalize_role(&r);
+        if next_role == "super_admin" && auth.role != "super_admin" {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Only super_admin may grant the super_admin role" })),
+            );
+        }
         if user.username != "admin" {
-            user.role = normalize_role(&r);
+            user.role = next_role;
         }
     }
     if let Some(en) = body.enabled {
@@ -5294,6 +5691,7 @@ async fn update_console_user_handler(
 
 async fn delete_console_user_handler(
     State(state): State<AdminState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     if let Some(u) = state.core.storage.get_user_by_id(&id) {
@@ -5301,6 +5699,12 @@ async fn delete_console_user_handler(
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "ok": false, "error": "Built-in super_admin `admin` cannot be deleted" })),
+            );
+        }
+        if u.role == "super_admin" && auth.role != "super_admin" {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Only super_admin may delete a super_admin user" })),
             );
         }
     }
@@ -5313,6 +5717,7 @@ async fn delete_console_user_handler(
 
 async fn setup_user_totp_handler(
     State(state): State<AdminState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let Some(mut user) = state.core.storage.get_user_by_id(&id) else {
@@ -5321,6 +5726,12 @@ async fn setup_user_totp_handler(
             Json(json!({ "ok": false, "error": "User not found" })),
         );
     };
+    if (user.role == "super_admin" || user.username == "admin") && auth.role != "super_admin" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Only super_admin may configure TOTP for a super_admin account" })),
+        );
+    }
     let secret = generate_totp_secret_base32();
     let issuer = state.core.get_config().console_security.brand_name;
     let uri = build_otpauth_uri(&issuer, &user.username, &secret);
@@ -5344,6 +5755,7 @@ struct VerifyTotpRequest {
 
 async fn verify_user_totp_handler(
     State(state): State<AdminState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     Json(body): Json<VerifyTotpRequest>,
 ) -> impl IntoResponse {
@@ -5353,6 +5765,12 @@ async fn verify_user_totp_handler(
             Json(json!({ "ok": false, "error": "User not found" })),
         );
     };
+    if (user.role == "super_admin" || user.username == "admin") && auth.role != "super_admin" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Only super_admin may verify TOTP for a super_admin account" })),
+        );
+    }
     let Some(ref secret) = user.totp_secret else {
         return (
             StatusCode::BAD_REQUEST,
@@ -5375,8 +5793,15 @@ async fn verify_user_totp_handler(
 
 // --- Cluster Auto Sync Endpoints ---
 
+fn redact_cluster_config(mut cl: ClusterConfig) -> ClusterConfig {
+    if !cl.pairing_token.is_empty() {
+        cl.pairing_token = "••••••••".to_string();
+    }
+    cl
+}
+
 async fn get_cluster_handler(State(state): State<AdminState>) -> impl IntoResponse {
-    let cl = state.core.get_config().cluster;
+    let cl = redact_cluster_config(state.core.get_config().cluster);
     let slaves = state.core.cluster.list_slaves();
     Json(json!({
         "config": cl,
@@ -5387,14 +5812,39 @@ async fn get_cluster_handler(State(state): State<AdminState>) -> impl IntoRespon
 
 async fn update_cluster_handler(
     State(state): State<AdminState>,
+    Extension(auth): Extension<AuthContext>,
     Json(mut cl): Json<ClusterConfig>,
 ) -> impl IntoResponse {
     if !matches!(cl.role.as_str(), "standalone" | "master" | "slave") {
         cl.role = "standalone".to_string();
     }
     cl.sync_interval_secs = cl.sync_interval_secs.clamp(5, 3600);
+
+    let prev_cl = state.core.get_config().cluster;
+    let token_mutated = !cl.pairing_token.trim().is_empty()
+        && cl.pairing_token != "••••••••"
+        && cl.pairing_token != prev_cl.pairing_token;
+    if token_mutated && auth.role != "super_admin" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Only super_admin may modify the cluster pairing_token" })),
+        );
+    }
+    if cl.pairing_token == "••••••••" || cl.pairing_token.trim().is_empty() {
+        cl.pairing_token = prev_cl.pairing_token.clone();
+    }
     if cl.role == "master" && cl.pairing_token.trim().is_empty() {
-        cl.pairing_token = format!("nwcl_{}{}", uuid::Uuid::new_v4().simple(), &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        if auth.role != "super_admin" {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Only super_admin may initialize a cluster master pairing_token" })),
+            );
+        }
+        cl.pairing_token = format!(
+            "nwcl_{}{}",
+            uuid::Uuid::new_v4().simple(),
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
     }
     state.core.update_config(|cfg| {
         if cl.node_id.trim().is_empty() {
@@ -5402,10 +5852,25 @@ async fn update_cluster_handler(
         }
         cfg.cluster = cl.clone();
     });
-    Json(json!({ "ok": true, "config": state.core.get_config().cluster }))
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "config": redact_cluster_config(state.core.get_config().cluster)
+        })),
+    )
 }
 
-async fn regenerate_cluster_token_handler(State(state): State<AdminState>) -> impl IntoResponse {
+async fn regenerate_cluster_token_handler(
+    State(state): State<AdminState>,
+    Extension(auth): Extension<AuthContext>,
+) -> impl IntoResponse {
+    if auth.role != "super_admin" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Only super_admin may rotate the cluster pairing_token" })),
+        );
+    }
     let tok = format!(
         "nwcl_{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -5414,7 +5879,7 @@ async fn regenerate_cluster_token_handler(State(state): State<AdminState>) -> im
     state.core.update_config(|cfg| {
         cfg.cluster.pairing_token = tok.clone();
     });
-    Json(json!({ "ok": true, "pairing_token": tok }))
+    (StatusCode::OK, Json(json!({ "ok": true, "pairing_token": tok })))
 }
 
 fn check_cluster_token(headers: &HeaderMap, expected: &str) -> bool {
@@ -7374,5 +7839,333 @@ rules:
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_security_audit_admin_rbac_redaction_and_session_revocation() {
+        let mut cfg = AppConfig::default();
+        cfg.server.admin_no_auth = false;
+        cfg.server.admin_password_hash = Some(crate::config::hash_password("super-pass-123"));
+        cfg.cluster.role = "master".into();
+        cfg.cluster.pairing_token = "nwcl_super_secret_cluster_token".into();
+        cfg.console_security.oidc_enabled = true;
+        cfg.console_security.oidc_auth_url = "https://idp.example.com/authorize".into();
+        cfg.console_security.oidc_client_id = "nanowaf-console".into();
+        cfg.console_security.oidc_client_secret = "super-secret-oidc-key".into();
+        cfg.sso.providers.push(crate::config::ExternalAuthProvider {
+            id: "prov-oidc".into(),
+            name: "Corp OIDC".into(),
+            kind: "oidc".into(),
+            enabled: true,
+            client_id: "cid".into(),
+            client_secret: "super-secret-sso-provider".into(),
+            ldap_bind_password: "super-secret-ldap-pw".into(),
+            ..Default::default()
+        });
+        cfg.sso.external_users.push(crate::config::SsoUserApproval {
+            id: "extu-1".into(),
+            username: "ext_bob".into(),
+            email: "bob@example.com".into(),
+            provider_id: "prov-oidc".into(),
+            status: "approved".into(),
+            totp_secret: Some("JBSWY3DPEHPK3PXP".into()),
+            totp_enabled: true,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        });
+        cfg.alerts.channels.push(AlertChannel {
+            id: "ch-1".into(),
+            name: "DingTalk".into(),
+            kind: "dingtalk".into(),
+            enabled: true,
+            endpoint: "https://oapi.dingtalk.com/robot/send".into(),
+            secret: Some("SEC-super-secret-webhook".into()),
+            site_ids: Vec::new(),
+            categories: Vec::new(),
+            smtp_username: String::new(),
+            smtp_from: String::new(),
+            smtp_to: Vec::new(),
+            smtp_use_tls: false,
+            telegram_chat_id: String::new(),
+        });
+
+        let (addr, core) = spawn_test_admin(cfg).await;
+
+        // Login as super_admin
+        let (st, hdrs, _) = send_http(
+            addr,
+            "POST",
+            "/api/auth/login",
+            &[("content-type", "application/json")],
+            r#"{"username":"admin","password":"super-pass-123"}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let super_ck = extract_admin_cookie(&hdrs).unwrap();
+
+        // Create admin, operator, auditor, read_only users
+        for (uname, role) in [
+            ("subadmin", "admin"),
+            ("opsuser", "operator"),
+            ("auduser", "auditor"),
+            ("rouser", "read_only"),
+        ] {
+            let (st, _, body) = send_http(
+                addr,
+                "POST",
+                "/api/console/users",
+                &[("cookie", &super_ck), ("content-type", "application/json")],
+                &json!({"username": uname, "password": "user-pass-123", "role": role}).to_string(),
+            )
+            .await;
+            assert_eq!(st, 201, "create {uname}: {body}");
+        }
+
+        let login_as = |u: &'static str, p: &'static str| async move {
+            let (st, hdrs, body) = send_http(
+                addr,
+                "POST",
+                "/api/auth/login",
+                &[("content-type", "application/json")],
+                &json!({"username": u, "password": p}).to_string(),
+            )
+            .await;
+            assert_eq!(st, 200, "login {u}: {body}");
+            extract_admin_cookie(&hdrs).unwrap()
+        };
+
+        let admin_ck = login_as("subadmin", "user-pass-123").await;
+        let ops_ck = login_as("opsuser", "user-pass-123").await;
+        let aud_ck = login_as("auduser", "user-pass-123").await;
+        let ro_ck = login_as("rouser", "user-pass-123").await;
+
+        // 1. admin role CANNOT escalate to super_admin, tamper with built-in admin, or rotate cluster token
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/console/users",
+            &[("cookie", &admin_ck), ("content-type", "application/json")],
+            r#"{"username":"evil_sa","password":"evil-pass-123","role":"super_admin"}"#,
+        )
+        .await;
+        assert_eq!(st, 403, "admin must not create super_admin");
+
+        let (st, _, _) = send_http(
+            addr,
+            "PUT",
+            "/api/console/users/user-admin",
+            &[("cookie", &admin_ck), ("content-type", "application/json")],
+            r#"{"password":"hacked-password-123"}"#,
+        )
+        .await;
+        assert_eq!(st, 403, "admin must not reset super_admin password");
+
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/console/users/user-admin/totp/setup",
+            &[("cookie", &admin_ck)],
+            "",
+        )
+        .await;
+        assert_eq!(st, 403, "admin must not overwrite super_admin TOTP");
+
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/console/tokens",
+            &[("cookie", &admin_ck), ("content-type", "application/json")],
+            r#"{"name":"escalate","role":"super_admin"}"#,
+        )
+        .await;
+        assert_eq!(st, 403, "admin must not mint super_admin API token");
+
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/cluster/pairing-token",
+            &[("cookie", &admin_ck)],
+            "",
+        )
+        .await;
+        assert_eq!(st, 403, "admin must not rotate cluster pairing_token");
+
+        let (st, _, _) = send_http(
+            addr,
+            "PUT",
+            "/api/cluster",
+            &[("cookie", &admin_ck), ("content-type", "application/json")],
+            r#"{"role":"master","pairing_token":"attacker-controlled-token"}"#,
+        )
+        .await;
+        assert_eq!(st, 403, "admin must not overwrite cluster pairing_token");
+
+        // 2. Disabling admin auth via HTTP PUT /api/system/settings is ALWAYS prohibited
+        for ck in [&admin_ck, &super_ck] {
+            let (st, _, _) = send_http(
+                addr,
+                "PUT",
+                "/api/system/settings",
+                &[("cookie", ck), ("content-type", "application/json")],
+                r#"{"server":{"admin_no_auth":true}}"#,
+            )
+            .await;
+            assert_eq!(st, 403, "admin_no_auth=true via HTTP must be denied");
+        }
+        assert!(!core.get_config().server.admin_no_auth);
+
+        // 3. operator CANNOT create Static site pointing to `/` or `/etc`
+        for bad_root in ["/", "/etc", "../certs"] {
+            let (st, _, _) = send_http(
+                addr,
+                "POST",
+                "/api/sites",
+                &[("cookie", &ops_ck), ("content-type", "application/json")],
+                &json!({
+                    "name": "evil-static",
+                    "site_type": "static",
+                    "hosts": ["evil.local"],
+                    "static_root": bad_root
+                })
+                .to_string(),
+            )
+            .await;
+            assert!(
+                st == 400 || st == 403,
+                "operator static_root `{bad_root}` must be rejected, got {st}"
+            );
+        }
+
+        // 4. Low-privileged roles CANNOT read secret-bearing config endpoints
+        for ck in [&ops_ck, &aud_ck, &ro_ck] {
+            for ep in [
+                "/api/cluster",
+                "/api/console/security",
+                "/api/sso",
+                "/api/alerts",
+                "/api/ai",
+            ] {
+                let (st, _, _) = send_http(addr, "GET", ep, &[("cookie", ck)], "").await;
+                assert_eq!(st, 403, "low-priv role must be denied GET {ep}");
+            }
+        }
+
+        // 5. Even super_admin receives REDACTED secrets in GET responses
+        let (st, _, body) = send_http(addr, "GET", "/api/cluster", &[("cookie", &super_ck)], "").await;
+        assert_eq!(st, 200);
+        assert!(!body.contains("nwcl_super_secret_cluster_token"));
+        assert!(body.contains("••••••••"));
+
+        let (st, _, body) = send_http(addr, "GET", "/api/console/security", &[("cookie", &super_ck)], "").await;
+        assert_eq!(st, 200);
+        assert!(!body.contains("super-secret-oidc-key"));
+
+        let (st, _, body) = send_http(addr, "GET", "/api/sso", &[("cookie", &super_ck)], "").await;
+        assert_eq!(st, 200);
+        assert!(!body.contains("super-secret-sso-provider"));
+        assert!(!body.contains("super-secret-ldap-pw"));
+        assert!(!body.contains("JBSWY3DPEHPK3PXP"));
+
+        let (st, _, body) = send_http(addr, "GET", "/api/alerts", &[("cookie", &super_ck)], "").await;
+        assert_eq!(st, 200);
+        assert!(!body.contains("SEC-super-secret-webhook"));
+
+        // 6. PUT /api/sso rejects new SSO user with empty password
+        let (st, _, _) = send_http(
+            addr,
+            "PUT",
+            "/api/sso",
+            &[("cookie", &super_ck), ("content-type", "application/json")],
+            r#"{"enabled":true,"users":[{"username":"nopass","password_hash":""}]}"#,
+        )
+        .await;
+        assert_eq!(st, 400);
+
+        // 7. OIDC callback without matching state cookie + nonce is rejected (400)
+        let (st, _, _) = send_http(
+            addr,
+            "GET",
+            "/api/auth/oidc/callback?code=fake&state=forged",
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(st, 400);
+
+        // 8. POST /api/auth/password updates ONLY the current user (not built-in admin) and invalidates old session
+        let (st, pw_hdrs, _) = send_http(
+            addr,
+            "POST",
+            "/api/auth/password",
+            &[("cookie", &ops_ck), ("content-type", "application/json")],
+            r#"{"current_password":"user-pass-123","new_password":"ops-new-pass-456"}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(core.verify_admin_password("super-pass-123"), "admin password must remain untouched");
+        // Old ops_ck is immediately invalidated after password change!
+        let (st, _, _) = send_http(addr, "GET", "/api/stats", &[("cookie", &ops_ck)], "").await;
+        assert_eq!(st, 401, "old session cookie must be invalidated after password change");
+        // New cookie returned on password change works!
+        let new_ops_ck = extract_admin_cookie(&pw_hdrs).unwrap();
+        let (st, _, _) = send_http(addr, "GET", "/api/stats", &[("cookie", &new_ops_ck)], "").await;
+        assert_eq!(st, 200);
+
+        // 9. Logout revokes session server-side immediately
+        let (st, _, _) = send_http(addr, "POST", "/api/auth/logout", &[("cookie", &new_ops_ck)], "").await;
+        assert_eq!(st, 200);
+        let (st, _, _) = send_http(addr, "GET", "/api/stats", &[("cookie", &new_ops_ck)], "").await;
+        assert_eq!(st, 401, "revoked session cookie must be rejected after logout");
+
+        // 10. Live role downgrade takes effect immediately on existing cookie
+        let subadmin_rec = core.storage.get_user_by_username("subadmin").unwrap();
+        let (st, _, _) = send_http(
+            addr,
+            "PUT",
+            &format!("/api/console/users/{}", subadmin_rec.id),
+            &[("cookie", &super_ck), ("content-type", "application/json")],
+            r#"{"role":"read_only"}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        // Existing admin_ck now reflects downgraded read_only role -> write denied (403)!
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/mode",
+            &[("cookie", &admin_ck), ("content-type", "application/json")],
+            r#"{"mode":"block"}"#,
+        )
+        .await;
+        assert_eq!(st, 403, "downgraded user cookie must immediately lose write privileges");
+
+        // 11. Deleting or disabling user immediately invalidates existing cookie
+        let (st, _, _) = send_http(
+            addr,
+            "DELETE",
+            &format!("/api/console/users/{}", subadmin_rec.id),
+            &[("cookie", &super_ck)],
+            "",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (st, _, _) = send_http(addr, "GET", "/api/stats", &[("cookie", &admin_ck)], "").await;
+        assert_eq!(st, 401, "deleted user session must be rejected immediately");
+
+        // 12. metrics_require_auth and allow_ips apply to `/metrics` and `/`
+        core.update_config(|c| {
+            c.console_security.metrics_require_auth = true;
+        });
+        let (st, _, _) = send_http(addr, "GET", "/metrics", &[], "").await;
+        assert_eq!(st, 401, "/metrics must require auth when metrics_require_auth=true");
+        let (st, _, _) = send_http(addr, "GET", "/metrics", &[("cookie", &super_ck)], "").await;
+        assert_eq!(st, 200);
+
+        core.update_config(|c| {
+            c.console_security.allow_ips = vec!["198.51.100.1/32".into()];
+        });
+        let (st, _, _) = send_http(addr, "GET", "/metrics", &[("cookie", &super_ck)], "").await;
+        assert_eq!(st, 403, "allow_ips must protect /metrics");
+        let (st, _, _) = send_http(addr, "GET", "/", &[], "").await;
+        assert_eq!(st, 403, "allow_ips must protect /");
     }
 }

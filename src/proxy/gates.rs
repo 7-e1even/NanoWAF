@@ -6,8 +6,9 @@
 //! 5. Modern HTML Block & Rate-Limit Pages for browser clients
 
 use crate::config::{
-    bytes_to_hex, constant_time_eq, verify_password, CcAction, CcRule, CustomErrorPagesConfig,
-    IpFeedGroup, RouteConfig, SiteAuthConfig, SiteCaptchaConfig, SiteDynamicConfig,
+    bytes_to_hex, constant_time_eq, path_matches_prefix, verify_password, CcAction, CcRule,
+    CustomErrorPagesConfig, IpFeedGroup, RouteConfig, SiteAuthConfig, SiteCaptchaConfig,
+    SiteDynamicConfig,
 };
 use crate::normalize::ip_matches_any_cidr;
 use crate::proxy::vip::render_custom_html_template;
@@ -24,17 +25,30 @@ pub const CHALLENGE_VERIFY_PATH: &str = "/_nanowaf/challenge/verify";
 pub const SITE_AUTH_LOGIN_PATH: &str = "/_nanowaf/auth/login";
 pub const SITE_AUTH_LOGOUT_PATH: &str = "/_nanowaf/auth/logout";
 
-fn signing_secret() -> &'static [u8; 32] {
-    static SECRET: OnceLock<[u8; 32]> = OnceLock::new();
-    SECRET.get_or_init(|| {
-        let mut h = Sha256::new();
-        if let Ok(env_secret) = std::env::var("NANOWAF_SIGNING_SECRET") {
-            h.update(env_secret.as_bytes());
+pub fn derive_edge_signing_secret(env_secret: Option<&str>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    if let Some(secret) = env_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        h.update(b"nanowaf-edge-gates:");
+        h.update(secret.as_bytes());
+    } else {
+        let mut rng_bytes = [0u8; 32];
+        if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rng_bytes).is_ok()
+        {
+            h.update(b"nanowaf-edge-gates-rand:");
+            h.update(rng_bytes);
         } else {
             h.update(uuid::Uuid::new_v4().as_bytes());
             h.update(uuid::Uuid::new_v4().as_bytes());
         }
-        h.finalize().into()
+    }
+    h.finalize().into()
+}
+
+fn signing_secret() -> &'static [u8; 32] {
+    static SECRET: OnceLock<[u8; 32]> = OnceLock::new();
+    SECRET.get_or_init(|| {
+        let env_secret = std::env::var("NANOWAF_SIGNING_SECRET").ok();
+        derive_edge_signing_secret(env_secret.as_deref())
     })
 }
 
@@ -88,7 +102,7 @@ pub fn captcha_applies_to_path(cfg: &SiteCaptchaConfig, path: &str) -> bool {
     if cfg.paths.is_empty() {
         return true;
     }
-    cfg.paths.iter().any(|p| !p.is_empty() && path.starts_with(p))
+    cfg.paths.iter().any(|p| path_matches_prefix(path, p))
 }
 
 fn consumed_tickets() -> &'static DashMap<String, Instant> {
@@ -752,12 +766,13 @@ document.getElementById('verifyBtn').addEventListener('click', startVerify);
 // ---------------------------------------------------------------------------
 
 pub fn site_auth_applies_to_path(cfg: &SiteAuthConfig, path: &str) -> bool {
-    if !cfg.enabled || cfg.users.is_empty() {
+    // Fail-closed: if site authentication is enabled, require auth even if the user list is empty.
+    if !cfg.enabled {
         return false;
     }
     !cfg.exclude_paths
         .iter()
-        .any(|ex| !ex.is_empty() && path.starts_with(ex))
+        .any(|ex| path_matches_prefix(path, ex))
 }
 
 pub fn issue_site_auth_cookie(site_id: &str, username: &str, ttl_secs: u64) -> String {
@@ -1092,7 +1107,7 @@ impl CcLimiter {
             } else {
                 Some(format!("ccsite:{}:{}:{}", rule.id, route.id, entity))
             };
-            let path_matches = path.starts_with(&rule.path_prefix);
+            let path_matches = path_matches_prefix(path, &rule.path_prefix);
 
             // Check site-wide active ban even if current path differs from `rule.path_prefix`
             if let Some(ref sbk) = site_ban_key {
@@ -1161,7 +1176,7 @@ impl CcLimiter {
             if !status_hit {
                 continue;
             }
-            if !cc_rule_matches_site(rule, route) || !path.starts_with(&rule.path_prefix) {
+            if !cc_rule_matches_site(rule, route) || !path_matches_prefix(path, &rule.path_prefix) {
                 continue;
             }
             if cc_ip_is_exempt(client_ip, &rule.exempt_ip_groups, ip_groups) {
@@ -1665,5 +1680,54 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(evaluate_slide_telemetry(&linear_bot), Err("robotic_constant_velocity"));
+    }
+
+    #[test]
+    fn test_edge_secret_no_empty_fallback_and_site_auth_fail_closed_and_canonical_paths() {
+        use sha2::{Digest, Sha256};
+
+        // 1. Empty / whitespace NANOWAF_SIGNING_SECRET must NEVER degrade to SHA256("")
+        let sha256_empty: [u8; 32] = Sha256::digest(b"").into();
+        let s1 = derive_edge_signing_secret(Some(""));
+        let s2 = derive_edge_signing_secret(Some("   "));
+        let s3 = derive_edge_signing_secret(None);
+        assert_ne!(s1, sha256_empty);
+        assert_ne!(s2, sha256_empty);
+        assert_ne!(s1, s2, "Empty env secrets must derive fresh random keys");
+        assert_ne!(s2, s3);
+
+        // Non-empty secret is deterministic and domain-separated from raw SHA256(secret)
+        let explicit = derive_edge_signing_secret(Some("my-strong-secret"));
+        let explicit_again = derive_edge_signing_secret(Some("my-strong-secret"));
+        let raw_hash: [u8; 32] = Sha256::digest(b"my-strong-secret").into();
+        assert_eq!(explicit, explicit_again);
+        assert_ne!(explicit, raw_hash);
+
+        // 2. Site Auth fails CLOSED when enabled with empty users list
+        let empty_auth = SiteAuthConfig {
+            enabled: true,
+            users: Vec::new(),
+            exclude_paths: vec!["/public".into()],
+            ..Default::default()
+        };
+        assert!(site_auth_applies_to_path(&empty_auth, "/admin"));
+        assert!(!site_auth_applies_to_path(&empty_auth, "/public"));
+        assert!(!site_auth_applies_to_path(&empty_auth, "/public/logo.png"));
+
+        // 3. Segment boundary & canonical path prevent exclude_paths bypass
+        assert!(site_auth_applies_to_path(&empty_auth, "/public_secret"));
+        assert!(site_auth_applies_to_path(&empty_auth, "/public/../admin"));
+        assert!(site_auth_applies_to_path(&empty_auth, "//admin"));
+        assert!(site_auth_applies_to_path(&empty_auth, "/./admin"));
+        assert!(site_auth_applies_to_path(&empty_auth, "/%61dmin"));
+
+        // 4. Trailing FQDN dot normalized by strip_host_port
+        assert_eq!(crate::config::strip_host_port("admin.example.com."), "admin.example.com");
+        assert_eq!(crate::config::strip_host_port("Admin.Example.COM.:8080"), "admin.example.com");
+
+        // 5. verify_password rejects empty password or empty stored hash
+        assert!(!crate::config::verify_password("", ""));
+        assert!(!crate::config::verify_password("anything", ""));
+        assert!(!crate::config::verify_password("", "sha256$salt$deadbeef"));
     }
 }

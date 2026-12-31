@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const ADMIN_COOKIE_NAME: &str = "nanowaf_admin";
+pub const OIDC_STATE_COOKIE_NAME: &str = "nanowaf_oidc_state";
 pub const ADMIN_SESSION_TTL_SECS: u64 = 86_400;
 pub const LOGIN_MAX_FAILS: usize = 5;
 pub const LOGIN_FAIL_WINDOW_SECS: u64 = 300;
@@ -49,6 +50,27 @@ impl AdminState {
 pub struct SessionIdentity {
     pub username: String,
     pub role: String,
+    pub nonce: String,
+    pub pw_tag: String,
+    pub exp: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthContext {
+    pub username: String,
+    pub role: String,
+    pub is_api_token: bool,
+    pub auth_disabled: bool,
+}
+
+pub fn compute_password_tag(password_hash: &str) -> String {
+    if password_hash.is_empty() {
+        return "none".to_string();
+    }
+    let mut h = Sha256::new();
+    h.update(b"nanowaf-pw-tag:");
+    h.update(password_hash.as_bytes());
+    bytes_to_hex(&h.finalize())[..12].to_string()
 }
 
 struct LoginAttemptState {
@@ -68,6 +90,8 @@ impl LoginAttemptState {
 pub struct AdminAuthManager {
     secret: [u8; 32],
     attempts: DashMap<String, LoginAttemptState>,
+    revoked_nonces: DashMap<String, u64>,
+    oidc_states: DashMap<String, Instant>,
 }
 
 impl Default for AdminAuthManager {
@@ -79,30 +103,36 @@ impl Default for AdminAuthManager {
 impl AdminAuthManager {
     pub fn new() -> Self {
         let mut h = Sha256::new();
-        if let Ok(env_secret) = std::env::var("NANOWAF_SIGNING_SECRET") {
-            if !env_secret.trim().is_empty() {
-                h.update(b"nanowaf-admin-session:");
-                h.update(env_secret.as_bytes());
+        let env_secret = std::env::var("NANOWAF_SIGNING_SECRET").ok();
+        if let Some(secret) = env_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            h.update(b"nanowaf-admin-session:");
+            h.update(secret.as_bytes());
+        } else {
+            let mut rng_bytes = [0u8; 32];
+            if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rng_bytes)
+                .is_ok()
+            {
+                h.update(b"nanowaf-admin-session-rand:");
+                h.update(rng_bytes);
             } else {
                 h.update(uuid::Uuid::new_v4().as_bytes());
                 h.update(uuid::Uuid::new_v4().as_bytes());
             }
-        } else {
-            h.update(uuid::Uuid::new_v4().as_bytes());
-            h.update(uuid::Uuid::new_v4().as_bytes());
         }
         Self {
             secret: h.finalize().into(),
             attempts: DashMap::new(),
+            revoked_nonces: DashMap::new(),
+            oidc_states: DashMap::new(),
         }
     }
 
     pub fn issue_session_token(&self, username: &str) -> String {
-        self.issue_session_token_with_role(username, "super_admin", ADMIN_SESSION_TTL_SECS)
+        self.issue_session_token_with_role_and_pw(username, "super_admin", ADMIN_SESSION_TTL_SECS, "")
     }
 
     pub fn issue_session_token_with_ttl(&self, username: &str, ttl_secs: u64) -> String {
-        self.issue_session_token_with_role(username, "super_admin", ttl_secs)
+        self.issue_session_token_with_role_and_pw(username, "super_admin", ttl_secs, "")
     }
 
     pub fn issue_session_token_with_role(
@@ -111,10 +141,25 @@ impl AdminAuthManager {
         role: &str,
         ttl_secs: u64,
     ) -> String {
+        self.issue_session_token_with_role_and_pw(username, role, ttl_secs, "")
+    }
+
+    pub fn issue_session_token_with_role_and_pw(
+        &self,
+        username: &str,
+        role: &str,
+        ttl_secs: u64,
+        pw_tag: &str,
+    ) -> String {
         let now = now_unix_secs();
         let exp = now + ttl_secs.max(300);
         let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let payload = format!("{username}|{role}|{now}|{exp}|{}", &nonce[..16]);
+        let nonce_short = &nonce[..16];
+        let payload = if pw_tag.is_empty() {
+            format!("{username}|{role}|{now}|{exp}|{nonce_short}")
+        } else {
+            format!("{username}|{role}|{now}|{exp}|{nonce_short}|{pw_tag}")
+        };
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.as_bytes());
         let mac = self.hmac_sha256_hex(&format!("admin_session:{payload}"));
         format!("{encoded}.{mac}")
@@ -138,9 +183,15 @@ impl AdminAuthManager {
                 if now_unix_secs() > exp || parts[0].is_empty() {
                     return None;
                 }
+                if self.is_nonce_revoked(parts[3]) {
+                    return None;
+                }
                 Some(SessionIdentity {
                     username: parts[0].to_string(),
                     role: "super_admin".to_string(),
+                    nonce: parts[3].to_string(),
+                    pw_tag: String::new(),
+                    exp,
                 })
             }
             // RBAC 5-part format: username|role|iat|exp|nonce
@@ -149,13 +200,120 @@ impl AdminAuthManager {
                 if now_unix_secs() > exp || parts[0].is_empty() {
                     return None;
                 }
+                if self.is_nonce_revoked(parts[4]) {
+                    return None;
+                }
                 Some(SessionIdentity {
                     username: parts[0].to_string(),
                     role: parts[1].to_string(),
+                    nonce: parts[4].to_string(),
+                    pw_tag: String::new(),
+                    exp,
+                })
+            }
+            // Hardened 6-part format: username|role|iat|exp|nonce|pw_tag
+            6 => {
+                let exp = parts[3].parse::<u64>().ok()?;
+                if now_unix_secs() > exp || parts[0].is_empty() {
+                    return None;
+                }
+                if self.is_nonce_revoked(parts[4]) {
+                    return None;
+                }
+                Some(SessionIdentity {
+                    username: parts[0].to_string(),
+                    role: parts[1].to_string(),
+                    nonce: parts[4].to_string(),
+                    pw_tag: parts[5].to_string(),
+                    exp,
                 })
             }
             _ => None,
         }
+    }
+
+    pub fn revoke_nonce(&self, nonce: &str, exp: u64) {
+        if nonce.is_empty() {
+            return;
+        }
+        let now = now_unix_secs();
+        if self.revoked_nonces.len() > 4096 {
+            self.revoked_nonces.retain(|_, &mut e| e >= now);
+        }
+        self.revoked_nonces.insert(nonce.to_string(), exp);
+    }
+
+    pub fn is_nonce_revoked(&self, nonce: &str) -> bool {
+        if nonce.is_empty() {
+            return false;
+        }
+        if let Some(exp) = self.revoked_nonces.get(nonce) {
+            return now_unix_secs() <= *exp;
+        }
+        false
+    }
+
+    pub fn revoke_session_from_headers(&self, headers: &HeaderMap) {
+        if let Some(id) = self.resolve_session_identity(headers) {
+            self.revoke_nonce(&id.nonce, id.exp);
+        }
+    }
+
+    pub fn issue_oidc_state(&self) -> String {
+        let now = Instant::now();
+        if self.oidc_states.len() > 4096 {
+            self.oidc_states.retain(|_, exp| *exp > now);
+        }
+        let st = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            &uuid::Uuid::new_v4().simple().to_string()[..16]
+        );
+        self.oidc_states
+            .insert(st.clone(), now + Duration::from_secs(300));
+        st
+    }
+
+    pub fn consume_oidc_state(&self, state: &str) -> bool {
+        let Some((_, exp)) = self.oidc_states.remove(state.trim()) else {
+            return false;
+        };
+        Instant::now() <= exp
+    }
+
+    /// Resolve a session cookie AND verify live user status/role/password version against storage.
+    pub fn resolve_live_session(
+        &self,
+        headers: &HeaderMap,
+        core: &NanoWafCore,
+    ) -> Option<SessionIdentity> {
+        let mut id = self.resolve_session_identity(headers)?;
+        if self.is_nonce_revoked(&id.nonce) {
+            return None;
+        }
+        if let Some(db_user) = core.storage.get_user_by_username(&id.username) {
+            if !db_user.enabled {
+                return None;
+            }
+            if !id.pw_tag.is_empty() && id.pw_tag != "ext" {
+                let expected = compute_password_tag(&db_user.password_hash);
+                if !constant_time_eq(id.pw_tag.as_bytes(), expected.as_bytes()) {
+                    return None;
+                }
+            }
+            // Always reflect the user's current live role from storage (immediate downgrade/upgrade)
+            id.role = db_user.role;
+            return Some(id);
+        }
+        // Ephemeral external SSO session (user not persisted in local SQLite users table)
+        if id.pw_tag == "ext" {
+            let sec = core.get_config().console_security;
+            if sec.oidc_enabled || sec.cas_enabled {
+                return Some(id);
+            }
+        }
+        // Local user was deleted -> immediately invalidate session
+        None
     }
 
     pub fn verify_session_token(&self, token: &str) -> bool {
@@ -181,16 +339,33 @@ impl AdminAuthManager {
         None
     }
 
+    pub fn extract_named_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+        for value in headers.get_all(COOKIE) {
+            let Ok(cookie_str) = value.to_str() else {
+                continue;
+            };
+            for pair in cookie_str.split(';') {
+                let p = pair.trim();
+                if let Some((k, v)) = p.split_once('=') {
+                    if k.trim() == name {
+                        return Some(v.trim().to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn has_valid_session(&self, headers: &HeaderMap) -> bool {
         self.resolve_session_identity(headers).is_some()
     }
 
     pub fn build_set_cookie_header(&self, username: &str) -> HeaderValue {
-        self.build_set_cookie_header_with_role(username, "super_admin", ADMIN_SESSION_TTL_SECS)
+        self.build_set_cookie_header_with_role_and_pw(username, "super_admin", ADMIN_SESSION_TTL_SECS, "")
     }
 
     pub fn build_set_cookie_header_with_ttl(&self, username: &str, ttl_secs: u64) -> HeaderValue {
-        self.build_set_cookie_header_with_role(username, "super_admin", ttl_secs)
+        self.build_set_cookie_header_with_role_and_pw(username, "super_admin", ttl_secs, "")
     }
 
     pub fn build_set_cookie_header_with_role(
@@ -199,8 +374,18 @@ impl AdminAuthManager {
         role: &str,
         ttl_secs: u64,
     ) -> HeaderValue {
+        self.build_set_cookie_header_with_role_and_pw(username, role, ttl_secs, "")
+    }
+
+    pub fn build_set_cookie_header_with_role_and_pw(
+        &self,
+        username: &str,
+        role: &str,
+        ttl_secs: u64,
+        pw_tag: &str,
+    ) -> HeaderValue {
         let ttl = ttl_secs.max(300);
-        let token = self.issue_session_token_with_role(username, role, ttl);
+        let token = self.issue_session_token_with_role_and_pw(username, role, ttl, pw_tag);
         let raw = format!(
             "{ADMIN_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl}"
         );
@@ -210,6 +395,19 @@ impl AdminAuthManager {
     pub fn build_clear_cookie_header() -> HeaderValue {
         HeaderValue::from_static(
             "nanowaf_admin=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+        )
+    }
+
+    pub fn build_oidc_state_cookie(state: &str) -> HeaderValue {
+        let raw = format!(
+            "{OIDC_STATE_COOKIE_NAME}={state}; Path=/; HttpOnly; SameSite=Lax; Max-Age=300"
+        );
+        HeaderValue::from_str(&raw).expect("oidc state cookie is valid ASCII")
+    }
+
+    pub fn build_clear_oidc_state_cookie() -> HeaderValue {
+        HeaderValue::from_static(
+            "nanowaf_oidc_state=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
         )
     }
 
@@ -316,7 +514,7 @@ pub fn is_auth_disabled(core: &NanoWafCore) -> bool {
     )
 }
 
-fn is_public_path(path: &str) -> bool {
+fn is_public_path(path: &str, metrics_require_auth: bool) -> bool {
     if path == "/api/auth/me"
         || path == "/api/auth/login"
         || path == "/api/auth/logout"
@@ -334,12 +532,15 @@ fn is_public_path(path: &str) -> bool {
     if path == "/api/cluster/snapshot" || path == "/api/cluster/heartbeat" {
         return true;
     }
+    if path == "/metrics" {
+        return !metrics_require_auth;
+    }
     // Any API path (including malformed leading double-slash or traversal attempts) requires auth
     let trimmed = path.trim_start_matches('/');
     if trimmed == "api" || trimmed.starts_with("api/") || path.contains("..") {
         return false;
     }
-    // Static SPA assets, `/`, and `/metrics` are public
+    // Static SPA assets and `/` are public (still gated by `console_security.allow_ips` when configured)
     true
 }
 
@@ -391,41 +592,42 @@ fn extract_peer_ip_from_req(req: &Request) -> String {
 
 pub async fn require_auth_middleware(
     State(state): State<AdminState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
-    let path = req.uri().path();
-    let allow_ips = state.core.get_config().console_security.allow_ips;
-    if !allow_ips.is_empty() && path.starts_with("/api/") {
-        let peer_ip = extract_peer_ip_from_req(&req);
-        if !ip_matches_any_cidr(&peer_ip, &allow_ips) {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "error": format!("Client IP {peer_ip} is not in console allow_ips")
-                })),
-            )
-                .into_response();
-        }
+    let path_owned = req.uri().path().to_string();
+    let method_str = req.method().to_string();
+    let peer_ip = extract_peer_ip_from_req(&req);
+    let console_sec = state.core.get_config().console_security;
+
+    // Enforce console allow_ips across ALL paths (including `/metrics`, `/`, and `/api/*`)
+    if !console_sec.allow_ips.is_empty() && !ip_matches_any_cidr(&peer_ip, &console_sec.allow_ips) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("Client IP {peer_ip} is not in console allow_ips")
+            })),
+        )
+            .into_response();
     }
 
-    let method_str = req.method().to_string();
-    let path_owned = path.to_string();
-    let peer_ip = extract_peer_ip_from_req(&req);
     let is_mutating_api = path_owned.starts_with("/api/")
         && matches!(method_str.as_str(), "POST" | "PUT" | "DELETE" | "PATCH");
+    let public_path = is_public_path(&path_owned, console_sec.metrics_require_auth);
+    let auth_disabled = is_auth_disabled(&state.core);
 
-    let resolved_session = state.auth.resolve_session_identity(req.headers());
-    let has_api_tok = extract_api_token(req.headers())
-        .map(|tok| state.core.verify_api_token(tok))
-        .unwrap_or(false);
+    let resolved_session = state
+        .auth
+        .resolve_live_session(req.headers(), &state.core);
+    let api_tok_info = extract_api_token(req.headers())
+        .and_then(|tok| state.core.verify_api_token_with_role(tok));
 
-    if is_public_path(path) || is_auth_disabled(&state.core) || resolved_session.is_some() || has_api_tok {
-        let (actor, actor_role) = if let Some(ref s) = resolved_session {
-            // Enforce RBAC permission matrix on authenticated console users
+    if public_path || auth_disabled || resolved_session.is_some() || api_tok_info.is_some() {
+        let auth_ctx = if let Some(ref s) = resolved_session {
+            // Enforce live RBAC permission matrix on authenticated console users
             if path_owned.starts_with("/api/")
-                && !is_public_path(path)
+                && !public_path
                 && !role_allows(&s.role, &method_str, &path_owned)
             {
                 state.core.record_audit_log(
@@ -446,12 +648,61 @@ pub async fn require_auth_middleware(
                 )
                     .into_response();
             }
-            (s.username.clone(), s.role.clone())
-        } else if has_api_tok {
-            ("api-token".to_string(), "admin".to_string())
+            AuthContext {
+                username: s.username.clone(),
+                role: s.role.clone(),
+                is_api_token: false,
+                auth_disabled: false,
+            }
+        } else if let Some((ref tok_name, ref tok_role)) = api_tok_info {
+            // Enforce RBAC permission matrix on API tokens according to their assigned role
+            if path_owned.starts_with("/api/")
+                && !public_path
+                && !role_allows(tok_role, &method_str, &path_owned)
+            {
+                state.core.record_audit_log(
+                    &format!("api-token:{tok_name}"),
+                    tok_role,
+                    &peer_ip,
+                    &method_str,
+                    &path_owned,
+                    format!("RBAC denied API token {method_str} {path_owned}"),
+                    "forbidden(403)",
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("API token role `{}` does not have permission for {} {}", tok_role, method_str, path_owned)
+                    })),
+                )
+                    .into_response();
+            }
+            AuthContext {
+                username: format!("api-token:{tok_name}"),
+                role: tok_role.clone(),
+                is_api_token: true,
+                auth_disabled: false,
+            }
+        } else if auth_disabled {
+            AuthContext {
+                username: "admin".to_string(),
+                role: "super_admin".to_string(),
+                is_api_token: false,
+                auth_disabled: true,
+            }
         } else {
-            ("admin".to_string(), "super_admin".to_string())
+            AuthContext {
+                username: "anonymous".to_string(),
+                role: "read_only".to_string(),
+                is_api_token: false,
+                auth_disabled: false,
+            }
         };
+
+        let actor = auth_ctx.username.clone();
+        let actor_role = auth_ctx.role.clone();
+        req.extensions_mut().insert(auth_ctx);
 
         let resp = next.run(req).await;
         if is_mutating_api

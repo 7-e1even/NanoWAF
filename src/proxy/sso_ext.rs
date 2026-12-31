@@ -125,13 +125,13 @@ pub async fn exchange_oauth2_code(
         .ok_or_else(|| anyhow!("Token response missing access_token"))?;
 
     if eff_userinfo_url.is_empty() {
-        // Fallback: try decoding JWT `id_token` payload if present
+        // Fallback: try decoding JWT `id_token` payload if present (validating exp & aud)
         if let Some(id_tok) = tok_json.get("id_token").and_then(Value::as_str) {
-            if let Some(ident) = parse_jwt_identity(id_tok) {
+            if let Some(ident) = parse_jwt_identity(id_tok, client_id) {
                 return Ok(ident);
             }
         }
-        return Err(anyhow!("userinfo_url is not configured and no id_token claims found"));
+        return Err(anyhow!("userinfo_url is not configured and no valid id_token claims found"));
     }
 
     let auth_val = format!("Bearer {access_token}");
@@ -202,20 +202,43 @@ pub async fn validate_cas_ticket(
 }
 
 pub fn parse_cas_validate_xml(xml: &str) -> Result<ExternalIdentity> {
-    if !xml.contains("authenticationSuccess") {
+    let lower = xml.to_ascii_lowercase();
+    if lower.contains("<cas:authenticationfailure") || lower.contains("<authenticationfailure") {
         return Err(anyhow!("CAS authentication failed"));
     }
-    let user = extract_xml_tag(xml, "cas:user")
-        .or_else(|| extract_xml_tag(xml, "user"))
+    let success_body = extract_xml_block(xml, "cas:authenticationSuccess")
+        .or_else(|| extract_xml_block(xml, "authenticationSuccess"))
+        .ok_or_else(|| anyhow!("CAS authentication failed: missing authenticationSuccess element"))?;
+    let user = extract_xml_tag(success_body, "cas:user")
+        .or_else(|| extract_xml_tag(success_body, "user"))
         .ok_or_else(|| anyhow!("CAS XML missing <cas:user>"))?;
-    let email = extract_xml_tag(xml, "cas:mail")
-        .or_else(|| extract_xml_tag(xml, "cas:email"))
+    if user.chars().any(|c| matches!(c, '<' | '>' | '&' | '"' | '\'') || c.is_control() || c.is_whitespace()) {
+        return Err(anyhow!("CAS XML contains invalid characters in username"));
+    }
+    let email = extract_xml_tag(success_body, "cas:mail")
+        .or_else(|| extract_xml_tag(success_body, "cas:email"))
         .unwrap_or_default();
     Ok(ExternalIdentity {
         username: user.clone(),
         email,
         display_name: user,
     })
+}
+
+fn extract_xml_block<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let start_pos = xml.find(&open_prefix)?;
+    let after_name = &xml[start_pos + open_prefix.len()..];
+    // Next character after tag name must be '>' or whitespace (attributes)
+    let first = after_name.chars().next()?;
+    if first != '>' && !first.is_ascii_whitespace() {
+        return None;
+    }
+    let gt_rel = after_name.find('>')?;
+    let body_start = start_pos + open_prefix.len() + gt_rel + 1;
+    let end_rel = xml[body_start..].find(&close_tag)?;
+    Some(&xml[body_start..body_start + end_rel])
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
@@ -231,19 +254,54 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     }
 }
 
-fn parse_jwt_identity(jwt: &str) -> Option<ExternalIdentity> {
+fn parse_jwt_identity(jwt: &str, expected_aud: &str) -> Option<ExternalIdentity> {
     use base64::Engine;
-    let payload_b64 = jwt.split('.').nth(1)?;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut segs = jwt.split('.');
+    let _hdr = segs.next()?;
+    let payload_b64 = segs.next()?;
+    let _sig = segs.next()?;
+    if segs.next().is_some() {
+        return None;
+    }
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload_b64)
         .ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(exp) = v.get("exp").and_then(Value::as_u64) {
+        if now > exp + 60 {
+            return None;
+        }
+    }
+    if !expected_aud.trim().is_empty() {
+        if let Some(aud_val) = v.get("aud") {
+            let aud_ok = match aud_val {
+                Value::String(s) => s == expected_aud.trim(),
+                Value::Array(arr) => arr
+                    .iter()
+                    .any(|item| item.as_str() == Some(expected_aud.trim())),
+                _ => false,
+            };
+            if !aud_ok {
+                return None;
+            }
+        }
+    }
     let username = v
         .get("preferred_username")
         .or_else(|| v.get("email"))
         .or_else(|| v.get("sub"))
         .and_then(Value::as_str)?
+        .trim()
         .to_string();
+    if username.is_empty() {
+        return None;
+    }
     let email = v
         .get("email")
         .and_then(Value::as_str)
@@ -530,5 +588,40 @@ mod tests {
         let id = parse_cas_validate_xml(xml).unwrap();
         assert_eq!(id.username, "bob");
         assert_eq!(id.email, "bob@corp.local");
+
+        // CAS failure response echoing spoofed success string MUST be rejected
+        let spoofed_fail = r#"<cas:serviceResponse><cas:authenticationFailure code="INVALID_TICKET">Ticket 'authenticationSuccess<cas:user>admin</cas:user>' not recognized</cas:authenticationFailure></cas:serviceResponse>"#;
+        assert!(parse_cas_validate_xml(spoofed_fail).is_err());
+
+        // Missing closing authenticationSuccess element MUST be rejected
+        let malformed = r#"<cas:serviceResponse>authenticationSuccess<cas:user>admin</cas:user></cas:serviceResponse>"#;
+        assert!(parse_cas_validate_xml(malformed).is_err());
+
+        // JWT exp & aud validation
+        use base64::Engine;
+        let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s.as_bytes());
+        let hdr = b64(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let expired_jwt = format!(
+            "{hdr}.{}.sig",
+            b64(r#"{"sub":"alice","aud":"my-client","exp":1000}"#)
+        );
+        assert!(parse_jwt_identity(&expired_jwt, "my-client").is_none());
+
+        let wrong_aud_jwt = format!(
+            "{hdr}.{}.sig",
+            b64(r#"{"sub":"alice","aud":"other-client","exp":4102444800}"#)
+        );
+        assert!(parse_jwt_identity(&wrong_aud_jwt, "my-client").is_none());
+
+        let valid_jwt = format!(
+            "{hdr}.{}.sig",
+            b64(r#"{"preferred_username":"alice","aud":"my-client","exp":4102444800}"#)
+        );
+        assert_eq!(
+            parse_jwt_identity(&valid_jwt, "my-client")
+                .unwrap()
+                .username,
+            "alice"
+        );
     }
 }

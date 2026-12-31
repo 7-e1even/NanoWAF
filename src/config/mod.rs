@@ -1061,12 +1061,18 @@ pub struct ApiTokenConfig {
     pub name: String,
     pub prefix: String,
     pub token_hash: String,
+    #[serde(default = "default_api_token_role")]
+    pub role: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
     pub last_used_at: Option<String>,
+}
+
+fn default_api_token_role() -> String {
+    "admin".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1084,6 +1090,8 @@ pub struct ConsoleSecurityConfig {
     pub session_ttl_hours: u64,
     /// Optional IP/CIDR allowlist restricting access to the Admin Console (empty = unrestricted)
     pub allow_ips: Vec<String>,
+    /// Require Admin authentication (session cookie or API token) for `/metrics`
+    pub metrics_require_auth: bool,
     /// Optional Console OIDC third-party login
     pub oidc_enabled: bool,
     pub oidc_auth_url: String,
@@ -1114,6 +1122,7 @@ impl Default for ConsoleSecurityConfig {
             lockout_secs: 60,
             session_ttl_hours: 24,
             allow_ips: Vec::new(),
+            metrics_require_auth: false,
             oidc_enabled: false,
             oidc_auth_url: String::new(),
             oidc_token_url: String::new(),
@@ -1650,6 +1659,7 @@ impl AppConfig {
         local_port: Option<u16>,
     ) -> &RouteConfig {
         let norm_host = raw_host.map(strip_host_port);
+        let canon_path = crate::normalize::canonicalize_path(path);
         let default_port = parse_listen_host_port(&self.server.proxy_listen).1;
         let mut best: Option<(&RouteConfig, u8, u8, usize)> = None;
 
@@ -1673,7 +1683,7 @@ impl AppConfig {
                 }
                 None => 1,
             };
-            if !path.starts_with(&route.path_prefix) {
+            if !path_matches_prefix(&canon_path, &route.path_prefix) {
                 continue;
             }
             let host_rank = match_host_rank(&route.hosts, norm_host.as_deref());
@@ -1817,6 +1827,33 @@ pub fn is_loopback_ip(raw_ip: &str) -> bool {
     false
 }
 
+/// Canonical, segment-boundary-aware path prefix match (ASCII case-insensitive).
+/// Prevents bypasses via `//`, `/./`, `/%61dmin`, `/admin;param`, `/Admin`, or `/public_secret` matching `/public`.
+pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    let p_raw = prefix.trim();
+    if p_raw.is_empty() {
+        return false;
+    }
+    let canon_path = crate::normalize::canonicalize_path(path);
+    let path_l = canon_path.to_ascii_lowercase();
+    if p_raw == "/" {
+        return path_l.starts_with('/');
+    }
+    let explicit_trailing_slash = p_raw.ends_with('/');
+    let canon_prefix = crate::normalize::canonicalize_path(p_raw);
+    let pref_l = canon_prefix.to_ascii_lowercase();
+    if pref_l == "/" {
+        return path_l.starts_with('/');
+    }
+    if explicit_trailing_slash {
+        let with_slash = format!("{pref_l}/");
+        path_l.starts_with(&with_slash)
+    } else {
+        path_l == pref_l
+            || (path_l.starts_with(&pref_l) && path_l.as_bytes().get(pref_l.len()) == Some(&b'/'))
+    }
+}
+
 pub fn strip_host_port(host: &str) -> String {
     let trimmed = host.trim().to_ascii_lowercase();
     if trimmed.starts_with('[') {
@@ -1825,12 +1862,11 @@ pub fn strip_host_port(host: &str) -> String {
         }
         return trimmed;
     }
-    match trimmed.rsplit_once(':') {
-        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
-            h.to_string()
-        }
-        _ => trimmed,
-    }
+    let without_port = match trimmed.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => trimmed.as_str(),
+    };
+    without_port.trim_end_matches('.').to_string()
 }
 
 /// Returns host match specificity: 3 = exact domain, 2 = wildcard (`*.example.com`), 1 = catch-all (`*`/empty), 0 = no match.
@@ -1840,14 +1876,15 @@ pub fn match_host_rank(patterns: &[String], req_host: Option<&str>) -> u8 {
     }
     let mut best = 0u8;
     for pat in patterns {
-        let p = pat.trim().to_ascii_lowercase();
+        let p = pat.trim().to_ascii_lowercase().trim_end_matches('.').to_string();
         if p.is_empty() || p == "*" || p == "_" {
             best = best.max(1);
             continue;
         }
-        let Some(h) = req_host else {
+        let Some(h_raw) = req_host else {
             continue;
         };
+        let h = h_raw.trim_end_matches('.');
         if p == h {
             return 3;
         }
@@ -1870,11 +1907,18 @@ pub fn hash_password(plain: &str) -> String {
 }
 
 pub fn verify_password(plain: &str, stored: &str) -> bool {
+    if plain.is_empty() || stored.is_empty() {
+        return false;
+    }
     if let Some(rest) = stored.strip_prefix("sha256$") {
         if let Some((salt, expected_hex)) = rest.split_once('$') {
+            if salt.is_empty() || expected_hex.is_empty() {
+                return false;
+            }
             let actual = salted_sha256_rounds(salt, plain);
             return constant_time_eq(actual.as_bytes(), expected_hex.as_bytes());
         }
+        return false;
     }
     constant_time_eq(plain.as_bytes(), stored.as_bytes())
 }
@@ -1919,6 +1963,8 @@ pub struct ServerConfig {
     pub rules_dir: Option<String>,
     /// Directory storing uploaded or self-signed SSL certificates (`certs/`)
     pub certs_dir: String,
+    /// Optional base directory restricting `static_root` for Static sites created via Admin API
+    pub static_base_dir: Option<String>,
     /// Optional path to write persistent JSONL security audit logs
     pub audit_log_path: Option<String>,
     /// Optional HTTPS TLS certificate & private key PEM paths for direct TLS termination
@@ -1974,6 +2020,7 @@ impl Default for ServerConfig {
             mode: GuardMode::Deceive,
             rules_dir: Some("rules".to_string()),
             certs_dir: "certs".to_string(),
+            static_base_dir: None,
             audit_log_path: None,
             tls_cert_path: None,
             tls_key_path: None,

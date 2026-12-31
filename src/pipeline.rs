@@ -76,6 +76,10 @@ pub struct NanoWafCore {
     pub updater: Arc<UpgradeManager>,
     /// Last observed tampered response per `(site_id, normalized_path) -> (actual_sha256, body, observed_at)`
     pub tamper_last_observed: dashmap::DashMap<(String, String), (String, String, String)>,
+    /// Per-IP brute-force tracking for edge Site Auth / LDAP login endpoints
+    edge_login_attempts: dashmap::DashMap<String, (std::collections::VecDeque<Instant>, Option<Instant>)>,
+    /// Single-use OAuth2/OIDC anti-CSRF state tokens for edge SSO (`state -> (provider_id, expires_at)`)
+    edge_oauth_states: dashmap::DashMap<String, (String, Instant)>,
     pub listeners_notify: Arc<tokio::sync::Notify>,
     pub listener_statuses: RwLock<Vec<ListenerStatus>>,
     pub stream_listeners_notify: Arc<tokio::sync::Notify>,
@@ -211,6 +215,8 @@ impl NanoWafCore {
             cluster: Arc::new(ClusterRegistry::new()),
             updater: Arc::new(UpgradeManager::new()),
             tamper_last_observed: dashmap::DashMap::new(),
+            edge_login_attempts: dashmap::DashMap::new(),
+            edge_oauth_states: dashmap::DashMap::new(),
             listeners_notify: Arc::new(tokio::sync::Notify::new()),
             listener_statuses: RwLock::new(Vec::new()),
             stream_listeners_notify: Arc::new(tokio::sync::Notify::new()),
@@ -360,6 +366,10 @@ impl NanoWafCore {
 
     pub fn verify_admin_password(&self, plain: &str) -> bool {
         verify_password(plain, &self.admin_password_hash.read())
+    }
+
+    pub fn current_admin_password_hash(&self) -> String {
+        self.admin_password_hash.read().clone()
     }
 
     pub fn set_admin_password(&self, new_plain: &str) -> Result<()> {
@@ -850,26 +860,152 @@ impl NanoWafCore {
         });
     }
 
-    pub fn update_sso(&self, mut sso: GlobalSsoConfig) {
+    pub fn check_edge_login_lockout(&self, ip: &str) -> Option<u64> {
+        let now = Instant::now();
+        if let Some(mut entry) = self.edge_login_attempts.get_mut(ip) {
+            if let Some(until) = entry.1 {
+                if now < until {
+                    return Some(until.duration_since(now).as_secs().max(1));
+                }
+                entry.1 = None;
+            }
+        }
+        None
+    }
+
+    pub fn record_edge_login_failure(&self, ip: &str) -> Option<u64> {
+        let now = Instant::now();
+        let window = std::time::Duration::from_secs(300);
+        let cutoff = now.checked_sub(window).unwrap_or(now);
+        if self.edge_login_attempts.len() >= 10_000 && !self.edge_login_attempts.contains_key(ip) {
+            self.edge_login_attempts.retain(|_, (fails, locked)| {
+                locked.map(|u| now < u).unwrap_or(false)
+                    || fails.back().map(|&ts| ts >= cutoff).unwrap_or(false)
+            });
+        }
+        let mut entry = self
+            .edge_login_attempts
+            .entry(ip.to_string())
+            .or_insert_with(|| (std::collections::VecDeque::with_capacity(6), None));
+        while let Some(&ts) = entry.0.front() {
+            if ts < cutoff {
+                entry.0.pop_front();
+            } else {
+                break;
+            }
+        }
+        entry.0.push_back(now);
+        if entry.0.len() >= 5 {
+            let lock_secs = 60u64;
+            entry.1 = Some(now + std::time::Duration::from_secs(lock_secs));
+            entry.0.clear();
+            return Some(lock_secs);
+        }
+        None
+    }
+
+    pub fn record_edge_login_success(&self, ip: &str) {
+        self.edge_login_attempts.remove(ip);
+    }
+
+    pub fn issue_edge_oauth_state(&self, provider_id: &str) -> String {
+        let now = Instant::now();
+        if self.edge_oauth_states.len() > 4096 {
+            self.edge_oauth_states.retain(|_, (_, exp)| *exp > now);
+        }
+        let tok = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            &uuid::Uuid::new_v4().simple().to_string()[..16]
+        );
+        self.edge_oauth_states.insert(
+            tok.clone(),
+            (
+                provider_id.to_string(),
+                now + std::time::Duration::from_secs(300),
+            ),
+        );
+        tok
+    }
+
+    pub fn consume_edge_oauth_state(&self, state: &str, provider_id: &str) -> bool {
+        let Some((_, (pid, exp))) = self.edge_oauth_states.remove(state.trim()) else {
+            return false;
+        };
+        Instant::now() <= exp && pid == provider_id
+    }
+
+    pub fn update_sso(&self, mut sso: GlobalSsoConfig) -> std::result::Result<(), String> {
         {
             let mut cfg = self.config.write();
-            let existing = cfg.sso.users.clone();
+            let existing_users = cfg.sso.users.clone();
+            let existing_providers = cfg.sso.providers.clone();
+            let existing_ext_users = cfg.sso.external_users.clone();
+
+            sso.users.retain(|u| !u.username.trim().is_empty());
             for u in &mut sso.users {
-                if u.password_hash.is_empty() {
-                    if let Some(prev) = existing.iter().find(|p| p.username == u.username) {
+                u.username = u.username.trim().to_string();
+                if u.password_hash.trim().is_empty() {
+                    if let Some(prev) = existing_users.iter().find(|p| p.username == u.username) {
                         u.password_hash = prev.password_hash.clone();
+                    } else {
+                        return Err(format!(
+                            "Password is required for new SSO user `{}`",
+                            u.username
+                        ));
                     }
                 } else if !u.password_hash.starts_with("sha256$") {
                     u.password_hash = hash_password(&u.password_hash);
                 }
             }
+
+            // Preserve redacted secrets on existing external providers
+            for p in &mut sso.providers {
+                if let Some(prev) = existing_providers.iter().find(|ep| ep.id == p.id) {
+                    if p.client_secret == "••••••••" || p.client_secret.trim().is_empty() {
+                        p.client_secret = prev.client_secret.clone();
+                    }
+                    if p.ldap_bind_password == "••••••••" || p.ldap_bind_password.trim().is_empty() {
+                        p.ldap_bind_password = prev.ldap_bind_password.clone();
+                    }
+                }
+            }
+
+            // Preserve existing TOTP secrets on external users when redacted
+            for eu in &mut sso.external_users {
+                if eu.totp_secret.is_none() || eu.totp_secret.as_deref() == Some("••••••••") {
+                    if let Some(prev) = existing_ext_users.iter().find(|x| {
+                        (!eu.id.is_empty() && x.id == eu.id)
+                            || (x.provider_id == eu.provider_id
+                                && x.username.eq_ignore_ascii_case(&eu.username))
+                    }) {
+                        eu.totp_secret = prev.totp_secret.clone();
+                    }
+                }
+            }
+
             cfg.sso = sso;
         }
         let _ = self.persist_config();
+        Ok(())
     }
 
-    pub fn update_alerts(&self, alerts: AlertConfig) {
-        self.config.write().alerts = alerts;
+    pub fn update_alerts(&self, mut alerts: AlertConfig) {
+        {
+            let mut cfg = self.config.write();
+            let existing = cfg.alerts.channels.clone();
+            for ch in &mut alerts.channels {
+                if let Some(prev) = existing.iter().find(|e| e.id == ch.id) {
+                    if ch.secret.as_deref() == Some("••••••••") {
+                        ch.secret = prev.secret.clone();
+                    }
+                    if ch.kind.eq_ignore_ascii_case("telegram") && ch.endpoint == "••••••••" {
+                        ch.endpoint = prev.endpoint.clone();
+                    }
+                }
+            }
+            cfg.alerts = alerts;
+        }
         let _ = self.persist_config();
     }
 
@@ -878,8 +1014,14 @@ impl NanoWafCore {
         let _ = self.persist_config();
     }
 
-    pub fn update_console_security(&self, sec: ConsoleSecurityConfig) {
-        self.config.write().console_security = sec;
+    pub fn update_console_security(&self, mut sec: ConsoleSecurityConfig) {
+        {
+            let mut cfg = self.config.write();
+            if sec.oidc_client_secret == "••••••••" || sec.oidc_client_secret.trim().is_empty() {
+                sec.oidc_client_secret = cfg.console_security.oidc_client_secret.clone();
+            }
+            cfg.console_security = sec;
+        }
         let _ = self.persist_config();
     }
 
@@ -969,6 +1111,14 @@ impl NanoWafCore {
     }
 
     pub fn create_api_token(&self, name: String) -> (String, ApiTokenConfig) {
+        self.create_api_token_with_role(name, "admin".to_string())
+    }
+
+    pub fn create_api_token_with_role(
+        &self,
+        name: String,
+        role: String,
+    ) -> (String, ApiTokenConfig) {
         let raw_token = format!(
             "nw_api_{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -976,6 +1126,7 @@ impl NanoWafCore {
         );
         let prefix = format!("{}...", &raw_token[..14]);
         let token_hash = sha256_hex(raw_token.as_bytes());
+        let norm_role = crate::admin::rbac::normalize_role(&role);
         let entry = ApiTokenConfig {
             id: format!("tok-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
             name: if name.trim().is_empty() {
@@ -985,6 +1136,7 @@ impl NanoWafCore {
             },
             prefix,
             token_hash,
+            role: norm_role,
             enabled: true,
             created_at: Utc::now().to_rfc3339(),
             last_used_at: None,
@@ -995,25 +1147,36 @@ impl NanoWafCore {
     }
 
     pub fn verify_api_token(&self, raw: &str) -> bool {
+        self.verify_api_token_with_role(raw).is_some()
+    }
+
+    pub fn verify_api_token_with_role(&self, raw: &str) -> Option<(String, String)> {
         let hash = sha256_hex(raw.trim().as_bytes());
-        let mut matched_id: Option<String> = None;
+        let mut matched: Option<(String, String, String)> = None;
         {
             let cfg = self.config.read();
             for tok in &cfg.api_tokens {
-                if tok.enabled && crate::config::constant_time_eq(tok.token_hash.as_bytes(), hash.as_bytes()) {
-                    matched_id = Some(tok.id.clone());
+                if tok.enabled
+                    && crate::config::constant_time_eq(tok.token_hash.as_bytes(), hash.as_bytes())
+                {
+                    let role = if tok.role.trim().is_empty() {
+                        "admin".to_string()
+                    } else {
+                        crate::admin::rbac::normalize_role(&tok.role)
+                    };
+                    matched = Some((tok.id.clone(), tok.name.clone(), role));
                     break;
                 }
             }
         }
-        if let Some(id) = matched_id {
+        if let Some((id, name, role)) = matched {
             let mut cfg = self.config.write();
             if let Some(tok) = cfg.api_tokens.iter_mut().find(|t| t.id == id) {
                 tok.last_used_at = Some(Utc::now().to_rfc3339());
             }
-            return true;
+            return Some((name, role));
         }
-        false
+        None
     }
 
     pub fn delete_api_token(&self, id: &str) -> bool {

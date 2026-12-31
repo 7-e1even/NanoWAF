@@ -217,20 +217,24 @@ fn spawn_stream_task(
                     return;
                 }
 
-                // Optional PROXY Protocol parsing
-                let (client_ip, mut client_io) = if route.proxy_protocol {
+                // Optional PROXY Protocol parsing (ONLY trusted when direct TCP peer is in trusted_proxies!)
+                let peer_ip_str = peer_addr.ip().to_string();
+                let trust_proxy_proto = route.proxy_protocol
+                    && !cfg.server.trusted_proxies.is_empty()
+                    && ip_matches_any_cidr(&peer_ip_str, &cfg.server.trusted_proxies);
+                let (client_ip, mut client_io) = if trust_proxy_proto {
                     match parse_proxy_protocol_stream(stream, Duration::from_secs(3)).await {
                         Ok((hdr, prefixed)) => {
                             let ip = hdr
                                 .and_then(|h| h.src_addr)
                                 .map(|a| a.ip().to_string())
-                                .unwrap_or_else(|| peer_addr.ip().to_string());
+                                .unwrap_or_else(|| peer_ip_str.clone());
                             (ip, StreamClient::Prefixed(prefixed))
                         }
                         Err(_) => return,
                     }
                 } else {
-                    (peer_addr.ip().to_string(), StreamClient::Plain(stream))
+                    (peer_ip_str, StreamClient::Plain(stream))
                 };
 
                 // Enforce NanoWAF IP allowlist / denylist at L4 edge

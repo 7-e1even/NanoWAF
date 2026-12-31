@@ -6,8 +6,8 @@
 //! 5. Security Protection Report Exporters (Standalone Printable HTML & Markdown)
 
 use crate::config::{
-    bytes_to_hex, constant_time_eq, CustomErrorPagesConfig, RouteConfig, SiteHeaderRule,
-    SiteTamperConfig, SiteWaitingRoomConfig,
+    bytes_to_hex, constant_time_eq, path_matches_prefix, CustomErrorPagesConfig, GlobalSsoConfig,
+    RouteConfig, SiteHeaderRule, SiteTamperConfig, SiteWaitingRoomConfig,
 };
 use crate::proxy::gates::{extract_cookie, hmac_sha256_hex, html_escape, now_unix_secs};
 use crate::telemetry::SavedReport;
@@ -110,7 +110,7 @@ impl WaitingRoomManager {
         }
         cfg.paths
             .iter()
-            .any(|p| !p.is_empty() && path.starts_with(p))
+            .any(|p| path_matches_prefix(path, p))
     }
 
     pub fn evaluate(
@@ -521,6 +521,41 @@ pub fn verify_sso_cookie(cookie_hdr: Option<&str>) -> Option<String> {
         return None;
     }
     Some(parts[1].to_string())
+}
+
+/// Verify the SSO cookie AND confirm the user is still permitted by current `GlobalSsoConfig`
+/// (not deleted from local SSO users, and not rejected/pending in external approvals).
+pub fn verify_sso_cookie_for_config(
+    cookie_hdr: Option<&str>,
+    sso: &GlobalSsoConfig,
+) -> Option<String> {
+    let username = verify_sso_cookie(cookie_hdr)?;
+    if sso
+        .users
+        .iter()
+        .any(|u| u.username == username && !u.password_hash.is_empty())
+    {
+        return Some(username);
+    }
+    // Check external user approvals: explicitly rejected/pending users are immediately revoked
+    let ext_records: Vec<&crate::config::SsoUserApproval> = sso
+        .external_users
+        .iter()
+        .filter(|u| u.username.eq_ignore_ascii_case(&username))
+        .collect();
+    if !ext_records.is_empty() {
+        if ext_records.iter().any(|u| u.status == "approved")
+            && !ext_records.iter().any(|u| u.status == "rejected")
+        {
+            return Some(username);
+        }
+        return None;
+    }
+    // Backward compatibility: if an enabled auto-approve provider exists and user is not in local/external lists
+    if sso.providers.iter().any(|p| p.enabled && p.auto_approve) {
+        return Some(username);
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------

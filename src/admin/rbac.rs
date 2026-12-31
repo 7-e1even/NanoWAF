@@ -15,6 +15,25 @@ pub fn normalize_role(role: &str) -> String {
     }
 }
 
+pub fn role_rank(role: &str) -> u8 {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "super_admin" => 5,
+        "admin" => 4,
+        "operator" => 3,
+        "auditor" => 2,
+        _ => 1,
+    }
+}
+
+fn is_secret_bearing_config_path(path: &str) -> bool {
+    path.starts_with("/api/console/tokens")
+        || path.starts_with("/api/console/security")
+        || path.starts_with("/api/cluster")
+        || path.starts_with("/api/sso")
+        || path.starts_with("/api/alerts")
+        || path.starts_with("/api/ai")
+}
+
 /// Evaluate whether `role` is allowed to invoke `method` on `path`.
 pub fn role_allows(role: &str, method: &str, path: &str) -> bool {
     let m = method.to_ascii_uppercase();
@@ -33,12 +52,18 @@ pub fn role_allows(role: &str, method: &str, path: &str) -> bool {
     match role {
         "super_admin" => true,
         "admin" => {
-            // Admin can manage everything except deleting/mutating cluster master secret or console super_admin (checked in handler)
+            // Cluster master pairing token rotation is strictly super_admin-only;
+            // additional super_admin account & security guards are enforced inside handlers.
+            if path == "/api/cluster/pairing-token" {
+                return false;
+            }
             true
         }
         "operator" => {
             if is_read {
-                return !path.starts_with("/api/console/users") && !path.starts_with("/api/logs/audit");
+                return !path.starts_with("/api/console/users")
+                    && !path.starts_with("/api/logs/audit")
+                    && !is_secret_bearing_config_path(path);
             }
             // Operators can manage sites, certs, rules, ip-lists, cc-rules, bans, reports, replay, waiting-room
             path.starts_with("/api/sites")
@@ -64,16 +89,17 @@ pub fn role_allows(role: &str, method: &str, path: &str) -> bool {
         }
         "auditor" => {
             if is_read {
-                return true;
+                return !is_secret_bearing_config_path(path);
             }
             // Auditors can generate reports and run AI log analysis, nothing else
             path == "/api/reports/generate" || path.ends_with("/ai-analyze")
         }
         _ => {
-            // read_only: GET only, excluding sensitive user/token management endpoints
+            // read_only: GET only, excluding user/token/audit and secret-bearing config endpoints
             is_read
                 && !path.starts_with("/api/console/users")
-                && !path.starts_with("/api/console/tokens")
+                && !path.starts_with("/api/logs/audit")
+                && !is_secret_bearing_config_path(path)
         }
     }
 }

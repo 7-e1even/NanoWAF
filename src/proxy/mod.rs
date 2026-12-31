@@ -334,7 +334,12 @@ fn spawn_listener_task(
             let upstream_pool = Arc::clone(&upstream_pool);
 
             tokio::spawn(async move {
-                let use_proxy_proto = core.get_config().port_uses_proxy_protocol(local_port);
+                let peer_ip_str = peer_addr.ip().to_string();
+                let cfg_now = core.get_config();
+                // PROXY Protocol v1/v2 is ONLY trusted when the direct TCP peer is in `trusted_proxies`.
+                let use_proxy_proto = cfg_now.port_uses_proxy_protocol(local_port)
+                    && !cfg_now.server.trusted_proxies.is_empty()
+                    && ip_matches_any_cidr(&peer_ip_str, &cfg_now.server.trusted_proxies);
                 let has_certs = core.cert_resolver.has_any_cert();
                 let acceptor_now = tls_acceptor.read().clone();
 
@@ -994,6 +999,23 @@ async fn handle_request_inner(
     }
 
     if parts.method == Method::POST && path == gates::SITE_AUTH_LOGIN_PATH {
+        if let Some(retry_after) = core.check_edge_login_lockout(&client_ip) {
+            core.telemetry.record_http_status(&route.name, 429);
+            return Ok(Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("content-type", "application/json; charset=utf-8")
+                .header("retry-after", retry_after.to_string())
+                .header("cache-control", "no-store")
+                .body(full_body(Bytes::from(
+                    serde_json::json!({
+                        "ok": false,
+                        "error": format!("Too many failed login attempts. Try again in {retry_after}s."),
+                        "retry_after_secs": retry_after,
+                    })
+                    .to_string(),
+                )))
+                .unwrap());
+        }
         match serde_json::from_slice::<SiteAuthLoginPayload>(&body_bytes) {
             Ok(payload) => {
                 let target_route = payload
@@ -1007,15 +1029,15 @@ async fn handle_request_inner(
                     })
                     .unwrap_or_else(|| route.clone());
                 if target_route.sso_enabled && cfg.sso.enabled {
+                    // Only global `cfg.sso.users` may mint a cross-site `nanowaf_sso` cookie.
+                    // Per-site `target_route.auth.users` must NEVER be elevated to a global SSO session.
                     let sso_ok = cfg.sso.users.iter().any(|u| {
                         u.username == payload.username
+                            && !u.password_hash.is_empty()
                             && verify_password(&payload.password, &u.password_hash)
-                    }) || gates::verify_site_auth_credentials(
-                        &target_route.auth,
-                        &payload.username,
-                        &payload.password,
-                    );
+                    });
                     if sso_ok {
+                        core.record_edge_login_success(&client_ip);
                         core.record_challenge_log(
                             &request_id,
                             "auth",
@@ -1035,17 +1057,6 @@ async fn handle_request_inner(
                             token,
                             ttl
                         );
-                        core.record_challenge_log(
-                            &request_id,
-                            "captcha",
-                            &client_ip,
-                            &target_route.name,
-                            host_hdr.unwrap_or(""),
-                            &path,
-                            "",
-                            "passed",
-                            "Challenge verification passed".into(),
-                        );
                         core.telemetry.record_http_status(&target_route.name, 200);
                         return Ok(json_response_with_cookie(
                             StatusCode::OK,
@@ -1053,12 +1064,30 @@ async fn handle_request_inner(
                             &cookie,
                         ));
                     }
+                    core.record_edge_login_failure(&client_ip);
+                    core.record_challenge_log(
+                        &request_id,
+                        "auth",
+                        &client_ip,
+                        &target_route.name,
+                        host_hdr.unwrap_or(""),
+                        &path,
+                        &payload.username,
+                        "failed",
+                        "Invalid SSO username or password".into(),
+                    );
+                    core.telemetry.record_http_status(&target_route.name, 401);
+                    return Ok(json_response(
+                        StatusCode::UNAUTHORIZED,
+                        serde_json::json!({ "ok": false, "error": "Invalid username or password" }),
+                    ));
                 }
                 if gates::verify_site_auth_credentials(
                     &target_route.auth,
                     &payload.username,
                     &payload.password,
                 ) {
+                    core.record_edge_login_success(&client_ip);
                     core.record_challenge_log(
                         &request_id,
                         "auth",
@@ -1086,6 +1115,7 @@ async fn handle_request_inner(
                         &cookie,
                     ));
                 }
+                core.record_edge_login_failure(&client_ip);
                 core.record_challenge_log(
                     &request_id,
                     "auth",
@@ -1104,6 +1134,7 @@ async fn handle_request_inner(
                 ));
             }
             Err(_) => {
+                core.record_edge_login_failure(&client_ip);
                 core.telemetry.record_http_status(&route.name, 401);
                 return Ok(json_response(
                     StatusCode::UNAUTHORIZED,
@@ -1136,7 +1167,20 @@ async fn handle_request_inner(
 
     // External Business SSO provider endpoints (OIDC / CAS / LDAP / GitHub / WeCom / DingTalk)
     if path.starts_with("/_nanowaf/sso/") {
-        if let Some(sso_resp) = handle_external_sso_edge(&parts.method, &path, &query, &body_bytes, &core, &route, &client_ip, host_hdr).await {
+        let cookie_hdr = header_map.get("cookie").map(|s| s.as_str());
+        if let Some(sso_resp) = handle_external_sso_edge(
+            &parts.method,
+            &path,
+            &query,
+            &body_bytes,
+            cookie_hdr,
+            &core,
+            &route,
+            &client_ip,
+            host_hdr,
+        )
+        .await
+        {
             return Ok(sso_resp);
         }
     }
@@ -1208,7 +1252,7 @@ async fn handle_request_inner(
         // 1) Unified SSO / Site Identity Auth Gateway
         let sso_active = route.sso_enabled && cfg.sso.enabled;
         let requires_auth = if sso_active {
-            vip::verify_sso_cookie(cookie_hdr).is_none()
+            vip::verify_sso_cookie_for_config(cookie_hdr, &cfg.sso).is_none()
         } else {
             gates::site_auth_applies_to_path(&route.auth, &ctx.path)
                 && !gates::has_valid_site_auth_cookie(cookie_hdr, &route.id, &route.auth)
@@ -1876,6 +1920,7 @@ async fn handle_request_inner(
         }
         SiteType::Static => {
             let resp = serve_static_response(
+                &core,
                 &route,
                 &ctx,
                 is_https,
@@ -2040,12 +2085,24 @@ async fn forward_to_upstream(
         .map(|pq| pq.as_str())
         .unwrap_or("/");
 
-    // Proxy-Origin Desync Guard: refuse non-canonical traversal/CRLF URIs when strict_path_forwarding is enabled
+    // Proxy-Origin Desync Guard: refuse non-canonical traversal/CRLF/matrix-param URIs when strict_path_forwarding is enabled
+    let raw_uri_path = orig_uri.path();
+    let raw_path_l = raw_uri_path.to_ascii_lowercase();
     if cfg.server.strict_path_forwarding
         && eff_mode != GuardMode::Monitor
         && (path_and_query.contains("..;")
             || path_and_query.contains('\r')
-            || path_and_query.contains('\n'))
+            || path_and_query.contains('\n')
+            || raw_uri_path.contains("//")
+            || raw_uri_path.contains("/./")
+            || raw_uri_path.ends_with("/.")
+            || raw_uri_path.contains("/../")
+            || raw_uri_path.ends_with("/..")
+            || raw_uri_path.contains('\\')
+            || raw_uri_path.contains(';')
+            || raw_path_l.contains("%2e%2e")
+            || raw_path_l.contains("%252e")
+            || raw_path_l.contains("%2f"))
     {
         core.telemetry
             .record_http_status(&ctx.route_name, StatusCode::BAD_REQUEST.as_u16());
@@ -2120,6 +2177,8 @@ async fn forward_to_upstream(
                         | "transfer-encoding"
                         | "content-length"
                         | "upgrade"
+                        | "x-nanowaf-auth-user"
+                        | "x-nanowaf-request-id"
                 ) {
                     continue;
                 }
@@ -2165,7 +2224,9 @@ async fn forward_to_upstream(
 
             // Inject verified Unified SSO username header to upstream when enabled
             if route.sso_enabled && cfg.sso.enabled && cfg.sso.pass_headers_to_upstream {
-                if let Some(sso_user) = vip::verify_sso_cookie(ctx.header("cookie")) {
+                if let Some(sso_user) =
+                    vip::verify_sso_cookie_for_config(ctx.header("cookie"), &cfg.sso)
+                {
                     req_builder = req_builder.header("x-nanowaf-auth-user", sso_user);
                 }
             }
@@ -3188,12 +3249,41 @@ async fn proxy_websocket_upgrade(
     is_https: bool,
 ) -> Result<Response<RespBody>> {
     let cfg = core.get_config();
+    let eff_mode = route.mode.unwrap_or(cfg.server.mode);
     let timeout_dur = Duration::from_secs(cfg.server.upstream_timeout_secs.max(1));
     let path_and_query = orig_uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
+    let raw_uri_path = orig_uri.path();
+    let raw_path_l = raw_uri_path.to_ascii_lowercase();
+    if cfg.server.strict_path_forwarding
+        && eff_mode != GuardMode::Monitor
+        && (path_and_query.contains("..;")
+            || path_and_query.contains('\r')
+            || path_and_query.contains('\n')
+            || raw_uri_path.contains("//")
+            || raw_uri_path.contains("/./")
+            || raw_uri_path.ends_with("/.")
+            || raw_uri_path.contains("/../")
+            || raw_uri_path.ends_with("/..")
+            || raw_uri_path.contains('\\')
+            || raw_uri_path.contains(';')
+            || raw_path_l.contains("%2e%2e")
+            || raw_path_l.contains("%252e")
+            || raw_path_l.contains("%2f"))
+    {
+        return Ok(json_response(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "blocked_by": "NanoWAF",
+                "request_id": ctx.request_id,
+                "reason": "L0-PATH-DESYNC",
+            }),
+        ));
+    }
     let orig_client_host = ctx.header("host").filter(|h| !h.is_empty());
+    let preserve_host = route.preserve_host && orig_client_host.is_some();
 
     let candidates: Vec<String> = if upstream_candidates.is_empty() {
         vec![ctx.upstream.clone()]
@@ -3248,8 +3338,22 @@ async fn proxy_websocket_upgrade(
             let kl = k.as_str().to_ascii_lowercase();
             if matches!(
                 kl.as_str(),
-                "host" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "content-length"
+                "host"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "transfer-encoding"
+                    | "content-length"
+                    | "x-nanowaf-auth-user"
+                    | "x-nanowaf-request-id"
             ) {
+                continue;
+            }
+            if preserve_host
+                && matches!(
+                    kl.as_str(),
+                    "x-forwarded-host" | "x-real-ip" | "x-forwarded-proto"
+                )
+            {
                 continue;
             }
             req_builder = req_builder.header(k, v);
@@ -3268,6 +3372,14 @@ async fn proxy_websocket_upgrade(
                     format!("{host}:{port}")
                 };
             req_builder = req_builder.header("host", host_header);
+        }
+        req_builder = req_builder.header("x-nanowaf-request-id", &ctx.request_id);
+        if route.sso_enabled && cfg.sso.enabled && cfg.sso.pass_headers_to_upstream {
+            if let Some(sso_user) =
+                vip::verify_sso_cookie_for_config(ctx.header("cookie"), &cfg.sso)
+            {
+                req_builder = req_builder.header("x-nanowaf-auth-user", sso_user);
+            }
         }
         let mut up_req = req_builder.body(Full::new(Bytes::new()))?;
         if !route.header_rules.is_empty() {
@@ -3391,6 +3503,7 @@ fn serve_redirect_response(
 }
 
 async fn serve_static_response(
+    core: &NanoWafCore,
     route: &RouteConfig,
     ctx: &RequestContext,
     is_https: bool,
@@ -3485,6 +3598,40 @@ async fn serve_static_response(
             serde_json::json!({
                 "blocked_by": "NanoWAF",
                 "reason": "STATIC-SYMLINK-ESCAPE",
+            }),
+        );
+    }
+
+    // Defense-in-depth: never serve NanoWAF internal databases, configs, or private keys via Static sites
+    let cfg_static = core.get_config();
+    let target_name_l = canonical_target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_sensitive_file = target_name_l.ends_with(".key")
+        || target_name_l.ends_with(".pk8")
+        || target_name_l == "nanowaf.db"
+        || target_name_l == "nanowaf.db-wal"
+        || target_name_l == "nanowaf.db-shm"
+        || target_name_l == "nanowaf.toml"
+        || target_name_l == ".env";
+    let in_certs_dir = std::fs::canonicalize(FsPath::new(&cfg_static.server.certs_dir))
+        .map(|cd| canonical_target.starts_with(&cd))
+        .unwrap_or(false);
+    let matches_config_file = core
+        .config_path
+        .read()
+        .as_ref()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .map(|cp| canonical_target == cp)
+        .unwrap_or(false);
+    if is_sensitive_file || in_certs_dir || matches_config_file {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "blocked_by": "NanoWAF",
+                "reason": "STATIC-SENSITIVE-FILE-DENIED",
             }),
         );
     }
@@ -3971,12 +4118,182 @@ fn json_response_with_chaos(
     builder.body(full_body(bytes)).unwrap()
 }
 
+const SSO_STATE_COOKIE_NAME: &str = "nanowaf_sso_state";
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_external_sso_login(
+    core: &Arc<NanoWafCore>,
+    route: &RouteConfig,
+    prov: &crate::config::ExternalAuthProvider,
+    ident: &sso_ext::ExternalIdentity,
+    totp_code: Option<&str>,
+    client_ip: &str,
+    host_hdr: Option<&str>,
+    path: &str,
+    redirect_response: bool,
+) -> Response<RespBody> {
+    let cfg = core.get_config();
+    let existing = cfg.sso.external_users.iter().find(|u| {
+        u.provider_id == prov.id && u.username.eq_ignore_ascii_case(&ident.username)
+    });
+
+    // Explicitly rejected external users are ALWAYS blocked, even when `auto_approve` is enabled.
+    if let Some(u) = existing {
+        if u.status.eq_ignore_ascii_case("rejected") {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "ok": false,
+                    "error": "Account has been rejected by administrator",
+                    "username": ident.username,
+                }),
+            );
+        }
+    }
+
+    // Enforce administrator approval when provider does not auto-approve
+    if !prov.auto_approve {
+        let approved = existing
+            .map(|u| u.status.eq_ignore_ascii_case("approved"))
+            .unwrap_or(false);
+        if !approved {
+            core.update_config(|c| {
+                if !c.sso.external_users.iter().any(|u| {
+                    u.provider_id == prov.id && u.username.eq_ignore_ascii_case(&ident.username)
+                }) {
+                    c.sso.external_users.push(crate::config::SsoUserApproval {
+                        id: format!(
+                            "extu-{}",
+                            &uuid::Uuid::new_v4().simple().to_string()[..8]
+                        ),
+                        username: ident.username.clone(),
+                        email: ident.email.clone(),
+                        provider_id: prov.id.clone(),
+                        status: "pending".to_string(),
+                        totp_secret: None,
+                        totp_enabled: false,
+                        created_at: chrono::Utc::now().to_rfc3339(),
+                    });
+                }
+            });
+            return json_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "ok": false,
+                    "error": "Account pending administrator approval",
+                    "username": ident.username,
+                }),
+            );
+        }
+    } else if existing.is_none() {
+        // Track auto-approved external users so admins can subsequently reject/revoke their sessions immediately.
+        core.update_config(|c| {
+            if !c.sso.external_users.iter().any(|u| {
+                u.provider_id == prov.id && u.username.eq_ignore_ascii_case(&ident.username)
+            }) {
+                c.sso.external_users.push(crate::config::SsoUserApproval {
+                    id: format!(
+                        "extu-{}",
+                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                    ),
+                    username: ident.username.clone(),
+                    email: ident.email.clone(),
+                    provider_id: prov.id.clone(),
+                    status: "approved".to_string(),
+                    totp_secret: None,
+                    totp_enabled: false,
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                });
+            }
+        });
+    }
+
+    // Enforce TOTP 2FA if required by provider or enabled on the external user record
+    let user_totp_enabled = existing.map(|u| u.totp_enabled).unwrap_or(false);
+    if prov.require_totp || user_totp_enabled {
+        let secret = existing
+            .and_then(|u| u.totp_secret.as_deref())
+            .unwrap_or("");
+        let code = totp_code.unwrap_or("").trim();
+        if secret.is_empty() {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "ok": false,
+                    "require_totp": true,
+                    "error": "Two-factor authentication is required for this SSO provider but not enrolled for this account",
+                }),
+            );
+        }
+        if code.is_empty() {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({
+                    "ok": false,
+                    "require_totp": true,
+                    "error": "Two-factor authentication code required",
+                }),
+            );
+        }
+        if !crate::admin::rbac::verify_totp_code(secret, code) {
+            core.record_edge_login_failure(client_ip);
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({
+                    "ok": false,
+                    "require_totp": true,
+                    "error": "Invalid 2FA verification code",
+                }),
+            );
+        }
+    }
+
+    let ttl = cfg.sso.ttl_secs.max(300);
+    let tok = vip::issue_sso_cookie(&ident.username, ttl);
+    let cookie = format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+        vip::SSO_COOKIE_NAME,
+        tok,
+        ttl
+    );
+    core.record_edge_login_success(client_ip);
+    core.record_challenge_log(
+        &uuid::Uuid::new_v4().to_string(),
+        "auth",
+        client_ip,
+        &route.name,
+        host_hdr.unwrap_or(""),
+        path,
+        &ident.username,
+        "passed",
+        format!("External SSO ({}) login succeeded", prov.name),
+    );
+    if redirect_response {
+        let clear_state = format!("{SSO_STATE_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+        Response::builder()
+            .status(StatusCode::FOUND)
+            .header("location", "/")
+            .header("set-cookie", cookie)
+            .header("set-cookie", clear_state)
+            .header("cache-control", "no-store")
+            .body(full_body(Bytes::new()))
+            .unwrap()
+    } else {
+        json_response_with_cookie(
+            StatusCode::OK,
+            serde_json::json!({ "ok": true, "username": ident.username, "sso": true }),
+            &cookie,
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_external_sso_edge(
     method: &Method,
     path: &str,
     query: &str,
     body_bytes: &[u8],
+    cookie_hdr: Option<&str>,
     core: &Arc<NanoWafCore>,
     route: &RouteConfig,
     client_ip: &str,
@@ -4031,13 +4348,27 @@ async fn handle_external_sso_edge(
                 serde_json::json!({ "ok": false, "error": "SSO provider not found" }),
             ));
         };
-        let state_tok = format!("{}|{}", prov.id, uuid::Uuid::new_v4().simple());
+        // Never trust an arbitrary client Host header for OAuth redirect_uri (prevents Host Header Injection)
         let redir_uri = if !prov.redirect_uri.trim().is_empty() {
-            prov.redirect_uri.clone()
+            prov.redirect_uri.trim().to_string()
         } else {
-            let h = host_hdr.unwrap_or("localhost");
-            format!("https://{h}/_nanowaf/sso/callback?provider_id={}", prov.id)
+            let configured_host = route
+                .hosts
+                .iter()
+                .map(|h| strip_host_port(h))
+                .find(|h| !h.is_empty() && !h.contains('*') && h != "_");
+            let Some(safe_host) = configured_host else {
+                return Some(json_response(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "SSO provider redirect_uri must be explicitly configured"
+                    }),
+                ));
+            };
+            format!("https://{safe_host}/_nanowaf/sso/callback?provider_id={}", prov.id)
         };
+        let state_tok = core.issue_edge_oauth_state(&prov.id);
         let target = sso_ext::build_authorize_url(
             &prov.kind,
             &prov.auth_url,
@@ -4046,10 +4377,14 @@ async fn handle_external_sso_edge(
             &prov.scopes,
             &state_tok,
         );
+        let state_cookie = format!(
+            "{SSO_STATE_COOKIE_NAME}={state_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=300"
+        );
         return Some(
             Response::builder()
                 .status(StatusCode::FOUND)
                 .header("location", target)
+                .header("set-cookie", state_cookie)
                 .header("cache-control", "no-store")
                 .body(full_body(Bytes::new()))
                 .unwrap(),
@@ -4070,6 +4405,21 @@ async fn handle_external_sso_edge(
                 serde_json::json!({ "ok": false, "error": "SSO provider not found" }),
             ));
         };
+        // Enforce single-use anti-CSRF OAuth2/OIDC `state` validation bound to browser cookie
+        if prov.kind != "cas" {
+            let state_param = get_q("state").unwrap_or_default();
+            let cookie_state = gates::extract_cookie(cookie_hdr, SSO_STATE_COOKIE_NAME).unwrap_or("");
+            if state_param.is_empty()
+                || cookie_state.is_empty()
+                || !crate::config::constant_time_eq(state_param.as_bytes(), cookie_state.as_bytes())
+                || !core.consume_edge_oauth_state(&state_param, &prov.id)
+            {
+                return Some(json_response(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "ok": false, "error": "Invalid or expired OAuth state parameter" }),
+                ));
+            }
+        }
         let ident_res = if prov.kind == "cas" {
             let ticket = get_q("ticket").unwrap_or_default();
             sso_ext::validate_cas_ticket(&prov.auth_url, &prov.redirect_uri, &ticket).await
@@ -4088,72 +4438,17 @@ async fn handle_external_sso_edge(
         };
         match ident_res {
             Ok(ident) => {
-                // Check approval status if provider does not auto-approve
-                if !prov.auto_approve {
-                    let approved = cfg.sso.external_users.iter().any(|u| {
-                        u.provider_id == prov.id
-                            && u.username.eq_ignore_ascii_case(&ident.username)
-                            && u.status == "approved"
-                    });
-                    if !approved {
-                        core.update_config(|c| {
-                            if !c.sso.external_users.iter().any(|u| {
-                                u.provider_id == prov.id
-                                    && u.username.eq_ignore_ascii_case(&ident.username)
-                            }) {
-                                c.sso.external_users.push(crate::config::SsoUserApproval {
-                                    id: format!(
-                                        "extu-{}",
-                                        &uuid::Uuid::new_v4().simple().to_string()[..8]
-                                    ),
-                                    username: ident.username.clone(),
-                                    email: ident.email.clone(),
-                                    provider_id: prov.id.clone(),
-                                    status: "pending".to_string(),
-                                    totp_secret: None,
-                                    totp_enabled: false,
-                                    created_at: chrono::Utc::now().to_rfc3339(),
-                                });
-                            }
-                        });
-                        return Some(json_response(
-                            StatusCode::FORBIDDEN,
-                            serde_json::json!({
-                                "ok": false,
-                                "error": "Account pending administrator approval",
-                                "username": ident.username,
-                            }),
-                        ));
-                    }
-                }
-                let ttl = cfg.sso.ttl_secs.max(300);
-                let tok = vip::issue_sso_cookie(&ident.username, ttl);
-                let cookie = format!(
-                    "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
-                    vip::SSO_COOKIE_NAME,
-                    tok,
-                    ttl
-                );
-                core.record_challenge_log(
-                    &uuid::Uuid::new_v4().to_string(),
-                    "auth",
+                return Some(finalize_external_sso_login(
+                    core,
+                    route,
+                    &prov,
+                    &ident,
+                    get_q("totp_code").as_deref(),
                     client_ip,
-                    &route.name,
-                    host_hdr.unwrap_or(""),
+                    host_hdr,
                     path,
-                    &ident.username,
-                    "passed",
-                    format!("External SSO ({}) login succeeded", prov.name),
-                );
-                return Some(
-                    Response::builder()
-                        .status(StatusCode::FOUND)
-                        .header("location", "/")
-                        .header("set-cookie", cookie)
-                        .header("cache-control", "no-store")
-                        .body(full_body(Bytes::new()))
-                        .unwrap(),
-                );
+                    true,
+                ));
             }
             Err(e) => {
                 return Some(json_response(
@@ -4165,11 +4460,31 @@ async fn handle_external_sso_edge(
     }
 
     if *method == Method::POST && path == "/_nanowaf/sso/ldap/login" {
+        if let Some(retry_after) = core.check_edge_login_lockout(client_ip) {
+            return Some(
+                Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header("content-type", "application/json; charset=utf-8")
+                    .header("retry-after", retry_after.to_string())
+                    .header("cache-control", "no-store")
+                    .body(full_body(Bytes::from(
+                        serde_json::json!({
+                            "ok": false,
+                            "error": format!("Too many failed login attempts. Try again in {retry_after}s."),
+                            "retry_after_secs": retry_after,
+                        })
+                        .to_string(),
+                    )))
+                    .unwrap(),
+            );
+        }
         #[derive(serde::Deserialize)]
         struct LdapLoginReq {
             provider_id: String,
             username: String,
             password: String,
+            #[serde(default)]
+            totp_code: Option<String>,
         }
         let Ok(req_p) = serde_json::from_slice::<LdapLoginReq>(body_bytes) else {
             return Some(json_response(
@@ -4182,29 +4497,29 @@ async fn handle_external_sso_edge(
             .providers
             .iter()
             .find(|p| p.enabled && p.kind == "ldap" && p.id == req_p.provider_id)
+            .cloned()
         else {
             return Some(json_response(
                 StatusCode::NOT_FOUND,
                 serde_json::json!({ "ok": false, "error": "LDAP provider not found" }),
             ));
         };
-        match sso_ext::ldap_simple_bind_authenticate(prov, &req_p.username, &req_p.password).await {
+        match sso_ext::ldap_simple_bind_authenticate(&prov, &req_p.username, &req_p.password).await {
             Ok(ident) => {
-                let ttl = cfg.sso.ttl_secs.max(300);
-                let tok = vip::issue_sso_cookie(&ident.username, ttl);
-                let cookie = format!(
-                    "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
-                    vip::SSO_COOKIE_NAME,
-                    tok,
-                    ttl
-                );
-                return Some(json_response_with_cookie(
-                    StatusCode::OK,
-                    serde_json::json!({ "ok": true, "username": ident.username, "sso": true }),
-                    &cookie,
+                return Some(finalize_external_sso_login(
+                    core,
+                    route,
+                    &prov,
+                    &ident,
+                    req_p.totp_code.as_deref(),
+                    client_ip,
+                    host_hdr,
+                    path,
+                    false,
                 ));
             }
             Err(e) => {
+                core.record_edge_login_failure(client_ip);
                 return Some(json_response(
                     StatusCode::UNAUTHORIZED,
                     serde_json::json!({ "ok": false, "error": e.to_string() }),
