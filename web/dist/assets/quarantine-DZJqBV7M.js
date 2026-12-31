@@ -1,0 +1,1 @@
+import{t as e}from"./quarantine-page-D1OKlMrF.js";var t=e;export{t as component};

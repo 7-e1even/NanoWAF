@@ -49,10 +49,10 @@ export const sidebarData: SidebarData = {
           icon: ShieldAlert,
         },
         {
-          title: 'Plugin Market',
-          titleZh: '插件市场',
-          url: '/patches',
-          icon: Store,
+          title: 'Deception',
+          titleZh: '蜜罐反制',
+          url: '/deception',
+          icon: Radar,
         },
         {
           title: 'Access & Bans',
@@ -81,14 +81,14 @@ export const sidebarData: SidebarData = {
       ],
     },
     {
-      title: 'Deception & System',
-      titleZh: '反制与系统',
+      title: 'Ecosystem & System',
+      titleZh: '生态与系统',
       items: [
         {
-          title: 'Deception',
-          titleZh: '蜜罐反制',
-          url: '/deception',
-          icon: Radar,
+          title: 'Plugin Market',
+          titleZh: '插件市场',
+          url: '/patches',
+          icon: Store,
         },
         {
           title: 'Settings',
