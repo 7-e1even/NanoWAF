@@ -43,7 +43,7 @@ function deriveBreadcrumbs(
       { label: t('Deception', '蜜罐反制'), to: '/deception' },
       { label: t('Quarantine', '黑洞隔离') },
     ]
-  if (p === '/patches') return [{ label: t('Virtual Patches', '漏洞补丁') }]
+  if (p === '/patches') return [{ label: t('Plugin Market', '插件市场') }]
   if (p === '/acl') return [{ label: t('Access & Bans', '封禁与黑白名单') }]
   if (p === '/acl/rules') return [{ label: t('Access & Bans', '封禁与黑白名单') }]
   if (p === '/cc') return [{ label: t('Rate Limiting', 'CC 防护') }]

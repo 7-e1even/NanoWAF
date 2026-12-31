@@ -1,7 +1,6 @@
 import {
   BarChart3,
   Bot,
-  FileCode2,
   Gauge,
   Globe,
   KeyRound,
@@ -9,6 +8,7 @@ import {
   Radar,
   Settings,
   ShieldAlert,
+  Store,
 } from 'lucide-react'
 import { type SidebarData } from '../types'
 
@@ -49,10 +49,10 @@ export const sidebarData: SidebarData = {
           icon: ShieldAlert,
         },
         {
-          title: 'Virtual Patches',
-          titleZh: '漏洞补丁',
+          title: 'Plugin Market',
+          titleZh: '插件市场',
           url: '/patches',
-          icon: FileCode2,
+          icon: Store,
         },
         {
           title: 'Access & Bans',

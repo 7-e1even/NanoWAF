@@ -12,6 +12,7 @@ pub mod mirror;
 pub mod ml;
 pub mod normalize;
 pub mod pipeline;
+pub mod plugins;
 pub mod proxy;
 pub mod rules;
 pub mod schema;

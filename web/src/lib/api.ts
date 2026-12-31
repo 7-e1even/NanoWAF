@@ -36,6 +36,10 @@ import type {
   ModelSummary,
   PagedEventGroupsResponse,
   PagedEventsResponse,
+  PluginDetailResponse,
+  PluginListResponse,
+  PluginPack,
+  PluginRegistryConfig,
   PolicyModulesConfig,
   QuarantinedClientInfo,
   ReportSchedule,
@@ -1067,4 +1071,66 @@ export const api = {
     ),
   getUpgradeStatus: () =>
     request<UpgradeProgress>('/api/system/version/upgrade/status'),
+
+  // --- Plugin Repository ---
+  listPlugins: () => request<PluginListResponse>('/api/plugins'),
+  getPluginDetail: (id: string) =>
+    request<PluginDetailResponse>(`/api/plugins/${encodeURIComponent(id)}`),
+  installPlugin: (id: string) =>
+    request<{ ok: boolean; plugin: PluginPack; summary: RuleBundleSummary }>(
+      '/api/plugins/install',
+      {
+        method: 'POST',
+        body: JSON.stringify({ id }),
+      }
+    ),
+  installRecommendedPlugins: () =>
+    request<{
+      ok: boolean
+      installed: string[]
+      errors: string[]
+      summary: RuleBundleSummary
+    }>('/api/plugins/install-recommended', {
+      method: 'POST',
+      body: '{}',
+    }),
+  importPluginYaml: (yaml: string, source?: string) =>
+    request<{ ok: boolean; plugin: PluginPack; summary: RuleBundleSummary }>(
+      '/api/plugins/import',
+      {
+        method: 'POST',
+        body: JSON.stringify({ yaml, source }),
+      }
+    ),
+  uninstallPlugin: (id: string) =>
+    request<{ ok: boolean; removed: boolean; id: string; summary: RuleBundleSummary }>(
+      `/api/plugins/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+  addPluginRegistry: (reg: { name: string; index_url: string; enabled?: boolean }) =>
+    request<{ ok: boolean; registry: PluginRegistryConfig }>(
+      '/api/plugins/registries',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          id: '',
+          name: reg.name,
+          index_url: reg.index_url,
+          enabled: reg.enabled ?? true,
+          last_sync_at: null,
+          last_error: null,
+          plugin_count: 0,
+        }),
+      }
+    ),
+  deletePluginRegistry: (id: string) =>
+    request<{ ok: boolean; deleted: boolean; id: string }>(
+      `/api/plugins/registries/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+  syncPluginRegistry: (id: string) =>
+    request<{ ok: boolean; registry: PluginRegistryConfig; plugin_count: number }>(
+      `/api/plugins/registries/${encodeURIComponent(id)}/sync`,
+      { method: 'POST' }
+    ),
 }

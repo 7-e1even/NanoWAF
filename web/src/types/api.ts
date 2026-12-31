@@ -685,6 +685,7 @@ export interface SinkholeConfig {
 export interface RuleBundleDetail {
   summary: RuleBundleSummary;
   writable_dir?: string | null;
+  plugin_sources?: Record<string, string>;
   web_rules: DeclarativeRule[];
   agent_ua_signatures: AgentUaSigDef[];
   ai_crawler_signatures?: AgentUaSigDef[];
@@ -1263,4 +1264,75 @@ export interface UpgradeProgress {
   error?: string | null;
   started_at?: string | null;
   updated_at: string;
+}
+
+// --- Vulnerability Patch & Deception Plugin Repository ---
+
+export interface PluginCatalogView {
+  id: string;
+  name: string;
+  version: string;
+  recommended: boolean;
+  author: string;
+  vendor: string;
+  category: string;
+  tags: string[];
+  cves: string[];
+  description: string;
+  rules_count: number;
+  enabled_rules_count: number;
+  traps_count: number;
+  lures_count: number;
+  ua_sigs_count: number;
+  source_registry: string;
+  download_url?: string | null;
+  installed: boolean;
+  installed_version?: string | null;
+  has_update?: boolean;
+  installed_at?: string | null;
+}
+
+export interface PluginPack {
+  id: string;
+  name: string;
+  version: string;
+  recommended?: boolean;
+  author: string;
+  vendor: string;
+  category: string;
+  tags: string[];
+  cves: string[];
+  description: string;
+  rules: DeclarativeRule[];
+  ua_signatures: AgentUaSigDef[];
+  lures: LureDef[];
+  traps: TrapDef[];
+}
+
+export interface PluginRegistryConfig {
+  id: string;
+  name: string;
+  index_url: string;
+  enabled: boolean;
+  last_sync_at?: string | null;
+  last_error?: string | null;
+  plugin_count: number;
+}
+
+export interface PluginListResponse {
+  plugins: PluginCatalogView[];
+  registries: PluginRegistryConfig[];
+  writable_dir?: string | null;
+  repository_url?: string;
+  plugins_repo_url?: string;
+  submit_pr_url?: string;
+  official_index_url?: string;
+}
+
+export interface PluginDetailResponse {
+  ok: boolean;
+  pack: PluginPack;
+  yaml: string;
+  installed: boolean;
+  source_registry?: string;
 }

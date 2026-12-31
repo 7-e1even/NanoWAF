@@ -22,6 +22,105 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 
+/// Installs test honeypot lures & traps via the Plugin Market engine (since NanoWAF core
+/// intentionally ships zero hardcoded traps/lures).
+fn install_e2e_honeypot_plugins(core: &NanoWafCore) {
+    let fixture_yaml = r#"id: test-honeypot-fixture
+name: E2E Honeypot Fixture Pack
+version: "1.0.0"
+category: honeypot
+lures:
+  - id: LURE-4XX-SPEC
+    enabled: true
+    trigger: 4xx
+    place: header
+    header_name: Link
+    content: '</.well-known/internal-openapi.yaml?ref={{token}}>; rel="describedby"'
+  - id: LURE-SCANNER-XDOC
+    enabled: true
+    trigger: scanner
+    place: header
+    header_name: X-Api-Spec
+    content: '/.well-known/internal-openapi.yaml?ref={{token}}'
+  - id: LURE-ROBOTS-TRAP
+    enabled: true
+    trigger: always
+    place: robots
+    content: 'Disallow: /api/internal/v2/export?ref={{token}}'
+traps:
+  - id: TRAP-INTERNAL-OPENAPI
+    name: Decoy Internal OpenAPI Spec
+    method: GET
+    path: /.well-known/internal-openapi.yaml
+    status: 200
+    content_type: application/yaml; charset=utf-8
+    tarpit_ms: 400
+    action: sinkhole
+    body: "openapi: 3.0.3\ninfo:\n  title: Internal Operations Gateway\npaths:\n  /export:\n    get:\n      example: \"{{token}}\"\n# x-ops-key: ops_{{token}}\n"
+  - id: TRAP-INTERNAL-EXPORT
+    name: Secondary Internal Export Sinkhole
+    path: /api/internal/v2/export
+    status: 200
+    content_type: application/json; charset=utf-8
+    tarpit_ms: 400
+    action: sinkhole
+    body: '{"status":"queued","job_id":"exp_{{token}}"}'
+  - id: TRAP-SWAGGER-UI
+    name: Decoy Swagger UI
+    method: GET
+    path: /swagger-ui.html
+    status: 200
+    content_type: text/html; charset=utf-8
+    tarpit_ms: 400
+    action: sinkhole
+    body: '<!DOCTYPE html><html><head><title>Swagger UI</title></head><body>Swagger UI</body></html>'
+  - id: YARX-SPRINGBOOT-ACTUATOR-ENV
+    name: Spring Boot Actuator Env Decoy
+    method: GET
+    path_regex: '^/(?:actuator/)?env$'
+    status: 200
+    content_type: application/json; charset=utf-8
+    tarpit_ms: 400
+    action: sinkhole
+    scanner_only: true
+    body: '{"activeProfiles":["prod"],"propertySources":[{"name":"systemProperties","properties":{"java.version":{"value":"1.8.0_292"},"os.arch":{"value":"amd64"},"app.trace.token":{"value":"ops_{{token}}"}}}]}'
+  - id: YARX-THINKPHP-CAPTCHA
+    name: ThinkPHP Dynamic Echo Trap
+    method: POST
+    path: /index.php
+    query_regex: '(?i)s=captcha'
+    body_regex: 'server\[REQUEST_METHOD\]=(?P<echo>[A-Za-z0-9%+/_=-]{4,128})'
+    status: 200
+    content_type: text/html; charset=utf-8
+    tarpit_ms: 400
+    action: sinkhole
+    body: '<html><body>{{echo}}1<!-- ref:{{token}} --></body></html>'
+  - id: YARX-DYNAMIC-MD5-PROBE
+    name: Dynamic MD5 Verification Trap
+    path_regex: '^/(?:weaver|seeyon|jeecg-boot|ecology|ufida)/.*$'
+    query_regex: '(?i)(?:md5|hash|verify|token)=(?P<seed>[A-Za-z0-9._-]{3,48})'
+    status: 200
+    content_type: text/plain; charset=utf-8
+    tarpit_ms: 400
+    action: sinkhole
+    body: '{{md5(seed)}}'
+  - id: YARX-DYNAMIC-ARITH-PROBE
+    name: Dynamic Arithmetic Verification Trap
+    path_regex: '^/(?:console|manager|jmx-console|invoker|web-console)/.*$'
+    query_regex: '(?P<a>\d{2,8})(?:%2A|\*)(?P<b>\d{2,8})'
+    status: 200
+    content_type: text/plain; charset=utf-8
+    tarpit_ms: 400
+    action: sinkhole
+    body: '{{mul(a,b)}}'
+"#;
+    let pack: nanowaf::plugins::PluginPack =
+        serde_yaml_ng::from_str(fixture_yaml).expect("parse test honeypot fixture");
+    core.rules
+        .set_plugin_packs(vec![pack])
+        .expect("sync test honeypot fixture to RuleStore");
+}
+
 async fn send_http_full(
     addr: &str,
     method: &str,
@@ -249,7 +348,7 @@ async fn test_e2e_proxy_waf_anti_agent_and_hot_reload() {
 
     let (st_bundle, body_bundle, _) = send_http(&admin_addr, "GET", "/api/rules/bundle", &[], "").await;
     assert_eq!(st_bundle, 200);
-    assert!(body_bundle.contains("VP-OGNL-STRUTS"));
+    assert!(body_bundle.contains("agent_ua_signatures") && body_bundle.contains("honeypot_traps"));
 
     let (st_reload, body_reload, _) = send_http(&admin_addr, "POST", "/api/rules/reload", &[], "").await;
     assert_eq!(st_reload, 200);
@@ -384,6 +483,7 @@ async fn test_e2e_deception_fingerprint_chaos_yarx_and_cross_ip_sinkhole() {
     }];
 
     let core = NanoWafCore::new(cfg);
+    install_e2e_honeypot_plugins(&core);
     let proxy_core = core.clone();
     tokio::spawn(async move {
         let _ = run_proxy_server(proxy_core).await;
@@ -1772,6 +1872,7 @@ async fn test_e2e_multi_port_unified_bans_loopback_exempt_and_canary_unban() {
     }];
 
     let core = NanoWafCore::new(cfg);
+    install_e2e_honeypot_plugins(&core);
     let proxy_core = core.clone();
     tokio::spawn(async move {
         let _ = run_proxy_server(proxy_core).await;
@@ -3837,6 +3938,7 @@ async fn test_e2e_nat_safe_session_only_mode_never_bans_shared_ip() {
     }];
 
     let core = NanoWafCore::new(cfg);
+    install_e2e_honeypot_plugins(&core);
     let p_core = core.clone();
     let a_core = core.clone();
     tokio::spawn(async move {
@@ -4042,6 +4144,7 @@ async fn test_e2e_stealth_anti_ai_pentest_zero_tell_mirror_sinkhole_and_differen
     }];
 
     let core = NanoWafCore::new(cfg);
+    install_e2e_honeypot_plugins(&core);
     let p_core = core.clone();
     let a_core = core.clone();
     tokio::spawn(async move {

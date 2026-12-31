@@ -59,6 +59,14 @@ const QUICK_SUBPAGES: {
     keywords: 'sqli xss rce modules semantic sensitivity 语义 规则灵敏度',
   },
   {
+    parent: 'Plugin Market',
+    parentZh: '插件市场',
+    title: 'Plugin Market (Rules, Honeypots & AI Defense)',
+    titleZh: '插件市场 (防护规则 / 蜜罐陷阱 / AI 反制)',
+    to: '/patches',
+    keywords: 'plugin market store hub repo repository yaml cve patch honeypot trap spring oa middleware 插件 市场 生态 规则 仓库 蜜罐 导入',
+  },
+  {
     parent: 'Access & Bans',
     parentZh: '封禁与黑白名单',
     title: 'Active Banned IPs & Auto-Ban Switches',

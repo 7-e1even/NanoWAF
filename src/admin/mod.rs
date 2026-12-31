@@ -13,9 +13,9 @@ use crate::config::{
     AlertChannel, AlertConfig, CcRule, ClusterConfig, ConsoleSecurityConfig,
     CustomErrorPagesConfig, CustomRule, DnsProviderConfig, GlobalSsoConfig, GuardMode,
     IpFeedGroup, IpListEntry, Ja4BlacklistEntry, L1WebConfig, L2AgentConfig, NanoScoreConfig,
-    PolicyModulesConfig, ReportSchedule, ResponseGuardConfig, RouteConfig, RuleCondition,
-    RuleSubscription, SchemaConfig, SiteGroup, SiteType, StealthAntiAiConfig, StorageConfig,
-    StreamRouteConfig, TamperBaseline,
+    PluginRegistryConfig, PolicyModulesConfig, ReportSchedule, ResponseGuardConfig, RouteConfig,
+    RuleCondition, RuleSubscription, SchemaConfig, SiteGroup, SiteType, StealthAntiAiConfig,
+    StorageConfig, StreamRouteConfig, TamperBaseline,
 };
 use crate::deception::{FingerprintConfig, LureDef, SinkholeConfig, TrapDef};
 use crate::mirror::UpstreamMirrorSummary;
@@ -269,6 +269,26 @@ pub fn build_admin_router(core: Arc<NanoWafCore>) -> Router {
         .route(
             "/api/rules/bundle/sinkhole",
             put(update_bundle_sinkhole_handler),
+        )
+        .route("/api/plugins", get(list_plugins_handler))
+        .route("/api/plugins/registries", post(upsert_plugin_registry_handler))
+        .route(
+            "/api/plugins/registries/{id}",
+            delete(delete_plugin_registry_handler),
+        )
+        .route(
+            "/api/plugins/registries/{id}/sync",
+            post(sync_plugin_registry_handler),
+        )
+        .route("/api/plugins/install", post(install_plugin_handler))
+        .route(
+            "/api/plugins/install-recommended",
+            post(install_recommended_plugins_handler),
+        )
+        .route("/api/plugins/import", post(import_plugin_yaml_handler))
+        .route(
+            "/api/plugins/{id}",
+            get(get_plugin_detail_handler).delete(uninstall_plugin_handler),
         )
         .route("/api/rules/reload", post(reload_rules_handler))
         .route(
@@ -3354,6 +3374,7 @@ async fn rule_bundle_handler(State(state): State<AdminState>) -> impl IntoRespon
     Json(json!({
         "summary": state.core.rules.summary(),
         "writable_dir": state.core.rules.rules_dir().map(|p| p.display().to_string()),
+        "plugin_sources": state.core.rules.rule_plugin_sources(),
         "web_rules": state.core.rules.list_web_rules(),
         "agent_ua_signatures": state.core.rules.list_agent_sigs(),
         "ai_crawler_signatures": state.core.rules.list_ai_crawlers(),
@@ -3427,10 +3448,26 @@ async fn toggle_bundle_web_rule_handler(
             StatusCode::OK,
             Json(json!({ "ok": true, "id": id, "enabled": body.enabled, "summary": summary })),
         ),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "error": format!("Rule '{id}' not found") })),
-        ),
+        Ok(None) => match state.core.plugins.set_rule_enabled(&id, body.enabled) {
+            Ok(Some(_)) => match state.core.sync_plugins_to_rules() {
+                Ok(summary) => (
+                    StatusCode::OK,
+                    Json(json!({ "ok": true, "id": id, "enabled": body.enabled, "summary": summary })),
+                ),
+                Err(e) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e.to_string() })),
+                ),
+            },
+            Ok(None) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": format!("Rule '{id}' not found") })),
+            ),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            ),
+        },
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e.to_string() })),
@@ -3448,7 +3485,7 @@ async fn delete_bundle_web_rule_handler(
             Json(json!({ "ok": deleted, "deleted": deleted, "id": id, "summary": summary })),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e.to_string() })),
         ),
     }
@@ -3489,7 +3526,7 @@ async fn delete_bundle_agent_sig_handler(
             Json(json!({ "ok": deleted, "deleted": deleted, "pattern": q.pattern, "summary": summary })),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e.to_string() })),
         ),
     }
@@ -3539,10 +3576,26 @@ async fn toggle_bundle_lure_handler(
             StatusCode::OK,
             Json(json!({ "ok": true, "id": id, "enabled": body.enabled, "summary": summary })),
         ),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "error": format!("Lure '{id}' not found") })),
-        ),
+        Ok(None) => match state.core.plugins.set_lure_enabled(&id, body.enabled) {
+            Ok(Some(_)) => match state.core.sync_plugins_to_rules() {
+                Ok(summary) => (
+                    StatusCode::OK,
+                    Json(json!({ "ok": true, "id": id, "enabled": body.enabled, "summary": summary })),
+                ),
+                Err(e) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e.to_string() })),
+                ),
+            },
+            Ok(None) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": format!("Lure '{id}' not found") })),
+            ),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            ),
+        },
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e.to_string() })),
@@ -3560,7 +3613,7 @@ async fn delete_bundle_lure_handler(
             Json(json!({ "ok": deleted, "deleted": deleted, "id": id, "summary": summary })),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e.to_string() })),
         ),
     }
@@ -3610,10 +3663,26 @@ async fn toggle_bundle_trap_handler(
             StatusCode::OK,
             Json(json!({ "ok": true, "id": id, "enabled": body.enabled, "summary": summary })),
         ),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "error": format!("Trap '{id}' not found") })),
-        ),
+        Ok(None) => match state.core.plugins.set_trap_enabled(&id, body.enabled) {
+            Ok(Some(_)) => match state.core.sync_plugins_to_rules() {
+                Ok(summary) => (
+                    StatusCode::OK,
+                    Json(json!({ "ok": true, "id": id, "enabled": body.enabled, "summary": summary })),
+                ),
+                Err(e) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e.to_string() })),
+                ),
+            },
+            Ok(None) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": format!("Trap '{id}' not found") })),
+            ),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            ),
+        },
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e.to_string() })),
@@ -3631,7 +3700,272 @@ async fn delete_bundle_trap_handler(
             Json(json!({ "ok": deleted, "deleted": deleted, "id": id, "summary": summary })),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7b. Vulnerability Patch & Deception Plugin Repository APIs
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct InstallPluginPayload {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct ImportPluginYamlPayload {
+    yaml: String,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+pub(crate) async fn fetch_plugin_url_with_fallback(raw_url: &str, max_bytes: usize) -> Result<String> {
+    let candidates = crate::plugins::github_raw_fallback_urls(raw_url);
+    let mut last_err: Option<String> = None;
+    for url in &candidates {
+        match fetch_url_text(url, max_bytes).await {
+            Ok((status, _, body)) if (200..300).contains(&status) => return Ok(body),
+            Ok((status, _, _)) => {
+                last_err = Some(format!("HTTP {status} ({url})"));
+            }
+            Err(e) => {
+                last_err = Some(format!("{e}"));
+            }
+        }
+    }
+    anyhow::bail!(
+        "{}",
+        last_err.unwrap_or_else(|| "下载远程插件失败".to_string())
+    )
+}
+
+async fn list_plugins_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    let plugins = state.core.plugins.list_catalog();
+    let registries = state.core.config.read().plugin_registries.clone();
+    let writable_dir = state
+        .core
+        .plugins
+        .plugins_dir()
+        .map(|p| p.display().to_string());
+    Json(json!({
+        "plugins": plugins,
+        "registries": registries,
+        "writable_dir": writable_dir,
+        "repository_url": crate::plugins::OFFICIAL_GITHUB_REPO_URL,
+        "plugins_repo_url": crate::plugins::OFFICIAL_GITHUB_PLUGINS_URL,
+        "submit_pr_url": crate::plugins::OFFICIAL_GITHUB_PR_URL,
+        "official_index_url": crate::plugins::OFFICIAL_GITHUB_INDEX_URL,
+    }))
+}
+
+async fn get_plugin_detail_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some((pack, yaml, installed)) = state.core.plugins.get_plugin_detail(&id) {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "pack": pack,
+                "yaml": yaml,
+                "installed": installed,
+            })),
+        );
+    }
+    if let Some((url, reg_name)) = state.core.plugins.resolve_remote_download_url(&id) {
+        match fetch_plugin_url_with_fallback(&url, 2 * 1024 * 1024).await {
+            Ok(body) => match serde_yaml_ng::from_str::<crate::plugins::PluginPack>(&body) {
+                Ok(pack) => {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "ok": true,
+                            "pack": pack,
+                            "yaml": body,
+                            "installed": false,
+                            "source_registry": reg_name,
+                        })),
+                    );
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "ok": false, "error": format!("远程插件 YAML 解析失败: {e}") })),
+                    );
+                }
+            },
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": format!("拉取远程插件失败: {e}") })),
+                );
+            }
+        }
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "ok": false, "error": format!("插件「{id}」不存在") })),
+    )
+}
+
+async fn install_plugin_handler(
+    State(state): State<AdminState>,
+    Json(body): Json<InstallPluginPayload>,
+) -> impl IntoResponse {
+    match state.core.install_plugin_by_id(&body.id).await {
+        Ok((pack, summary)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "plugin": pack,
+                "summary": summary,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn install_recommended_plugins_handler(State(state): State<AdminState>) -> impl IntoResponse {
+    let (installed, errors) = state.core.install_recommended_plugins().await;
+    let summary = state.core.rules.summary();
+    if installed.is_empty() && !errors.is_empty() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "installed": installed,
+                "errors": errors,
+                "error": errors.join("；"),
+                "summary": summary,
+            })),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "installed": installed,
+            "errors": errors,
+            "summary": summary,
+        })),
+    )
+}
+
+async fn import_plugin_yaml_handler(
+    State(state): State<AdminState>,
+    Json(body): Json<ImportPluginYamlPayload>,
+) -> impl IntoResponse {
+    if body.yaml.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "YAML 内容不能为空" })),
+        );
+    }
+    let source = body
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("自定义导入");
+    match state.core.plugins.install_from_yaml(&body.yaml, source) {
+        Ok(pack) => match state.core.sync_plugins_to_rules() {
+            Ok(summary) => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "plugin": pack,
+                    "summary": summary,
+                })),
+            ),
+            Err(e) => {
+                let _ = state.core.plugins.uninstall(&pack.id);
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("规则编译失败已回滚: {e}") })),
+                )
+            }
+        },
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn uninstall_plugin_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.core.plugins.uninstall(&id) {
+        Ok(existed) => match state.core.sync_plugins_to_rules() {
+            Ok(summary) => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "removed": existed,
+                    "id": id,
+                    "summary": summary,
+                })),
+            ),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            ),
+        },
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn upsert_plugin_registry_handler(
+    State(state): State<AdminState>,
+    Json(reg): Json<PluginRegistryConfig>,
+) -> impl IntoResponse {
+    if reg.index_url.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "仓库索引地址 index_url 不能为空" })),
+        );
+    }
+    let saved = state.core.upsert_plugin_registry(reg);
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "registry": saved })),
+    )
+}
+
+async fn delete_plugin_registry_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let deleted = state.core.delete_plugin_registry(&id);
+    Json(json!({ "ok": deleted, "deleted": deleted, "id": id }))
+}
+
+async fn sync_plugin_registry_handler(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.core.sync_plugin_registry(&id).await {
+        Ok((registry, count)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "registry": registry,
+                "plugin_count": count,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
             Json(json!({ "ok": false, "error": e.to_string() })),
         ),
     }
@@ -6755,5 +7089,290 @@ mod tests {
         )
         .await;
         assert_eq!(st, 403);
+    }
+
+    #[tokio::test]
+    async fn test_plugin_repository_install_block_yaml_import_remote_and_uninstall() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanowaf_plugin_repo_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        crate::rules::export_default_rules(&dir).unwrap();
+
+        // Mock HTTP Rule Hub serving 2 packs: 1 recommended (auto-installed) + 1 optional
+        let rec_yaml = r#"id: spring-essential
+name: Spring 必装防护规则包
+version: "1.0.0"
+recommended: true
+author: NanoWAF
+vendor: Spring
+category: java_framework
+rules:
+  - id: PLG-SPRING-ACTUATOR-SENSITIVE
+    name: Spring Boot Actuator 敏感端点拦截
+    category: info_leak
+    severity: high
+    score: 85
+    action: block
+    enabled: true
+    match_logic: all
+    conditions:
+      - target: path
+        match_type: prefix
+        pattern: /actuator/heapdump
+"#
+        .to_string();
+        let opt_yaml = r#"id: optional-oa-pack
+name: 可选 OA 规则包
+version: "2.0.0"
+recommended: false
+author: RemoteSec
+vendor: DemoOA
+category: enterprise_oa
+rules:
+  - id: PLG-REMOTE-OA-1
+    name: 远程 OA 诊断接口阻断
+    category: virtual_patch
+    severity: high
+    score: 90
+    action: block
+    enabled: true
+    match_logic: all
+    conditions:
+      - target: path
+        match_type: prefix
+        pattern: /remote-oa/debug-console
+"#
+        .to_string();
+        let remote_index = json!({
+            "registry_name": "测试 GitHub 规则仓库",
+            "schema_version": 1,
+            "updated_at": "2026-12-31",
+            "plugins": [
+                {
+                    "id": "spring-essential",
+                    "name": "Spring 必装防护规则包",
+                    "version": "1.0.0",
+                    "recommended": true,
+                    "author": "NanoWAF",
+                    "vendor": "Spring",
+                    "category": "java_framework",
+                    "description": "推荐必装规则包",
+                    "file": "spring-essential.yaml",
+                    "rules_count": 1
+                },
+                {
+                    "id": "optional-oa-pack",
+                    "name": "可选 OA 规则包",
+                    "version": "2.0.0",
+                    "recommended": false,
+                    "author": "RemoteSec",
+                    "vendor": "DemoOA",
+                    "category": "enterprise_oa",
+                    "description": "按需安装规则包",
+                    "file": "optional-oa-pack.yaml",
+                    "rules_count": 1
+                }
+            ]
+        })
+        .to_string();
+        let mock_router = Router::new()
+            .route(
+                "/repo/index.json",
+                get(move || {
+                    let body = remote_index.clone();
+                    async move { (StatusCode::OK, [(CONTENT_TYPE, "application/json")], body) }
+                }),
+            )
+            .route(
+                "/repo/spring-essential.yaml",
+                get(move || {
+                    let body = rec_yaml.clone();
+                    async move { (StatusCode::OK, [(CONTENT_TYPE, "text/yaml")], body) }
+                }),
+            )
+            .route(
+                "/repo/optional-oa-pack.yaml",
+                get(move || {
+                    let body = opt_yaml.clone();
+                    async move { (StatusCode::OK, [(CONTENT_TYPE, "text/yaml")], body) }
+                }),
+            );
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_router).await;
+        });
+
+        let mut cfg = AppConfig::default();
+        cfg.server.admin_no_auth = true;
+        cfg.server.rules_dir = Some(dir.display().to_string());
+        cfg.plugin_registries = vec![PluginRegistryConfig {
+            id: "mock-hub".into(),
+            name: "测试开源规则仓库".into(),
+            index_url: format!("http://{mock_addr}/repo/index.json"),
+            enabled: true,
+            last_sync_at: None,
+            last_error: None,
+            plugin_count: 0,
+        }];
+        let (addr, core) = spawn_test_admin(cfg.clone()).await;
+
+        let make_req = |ip: &str, method: &str, uri: &str| {
+            let (path, query) = match uri.split_once('?') {
+                Some((p, q)) => (p.to_string(), q.to_string()),
+                None => (uri.to_string(), String::new()),
+            };
+            let mut header_map = HashMap::new();
+            header_map.insert("host".into(), "demo.local".into());
+            RequestContext {
+                request_id: "test-req".into(),
+                client_ip: ip.into(),
+                method: method.into(),
+                raw_uri: uri.into(),
+                path,
+                query,
+                version: "HTTP/1.1".into(),
+                headers: vec![("Host".into(), "demo.local".into())],
+                header_map,
+                body: vec![],
+                route_name: "demo".into(),
+                upstream: "http://127.0.0.1:3000".into(),
+                ja4: None,
+            }
+        };
+
+        // 1. Fresh binary has ZERO hardcoded built-in rule packs before sync/install
+        let (st, _, body) = send_http(addr, "GET", "/api/plugins", &[], "").await;
+        assert_eq!(st, 200);
+        let cat: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(cat["plugins"].as_array().unwrap().len(), 0);
+
+        // 2. One-click install recommended packs -> syncs registry and installs ONLY `recommended: true` pack
+        let (st, _, rec_body) = send_http(
+            addr,
+            "POST",
+            "/api/plugins/install-recommended",
+            &[("Content-Type", "application/json")],
+            "{}",
+        )
+        .await;
+        assert_eq!(st, 200, "install-recommended failed: {rec_body}");
+        let rec_json: Value = serde_json::from_str(&rec_body).unwrap();
+        assert_eq!(rec_json["installed"], json!(["spring-essential"]));
+        assert!(dir.join("plugins/spring-essential.yaml").exists());
+        assert!(!dir.join("plugins/optional-oa-pack.yaml").exists());
+        assert!(dir.join("plugins/.bootstrapped").exists());
+
+        // Recommended pack immediately blocks /actuator/heapdump
+        let probe = make_req("198.51.100.77", "GET", "/actuator/heapdump");
+        let d_after = core.inspect_request(&probe);
+        assert_eq!(d_after.action, crate::types::Action::Block);
+        assert!(
+            d_after
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "PLG-SPRING-ACTUATOR-SENSITIVE")
+        );
+
+        // 3. Toggle single rule inside installed pack off -> immediately stops blocking
+        let (st, _, _) = send_http(
+            addr,
+            "PUT",
+            "/api/rules/bundle/web/PLG-SPRING-ACTUATOR-SENSITIVE/toggle",
+            &[("Content-Type", "application/json")],
+            r#"{"enabled":false}"#,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(
+            !core
+                .inspect_request(&probe)
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "PLG-SPRING-ACTUATOR-SENSITIVE")
+        );
+
+        // 4. Install optional pack on demand
+        let (st, _, opt_inst) = send_http(
+            addr,
+            "POST",
+            "/api/plugins/install",
+            &[("Content-Type", "application/json")],
+            r#"{"id":"optional-oa-pack"}"#,
+        )
+        .await;
+        assert_eq!(st, 200, "optional install failed: {opt_inst}");
+        let rem_probe = make_req("198.51.100.79", "GET", "/remote-oa/debug-console");
+        assert_eq!(core.inspect_request(&rem_probe).action, crate::types::Action::Block);
+
+        // 5. Custom YAML import rejects invalid regex cleanly, accepts valid YAML & persists across cold reload
+        let bad_yaml = json!({
+            "yaml": "id: bad-pack\nname: Bad\nrules:\n  - id: BAD-1\n    name: Bad\n    conditions:\n      - target: path\n        match_type: regex\n        pattern: '[unclosed'\n"
+        })
+        .to_string();
+        let (st, _, _) = send_http(
+            addr,
+            "POST",
+            "/api/plugins/import",
+            &[("Content-Type", "application/json")],
+            &bad_yaml,
+        )
+        .await;
+        assert_eq!(st, 400);
+
+        let custom_yaml = r#"id: custom-erp-hotfix
+name: 企业自研 ERP 规则包
+version: "1.0.0"
+author: SecOps
+vendor: InternalERP
+category: custom_patch
+description: 阻断自研 ERP 旧版导出接口未授权访问
+rules:
+  - id: PLG-ERP-UNAUTH-EXPORT
+    name: ERP 旧版全量导出接口阻断
+    category: virtual_patch
+    severity: critical
+    score: 96
+    action: block
+    enabled: true
+    match_logic: all
+    conditions:
+      - target: path
+        match_type: prefix
+        pattern: /erp/legacy/dump-all
+"#;
+        let (st, _, imp_body) = send_http(
+            addr,
+            "POST",
+            "/api/plugins/import",
+            &[("Content-Type", "application/json")],
+            &json!({ "yaml": custom_yaml }).to_string(),
+        )
+        .await;
+        assert_eq!(st, 200, "import failed: {imp_body}");
+
+        let erp_probe = make_req("198.51.100.78", "GET", "/erp/legacy/dump-all?fmt=csv");
+        let reloaded_core = NanoWafCore::new(cfg);
+        assert_eq!(reloaded_core.inspect_request(&erp_probe).action, crate::types::Action::Block);
+
+        // 6. Uninstall removes both YAML file and live WAF rule
+        let (st, _, _) =
+            send_http(addr, "DELETE", "/api/plugins/spring-essential", &[], "").await;
+        assert_eq!(st, 200);
+        assert!(!dir.join("plugins/spring-essential.yaml").exists());
+        assert!(
+            !core
+                .rules
+                .list_web_rules()
+                .iter()
+                .any(|r| r.id == "PLG-SPRING-ACTUATOR-SENSITIVE")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -53,7 +53,7 @@ NanoWAF **没有固定默认密码**，默认用户名为 `admin`（默认监听
 ## 功能概览
 
 - **协议处理与解码（L0）**：拦截 CL.TE / TE.CL 走私和非规范路径穿越（`strict_path_forwarding`）；仅信任 `trusted_proxies` 中的代理传来的 `X-Forwarded-For`；按 RFC 9110 顺序做多层 `gzip`/`deflate`/`br`/`zstd` 解压并设体积上限（失败时 fail-closed）；对 URL 编码、过长 UTF-8、HTML 实体、UTF-7、Base64 和嵌套 JSON 执行有界递归解码 DAG。
-- **语义检测与虚拟补丁（L1）**：带常量折叠的 SQL Pratt AST 解析器、WHATWG 风格 HTML5 状态机与 JS AST 反混淆器、Shell 词法分析器，以及 SSTI、SSI、NoSQLi、LDAP、XXE、SSRF、反序列化检测。CVE 虚拟补丁写在 `rules/*.toml`，修改后自动热重载。
+- **语义检测与开放插件市场（L1 / 生态）**：带常量折叠的 SQL Pratt AST 解析器、WHATWG 风格 HTML5 状态机与 JS AST 反混淆器、Shell 词法分析器，以及 SSTI、SSI、NoSQLi、LDAP、XXE、SSRF、反序列化检测。组件专项防护规则、蜜罐陷阱、语义诱饵与 AI 识别扩展包统一托管在独立开源仓库 [NanoWAF-Plugins](https://github.com/7-e1even/NanoWAF-Plugins)（主引擎零硬编码内置，首次启动自动拉取安装推荐必装插件，控制台「插件市场」一键装卸与热生效）。
 - **正向校验与评分（M1 / M2）**：支持按 OpenAPI 3.x 规范校验 API 请求（`shadow` 或 `enforce`），没有文档时可通过多客户端样本自动推导参数类型格。仅当请求已出现可疑信号时，才会进入 36 维纯 Rust GBDT（`NanoScore`，`< 1 μs` 推理）做补充打分并给出特征归因。
 - **蜜罐反制与响应检查（L2 / L3）**：Fail-Open TLS ClientHello JA4 指纹提取、变异重试与慢速 IDOR 跟踪、跨 IP 诱饵追踪令牌、Yarx 风格反向 POC 陷阱、异步 Tarpit 与静默黑洞，以及响应体敏感外泄（`/etc/passwd`、私钥等）和数据库/模板报错 Oracle 检测。
 - **反代与控制台**：多站点 SNI HTTPS、HTTP/HTTPS 上游 Keep-Alive 连接池、IP/JA4 黑白名单、CC 限频与等候室排队、本地 PoW 人机验证、站点前置鉴权与统一 SSO、网页防篡改基线、Webhook/Syslog 告警及 HTML/Markdown 报表导出。

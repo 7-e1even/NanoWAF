@@ -47,6 +47,7 @@ pub fn role_allows(role: &str, method: &str, path: &str) -> bool {
                 || path.starts_with("/api/certs")
                 || path.starts_with("/api/dns-providers")
                 || path.starts_with("/api/rules")
+                || path.starts_with("/api/plugins")
                 || path.starts_with("/api/rule-subscriptions")
                 || path.starts_with("/api/ip-lists")
                 || path.starts_with("/api/ip-groups")

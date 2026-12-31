@@ -352,8 +352,8 @@ export function SecurityPostureView({
         <RankCard
           title={t('Web Attack Distribution', 'Web 攻击分布')}
           description={t(
-            'Breakdown by semantic engine and virtual patches',
-            '按语义引擎与虚拟补丁命中分类'
+            'Breakdown by semantic engine and plugin rules',
+            '按语义引擎与插件规则命中分类'
           )}
           items={p?.web_attack_distribution ?? []}
           mono={false}

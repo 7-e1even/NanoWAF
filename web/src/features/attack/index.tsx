@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link, useSearch } from '@tanstack/react-router'
-import { FileCode2, SlidersHorizontal } from 'lucide-react'
+import { SlidersHorizontal, Store } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
 import { Button } from '@/components/ui/button'
 import { Main } from '@/components/layout/main'
@@ -65,8 +65,8 @@ export function AttackPage() {
                   asChild
                 >
                   <Link to='/patches'>
-                    <FileCode2 className='size-3.5' />
-                    {t('Virtual Patches', '加强规则')}
+                    <Store className='size-3.5' />
+                    {t('Plugin Market', '插件市场')}
                   </Link>
                 </Button>
               </>

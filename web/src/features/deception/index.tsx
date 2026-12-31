@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { useSearch } from '@tanstack/react-router'
+import { Link, useSearch } from '@tanstack/react-router'
 import {
   Bot,
   Crosshair,
@@ -13,6 +13,7 @@ import {
   RotateCcw,
   Search,
   Sparkles,
+  Store,
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -374,6 +375,7 @@ export function DeceptionHubPage() {
   const allTraps = bundle?.honeypot_traps ?? []
   const allLures = bundle?.honeypot_lures ?? []
   const allSigs = bundle?.agent_ua_signatures ?? []
+  const pluginSources = bundle?.plugin_sources ?? {}
 
   const filteredTraps = allTraps.filter(
     (t) =>
@@ -437,6 +439,17 @@ export function DeceptionHubPage() {
           actions={
             (tab === 'traps' || tab === 'lures' || tab === 'scanners') && (
               <>
+                <Button
+                  variant='outline'
+                  size='sm'
+                  className='h-9 bg-card text-xs'
+                  asChild
+                >
+                  <Link to='/patches' search={{ category: 'honeypot' }}>
+                    <Store className='size-3.5' />
+                    {t('Honeypot Plugins', '去插件市场装蜜罐')}
+                  </Link>
+                </Button>
                 <Button
                   variant='outline'
                   size='sm'
@@ -784,7 +797,9 @@ export function DeceptionHubPage() {
                       </TableCell>
                     </TableRow>
                   ) : (
-                    filteredTraps.map((trap) => (
+                    filteredTraps.map((trap) => {
+                      const pluginId = pluginSources[trap.id]
+                      return (
                       <TableRow
                         key={trap.id}
                         className={!trap.enabled ? 'opacity-60' : undefined}
@@ -807,8 +822,18 @@ export function DeceptionHubPage() {
                               </Badge>
                             )}
                           </div>
-                          <div className='font-mono text-xs text-muted-foreground'>
-                            {trap.id}
+                          <div className='mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-xs text-muted-foreground'>
+                            <span>{trap.id}</span>
+                            {pluginId && (
+                              <Link
+                                to='/patches'
+                                search={{ category: 'honeypot' }}
+                                className='inline-flex items-center gap-1 rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.2 font-sans text-[10px] font-medium text-indigo-700 hover:bg-indigo-500/15 dark:text-indigo-300'
+                              >
+                                <Store className='size-2.5' />
+                                {pluginId}
+                              </Link>
+                            )}
                           </div>
                         </TableCell>
                         <TableCell className='max-w-[220px]'>
@@ -858,6 +883,19 @@ export function DeceptionHubPage() {
                           </div>
                         </TableCell>
                         <TableCell className='pe-5 text-right whitespace-nowrap'>
+                          {pluginId ? (
+                            <Button
+                              variant='ghost'
+                              size='sm'
+                              className='h-8 px-2 text-xs text-muted-foreground hover:text-foreground'
+                              asChild
+                            >
+                              <Link to='/patches' search={{ category: 'honeypot' }}>
+                                <Store className='size-3.5' />
+                                {t('Plugin', '插件管理')}
+                              </Link>
+                            </Button>
+                          ) : (
                           <div className='inline-flex items-center gap-1'>
                             <Button
                               variant='ghost'
@@ -887,9 +925,11 @@ export function DeceptionHubPage() {
                               <Trash2 className='size-3.5' />
                             </Button>
                           </div>
+                          )}
                         </TableCell>
                       </TableRow>
-                    ))
+                      )
+                    })
                   )}
                 </TableBody>
               </Table>
@@ -931,7 +971,9 @@ export function DeceptionHubPage() {
                       </TableCell>
                     </TableRow>
                   ) : (
-                    filteredLures.map((l) => (
+                    filteredLures.map((l) => {
+                      const pluginId = pluginSources[l.id]
+                      return (
                       <TableRow
                         key={l.id}
                         className={!l.enabled ? 'opacity-60' : undefined}
@@ -943,7 +985,19 @@ export function DeceptionHubPage() {
                           />
                         </TableCell>
                         <TableCell className='font-mono text-xs font-medium whitespace-nowrap'>
-                          {l.id}
+                          <div className='flex items-center gap-1.5'>
+                            <span>{l.id}</span>
+                            {pluginId && (
+                              <Link
+                                to='/patches'
+                                search={{ category: 'honeypot' }}
+                                className='inline-flex items-center gap-1 rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.2 font-sans text-[10px] font-medium text-indigo-700 hover:bg-indigo-500/15 dark:text-indigo-300'
+                              >
+                                <Store className='size-2.5' />
+                                {pluginId}
+                              </Link>
+                            )}
+                          </div>
                         </TableCell>
                         <TableCell className='text-xs whitespace-nowrap'>
                           {formatLureTrigger(l.trigger, isZh)}
@@ -962,6 +1016,19 @@ export function DeceptionHubPage() {
                           </div>
                         </TableCell>
                         <TableCell className='pe-5 text-right whitespace-nowrap'>
+                          {pluginId ? (
+                            <Button
+                              variant='ghost'
+                              size='sm'
+                              className='h-8 px-2 text-xs text-muted-foreground hover:text-foreground'
+                              asChild
+                            >
+                              <Link to='/patches' search={{ category: 'honeypot' }}>
+                                <Store className='size-3.5' />
+                                {t('Plugin', '插件管理')}
+                              </Link>
+                            </Button>
+                          ) : (
                           <div className='inline-flex items-center gap-1'>
                             <Button
                               variant='ghost'
@@ -991,9 +1058,11 @@ export function DeceptionHubPage() {
                               <Trash2 className='size-3.5' />
                             </Button>
                           </div>
+                          )}
                         </TableCell>
                       </TableRow>
-                    ))
+                      )
+                    })
                   )}
                 </TableBody>
               </Table>
@@ -1033,10 +1102,24 @@ export function DeceptionHubPage() {
                       </TableCell>
                     </TableRow>
                   ) : (
-                    filteredSigs.map((s) => (
+                    filteredSigs.map((s) => {
+                      const pluginId = pluginSources[`ua:${s.pattern.toLowerCase()}`]
+                      return (
                       <TableRow key={s.pattern}>
                         <TableCell className='ps-5 font-mono text-xs font-medium whitespace-nowrap'>
-                          {s.pattern}
+                          <div className='flex items-center gap-1.5'>
+                            <span>{s.pattern}</span>
+                            {pluginId && (
+                              <Link
+                                to='/patches'
+                                search={{ category: 'ai_defense' }}
+                                className='inline-flex items-center gap-1 rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.2 font-sans text-[10px] font-medium text-indigo-700 hover:bg-indigo-500/15 dark:text-indigo-300'
+                              >
+                                <Store className='size-2.5' />
+                                {pluginId}
+                              </Link>
+                            )}
+                          </div>
                         </TableCell>
                         <TableCell className='whitespace-nowrap'>
                           <Badge
@@ -1052,6 +1135,19 @@ export function DeceptionHubPage() {
                           {s.label}
                         </TableCell>
                         <TableCell className='pe-5 text-right whitespace-nowrap'>
+                          {pluginId ? (
+                            <Button
+                              variant='ghost'
+                              size='sm'
+                              className='h-8 px-2 text-xs text-muted-foreground hover:text-foreground'
+                              asChild
+                            >
+                              <Link to='/patches' search={{ category: 'ai_defense' }}>
+                                <Store className='size-3.5' />
+                                {t('Plugin', '插件管理')}
+                              </Link>
+                            </Button>
+                          ) : (
                           <div className='inline-flex items-center gap-1'>
                             <Button
                               variant='ghost'
@@ -1081,9 +1177,11 @@ export function DeceptionHubPage() {
                               <Trash2 className='size-3.5' />
                             </Button>
                           </div>
+                          )}
                         </TableCell>
                       </TableRow>
-                    ))
+                      )
+                    })
                   )}
                 </TableBody>
               </Table>

@@ -5,8 +5,9 @@ use crate::config::{
     hash_password, is_loopback_ip, strip_host_port, verify_password, AlertConfig, ApiTokenConfig,
     AppConfig, CcRule, ConsoleSecurityConfig, CustomErrorPagesConfig, CustomRule,
     DnsProviderConfig, GlobalSsoConfig, GuardMode, IpFeedGroup, IpListEntry, Ja4BlacklistEntry,
-    ModuleMode, PolicyModulesConfig, ReportSchedule, RouteConfig, RuleCondition, RuleSubscription,
-    SiteGroup, SslCertConfig, StorageConfig, StreamRouteConfig, TamperBaseline,
+    ModuleMode, PluginRegistryConfig, PolicyModulesConfig, ReportSchedule, RouteConfig,
+    RuleCondition, RuleSubscription, SiteGroup, SslCertConfig, StorageConfig, StreamRouteConfig,
+    TamperBaseline,
 };
 use crate::deception::{
     is_classic_fingerprint_scanner_ua, is_recon_or_scanner_ua, CanarySigner, DeceptionResponse,
@@ -17,6 +18,7 @@ use crate::geo::{asn_matches, geo_matches, GeoStore};
 use crate::mirror::UpstreamMirror;
 use crate::ml::{extract_syntax_ir_features, FeatureVector, ModelStore, NanoScoreResult};
 use crate::normalize::{inspect_protocol_and_extract, ip_matches_any_cidr, truncate};
+use crate::plugins::{PluginStore, RemoteIndexFile};
 use crate::proxy::acme::AcmeChallengeStore;
 use crate::proxy::gates::CcLimiter;
 use crate::proxy::sni::DynamicCertResolver;
@@ -56,6 +58,7 @@ pub struct NanoWafCore {
     pub config: RwLock<AppConfig>,
     pub config_path: RwLock<Option<PathBuf>>,
     pub rules: Arc<RuleStore>,
+    pub plugins: Arc<PluginStore>,
     pub schemas: Arc<SchemaStore>,
     pub model: Arc<ModelStore>,
     pub cert_resolver: Arc<DynamicCertResolver>,
@@ -97,8 +100,13 @@ impl NanoWafCore {
             .as_ref()
             .map(PathBuf::from)
             .filter(|p| p.is_dir());
-        let rules = RuleStore::load(rules_dir)
+        let rules = RuleStore::load(rules_dir.clone())
             .unwrap_or_else(|_| RuleStore::load(None).expect("embedded default rule packs valid"));
+        let plugins = Arc::new(PluginStore::load(rules_dir.as_deref()));
+        let installed_packs = plugins.installed_packs();
+        if !installed_packs.is_empty() {
+            let _ = rules.set_plugin_packs(installed_packs);
+        }
         let schemas_dir = config
             .schema
             .schemas_dir
@@ -186,6 +194,7 @@ impl NanoWafCore {
             config: RwLock::new(config),
             config_path: RwLock::new(config_path),
             rules,
+            plugins,
             schemas,
             model,
             cert_resolver,
@@ -1330,6 +1339,186 @@ impl NanoWafCore {
             let _ = self.persist_config();
         }
         deleted
+    }
+
+    pub fn sync_plugins_to_rules(&self) -> Result<crate::rules::RuleBundleSummary> {
+        let packs = self.plugins.installed_packs();
+        self.rules.set_plugin_packs(packs)
+    }
+
+    pub fn upsert_plugin_registry(&self, mut reg: PluginRegistryConfig) -> PluginRegistryConfig {
+        if reg.id.trim().is_empty() {
+            reg.id = format!("preg-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        }
+        reg.name = reg.name.trim().to_string();
+        reg.index_url = reg.index_url.trim().to_string();
+        if reg.name.is_empty() {
+            reg.name = reg.index_url.clone();
+        }
+        {
+            let mut cfg = self.config.write();
+            if let Some(pos) = cfg.plugin_registries.iter().position(|r| r.id == reg.id) {
+                cfg.plugin_registries[pos] = reg.clone();
+            } else {
+                cfg.plugin_registries.push(reg.clone());
+            }
+        }
+        let _ = self.persist_config();
+        reg
+    }
+
+    pub fn delete_plugin_registry(&self, id: &str) -> bool {
+        let deleted = {
+            let mut cfg = self.config.write();
+            let before = cfg.plugin_registries.len();
+            cfg.plugin_registries.retain(|r| r.id != id);
+            cfg.plugin_registries.len() < before
+        };
+        if deleted {
+            self.plugins.remove_remote_cache(id);
+            let _ = self.persist_config();
+        }
+        deleted
+    }
+
+    pub async fn sync_plugin_registry(&self, id: &str) -> Result<(PluginRegistryConfig, usize)> {
+        let reg = {
+            let cfg = self.config.read();
+            cfg.plugin_registries
+                .iter()
+                .find(|r| r.id == id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("插件仓库源「{id}」不存在"))?
+        };
+        let now_str = Utc::now().to_rfc3339();
+        let candidates = crate::plugins::github_raw_fallback_urls(&reg.index_url);
+        let mut last_err: Option<String> = None;
+
+        for candidate_url in &candidates {
+            match crate::admin::fetch_url_text(candidate_url, 2 * 1024 * 1024).await {
+                Ok((status, _, body)) if (200..300).contains(&status) => {
+                    let parsed: RemoteIndexFile = serde_json::from_str(&body)
+                        .map_err(|e| anyhow::anyhow!("仓库索引 index.json 解析失败: {e}"))?;
+                    let count = self.plugins.store_remote_index(
+                        &reg.id,
+                        &reg.name,
+                        candidate_url,
+                        parsed,
+                    );
+                    let mut updated = reg;
+                    updated.last_sync_at = Some(now_str);
+                    updated.last_error = None;
+                    updated.plugin_count = count;
+                    let saved = self.upsert_plugin_registry(updated);
+                    return Ok((saved, count));
+                }
+                Ok((status, _, _)) => {
+                    last_err = Some(format!("远程索引返回 HTTP {status} ({candidate_url})"));
+                }
+                Err(e) => {
+                    last_err = Some(format!("拉取失败: {e}"));
+                }
+            }
+        }
+
+        let msg = last_err.unwrap_or_else(|| "拉取远程索引失败".to_string());
+        let mut updated = reg;
+        updated.last_sync_at = Some(now_str);
+        updated.last_error = Some(msg.clone());
+        let _ = self.upsert_plugin_registry(updated);
+        anyhow::bail!("{msg}");
+    }
+
+    pub async fn install_plugin_by_id(
+        &self,
+        id: &str,
+    ) -> Result<(crate::plugins::PluginPack, crate::rules::RuleBundleSummary)> {
+        let id = id.trim();
+        if id.is_empty() {
+            anyhow::bail!("规则包 ID 不能为空");
+        }
+        let (url, reg_name) = self
+            .plugins
+            .resolve_remote_download_url(id)
+            .ok_or_else(|| {
+                anyhow::anyhow!("未在已同步仓库中找到规则包「{id}」，请先从 GitHub 同步或直接导入 YAML")
+            })?;
+        let yaml = crate::admin::fetch_plugin_url_with_fallback(&url, 2 * 1024 * 1024).await?;
+        let pack = self.plugins.install_from_yaml(&yaml, &reg_name)?;
+        match self.sync_plugins_to_rules() {
+            Ok(summary) => Ok((pack, summary)),
+            Err(e) => {
+                let _ = self.plugins.uninstall(&pack.id);
+                anyhow::bail!("规则编译失败已回滚: {e}");
+            }
+        }
+    }
+
+    /// Sync enabled registries (if not yet cached) and install all `recommended: true` essential packs.
+    pub async fn install_recommended_plugins(&self) -> (Vec<String>, Vec<String>) {
+        let reg_ids: Vec<String> = self
+            .config
+            .read()
+            .plugin_registries
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.id.clone())
+            .collect();
+
+        let mut errors = Vec::new();
+        for rid in &reg_ids {
+            if !self.plugins.has_remote_cache_for(rid) {
+                if let Err(e) = self.sync_plugin_registry(rid).await {
+                    errors.push(format!("{rid}: {e}"));
+                }
+            }
+        }
+
+        let to_install = self.plugins.recommended_uninstalled_ids();
+        let mut installed = Vec::new();
+        for pid in to_install {
+            match self.install_plugin_by_id(&pid).await {
+                Ok((pack, _)) => installed.push(pack.id),
+                Err(e) => errors.push(format!("{pid}: {e}")),
+            }
+        }
+        if !installed.is_empty() {
+            self.plugins.mark_bootstrapped();
+        }
+        (installed, errors)
+    }
+
+    /// On first run (no `.bootstrapped` marker and no installed packs), asynchronously pull and
+    /// install essential `recommended: true` packs from configured GitHub registries without blocking boot.
+    pub fn spawn_plugin_bootstrap(self: &Arc<Self>) {
+        if self.plugins.has_bootstrapped() || !self.plugins.installed_packs().is_empty() {
+            return;
+        }
+        let has_enabled_reg = self
+            .config
+            .read()
+            .plugin_registries
+            .iter()
+            .any(|r| r.enabled);
+        if !has_enabled_reg {
+            return;
+        }
+        let core = Arc::clone(self);
+        tokio::spawn(async move {
+            let (installed, errors) = core.install_recommended_plugins().await;
+            if !installed.is_empty() {
+                tracing::info!(
+                    "Rule Hub bootstrap installed {} essential rule pack(s): {}",
+                    installed.len(),
+                    installed.join(", ")
+                );
+            } else if !errors.is_empty() {
+                tracing::info!(
+                    "Rule Hub bootstrap skipped (remote repo unreachable; sync manually or import YAML in Rule Hub): {}",
+                    errors.join("; ")
+                );
+            }
+        });
     }
 
     pub async fn sync_rule_subscription(&self, id: &str) -> Result<RuleSubscription> {

@@ -94,6 +94,15 @@ enum Commands {
     CheckConfig {
         path: PathBuf,
     },
+    /// Validate all YAML vulnerability plugins in a repository directory and verify/regenerate index.json
+    CheckPlugins {
+        /// Plugin repository directory containing *.yaml files and index.json
+        #[arg(short, long, default_value = "plugins")]
+        dir: PathBuf,
+        /// Regenerate index.json from the validated *.yaml files
+        #[arg(long, default_value_t = false)]
+        write_index: bool,
+    },
     /// Run the built-in Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio
     Mcp {
         /// Optional path to TOML config file
@@ -168,6 +177,7 @@ async fn main() -> Result<()> {
 
             let core = NanoWafCore::with_config_path(cfg.clone(), config_path);
             core.rules.spawn_hot_reload_watcher();
+            core.spawn_plugin_bootstrap();
             nanowaf::cluster::spawn_cluster_sync_loop(core.clone());
             let rs = core.rules.summary();
             info!(
@@ -273,6 +283,23 @@ async fn main() -> Result<()> {
                 path.display(),
                 cfg.routes.len(),
                 cfg.server.mode
+            );
+        }
+        Commands::CheckPlugins { dir, write_index } => {
+            let report = nanowaf::plugins::validate_and_index_plugin_dir(&dir, write_index)?;
+            println!(
+                "OK: validated {} plugins ({} rules, {} traps, {} lures, {} ua_sigs) in `{}`{}",
+                report.plugins_count,
+                report.total_rules,
+                report.total_traps,
+                report.total_lures,
+                report.total_ua_sigs,
+                dir.display(),
+                if report.index_written {
+                    " [index.json regenerated]"
+                } else {
+                    " [index.json in sync]"
+                }
             );
         }
         Commands::Mcp { config } => {

@@ -3,13 +3,14 @@ use crate::deception::{
     SinkholeConfig, TrapDef,
 };
 use crate::normalize::{truncate, ExtractionResult};
+use crate::plugins::PluginPack;
 use crate::types::{Action, Finding, Layer, RequestContext, Severity};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use anyhow::{bail, Result};
 use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -128,6 +129,12 @@ pub struct CompiledDictionaries {
 pub struct CompiledRuleBundle {
     pub version: u64,
     pub source_dir: Option<PathBuf>,
+    /// Base disk/embedded rules kept separate from installed plugins so edits never overwrite plugins
+    pub base_web_rules: Vec<DeclarativeRule>,
+    pub base_agent_sigs: Vec<AgentUaSigDef>,
+    pub base_honeypot_pack: HoneypotPackFile,
+    /// Maps rule_id / lure_id / trap_id / `ua:<pattern_lower>` -> installed plugin_id
+    pub plugin_rule_sources: HashMap<String, String>,
     pub all_web_rules: Vec<DeclarativeRule>,
     pub web_rules: Vec<CompiledWebRule>,
     pub agent_sigs: CompiledAgentSigs,
@@ -152,13 +159,14 @@ pub struct RuleBundleSummary {
 pub struct RuleStore {
     rules_dir: Option<PathBuf>,
     current: RwLock<Arc<CompiledRuleBundle>>,
+    plugin_packs: RwLock<Vec<PluginPack>>,
     last_fingerprint: RwLock<u64>,
     edit_lock: Mutex<()>,
 }
 
 impl RuleStore {
     pub fn load(rules_dir: Option<PathBuf>) -> Result<Arc<Self>> {
-        let bundle = compile_bundle(rules_dir.as_deref(), 1)?;
+        let bundle = compile_bundle(rules_dir.as_deref(), 1, &[])?;
         let fp = rules_dir
             .as_deref()
             .map(dir_mtime_fingerprint)
@@ -166,9 +174,32 @@ impl RuleStore {
         Ok(Arc::new(Self {
             rules_dir,
             current: RwLock::new(Arc::new(bundle)),
+            plugin_packs: RwLock::new(Vec::new()),
             last_fingerprint: RwLock::new(fp),
             edit_lock: Mutex::new(()),
         }))
+    }
+
+    pub fn set_plugin_packs(&self, packs: Vec<PluginPack>) -> Result<RuleBundleSummary> {
+        let _guard = self.edit_lock.lock();
+        let snap = self.snapshot();
+        let next_bundle = compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            snap.base_web_rules.clone(),
+            snap.base_agent_sigs.clone(),
+            snap.agent_sigs.ai_crawler_defs.clone(),
+            snap.base_honeypot_pack.clone(),
+            snap.dictionaries.raw.clone(),
+            &packs,
+        )?;
+        *self.plugin_packs.write() = packs;
+        *self.current.write() = Arc::new(next_bundle);
+        Ok(self.summary())
+    }
+
+    pub fn rule_plugin_sources(&self) -> HashMap<String, String> {
+        self.snapshot().plugin_rule_sources.clone()
     }
 
     pub fn rules_dir(&self) -> Option<&Path> {
@@ -226,7 +257,8 @@ impl RuleStore {
     pub fn reload(&self) -> Result<RuleBundleSummary> {
         let _guard = self.edit_lock.lock();
         let next_ver = self.snapshot().version + 1;
-        let bundle = compile_bundle(self.rules_dir.as_deref(), next_ver)?;
+        let packs = self.plugin_packs.read().clone();
+        let bundle = compile_bundle(self.rules_dir.as_deref(), next_ver, &packs)?;
         *self.current.write() = Arc::new(bundle);
         if let Some(dir) = &self.rules_dir {
             *self.last_fingerprint.write() = dir_mtime_fingerprint(dir);
@@ -247,6 +279,26 @@ impl RuleStore {
         Ok(self.summary())
     }
 
+    fn recompile_with_plugins(
+        &self,
+        snap: &CompiledRuleBundle,
+        base_web: Vec<DeclarativeRule>,
+        base_agent: Vec<AgentUaSigDef>,
+        base_hp: HoneypotPackFile,
+    ) -> Result<CompiledRuleBundle> {
+        let packs = self.plugin_packs.read().clone();
+        compile_from_raw(
+            self.rules_dir.as_deref(),
+            snap.version + 1,
+            base_web,
+            base_agent,
+            snap.agent_sigs.ai_crawler_defs.clone(),
+            base_hp,
+            snap.dictionaries.raw.clone(),
+            &packs,
+        )
+    }
+
     pub fn upsert_web_rule(
         &self,
         mut rule: DeclarativeRule,
@@ -254,23 +306,23 @@ impl RuleStore {
         validate_web_rule(&mut rule)?;
         let _guard = self.edit_lock.lock();
         let snap = self.snapshot();
-        let mut all_web = snap.all_web_rules.clone();
-        if let Some(existing) = all_web.iter_mut().find(|r| r.id == rule.id) {
+        if let Some(pid) = snap.plugin_rule_sources.get(&rule.id) {
+            bail!("规则「{}」由插件「{}」提供，请在插件仓库中管理或卸载该插件", rule.id, pid);
+        }
+        let mut base_web = snap.base_web_rules.clone();
+        if let Some(existing) = base_web.iter_mut().find(|r| r.id == rule.id) {
             *existing = rule.clone();
         } else {
-            all_web.push(rule.clone());
+            base_web.push(rule.clone());
         }
         let toml_body = toml::to_string_pretty(&WebPatchesFile {
-            rules: all_web.clone(),
+            rules: base_web.clone(),
         })?;
-        let next_bundle = compile_from_raw(
-            self.rules_dir.as_deref(),
-            snap.version + 1,
-            all_web,
-            snap.agent_sigs.defs.clone(),
-            snap.agent_sigs.ai_crawler_defs.clone(),
-            snap.honeypot_pack.clone(),
-            snap.dictionaries.raw.clone(),
+        let next_bundle = self.recompile_with_plugins(
+            &snap,
+            base_web,
+            snap.base_agent_sigs.clone(),
+            snap.base_honeypot_pack.clone(),
         )?;
         let summary =
             self.persist_and_swap(next_bundle, Some(("web_patches.toml", toml_body)))?;
@@ -280,22 +332,19 @@ impl RuleStore {
     pub fn toggle_web_rule(&self, id: &str, enabled: bool) -> Result<Option<RuleBundleSummary>> {
         let _guard = self.edit_lock.lock();
         let snap = self.snapshot();
-        let mut all_web = snap.all_web_rules.clone();
-        let Some(target) = all_web.iter_mut().find(|r| r.id == id) else {
+        let mut base_web = snap.base_web_rules.clone();
+        let Some(target) = base_web.iter_mut().find(|r| r.id == id) else {
             return Ok(None);
         };
         target.enabled = enabled;
         let toml_body = toml::to_string_pretty(&WebPatchesFile {
-            rules: all_web.clone(),
+            rules: base_web.clone(),
         })?;
-        let next_bundle = compile_from_raw(
-            self.rules_dir.as_deref(),
-            snap.version + 1,
-            all_web,
-            snap.agent_sigs.defs.clone(),
-            snap.agent_sigs.ai_crawler_defs.clone(),
-            snap.honeypot_pack.clone(),
-            snap.dictionaries.raw.clone(),
+        let next_bundle = self.recompile_with_plugins(
+            &snap,
+            base_web,
+            snap.base_agent_sigs.clone(),
+            snap.base_honeypot_pack.clone(),
         )?;
         let summary =
             self.persist_and_swap(next_bundle, Some(("web_patches.toml", toml_body)))?;
@@ -305,23 +354,23 @@ impl RuleStore {
     pub fn delete_web_rule(&self, id: &str) -> Result<(bool, RuleBundleSummary)> {
         let _guard = self.edit_lock.lock();
         let snap = self.snapshot();
-        let mut all_web = snap.all_web_rules.clone();
-        let before = all_web.len();
-        all_web.retain(|r| r.id != id);
-        if all_web.len() == before {
+        if let Some(pid) = snap.plugin_rule_sources.get(id) {
+            bail!("规则「{}」由插件「{}」提供，请前往插件仓库卸载该插件", id, pid);
+        }
+        let mut base_web = snap.base_web_rules.clone();
+        let before = base_web.len();
+        base_web.retain(|r| r.id != id);
+        if base_web.len() == before {
             return Ok((false, self.summary()));
         }
         let toml_body = toml::to_string_pretty(&WebPatchesFile {
-            rules: all_web.clone(),
+            rules: base_web.clone(),
         })?;
-        let next_bundle = compile_from_raw(
-            self.rules_dir.as_deref(),
-            snap.version + 1,
-            all_web,
-            snap.agent_sigs.defs.clone(),
-            snap.agent_sigs.ai_crawler_defs.clone(),
-            snap.honeypot_pack.clone(),
-            snap.dictionaries.raw.clone(),
+        let next_bundle = self.recompile_with_plugins(
+            &snap,
+            base_web,
+            snap.base_agent_sigs.clone(),
+            snap.base_honeypot_pack.clone(),
         )?;
         let summary =
             self.persist_and_swap(next_bundle, Some(("web_patches.toml", toml_body)))?;
@@ -344,7 +393,7 @@ impl RuleStore {
         sig.score = sig.score.min(100);
         let _guard = self.edit_lock.lock();
         let snap = self.snapshot();
-        let mut defs = snap.agent_sigs.defs.clone();
+        let mut defs = snap.base_agent_sigs.clone();
         let lookup = original_pattern
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -378,14 +427,11 @@ impl RuleStore {
             ua_signatures: defs.clone(),
             ai_crawlers: snap.agent_sigs.ai_crawler_defs.clone(),
         })?;
-        let next_bundle = compile_from_raw(
-            self.rules_dir.as_deref(),
-            snap.version + 1,
-            snap.all_web_rules.clone(),
+        let next_bundle = self.recompile_with_plugins(
+            &snap,
+            snap.base_web_rules.clone(),
             defs,
-            snap.agent_sigs.ai_crawler_defs.clone(),
-            snap.honeypot_pack.clone(),
-            snap.dictionaries.raw.clone(),
+            snap.base_honeypot_pack.clone(),
         )?;
         let summary =
             self.persist_and_swap(next_bundle, Some(("agent_signatures.toml", toml_body)))?;
@@ -396,7 +442,13 @@ impl RuleStore {
         let pat = pattern.trim();
         let _guard = self.edit_lock.lock();
         let snap = self.snapshot();
-        let mut defs = snap.agent_sigs.defs.clone();
+        if let Some(pid) = snap
+            .plugin_rule_sources
+            .get(&format!("ua:{}", pat.to_ascii_lowercase()))
+        {
+            bail!("特征「{}」由插件「{}」提供，请前往插件仓库卸载该插件", pat, pid);
+        }
+        let mut defs = snap.base_agent_sigs.clone();
         let before = defs.len();
         defs.retain(|d| !d.pattern.eq_ignore_ascii_case(pat));
         if defs.len() == before {
@@ -406,14 +458,11 @@ impl RuleStore {
             ua_signatures: defs.clone(),
             ai_crawlers: snap.agent_sigs.ai_crawler_defs.clone(),
         })?;
-        let next_bundle = compile_from_raw(
-            self.rules_dir.as_deref(),
-            snap.version + 1,
-            snap.all_web_rules.clone(),
+        let next_bundle = self.recompile_with_plugins(
+            &snap,
+            snap.base_web_rules.clone(),
             defs,
-            snap.agent_sigs.ai_crawler_defs.clone(),
-            snap.honeypot_pack.clone(),
-            snap.dictionaries.raw.clone(),
+            snap.base_honeypot_pack.clone(),
         )?;
         let summary =
             self.persist_and_swap(next_bundle, Some(("agent_signatures.toml", toml_body)))?;
@@ -424,21 +473,21 @@ impl RuleStore {
         validate_lure(&mut lure)?;
         let _guard = self.edit_lock.lock();
         let snap = self.snapshot();
-        let mut hp = snap.honeypot_pack.clone();
+        if let Some(pid) = snap.plugin_rule_sources.get(&lure.id) {
+            bail!("诱饵「{}」由插件「{}」提供，请前往插件仓库管理该插件", lure.id, pid);
+        }
+        let mut hp = snap.base_honeypot_pack.clone();
         if let Some(existing) = hp.lures.iter_mut().find(|l| l.id == lure.id) {
             *existing = lure.clone();
         } else {
             hp.lures.push(lure.clone());
         }
         let toml_body = toml::to_string_pretty(&hp)?;
-        let next_bundle = compile_from_raw(
-            self.rules_dir.as_deref(),
-            snap.version + 1,
-            snap.all_web_rules.clone(),
-            snap.agent_sigs.defs.clone(),
-            snap.agent_sigs.ai_crawler_defs.clone(),
+        let next_bundle = self.recompile_with_plugins(
+            &snap,
+            snap.base_web_rules.clone(),
+            snap.base_agent_sigs.clone(),
             hp,
-            snap.dictionaries.raw.clone(),
         )?;
         let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
         Ok((lure, summary))
@@ -447,20 +496,17 @@ impl RuleStore {
     pub fn toggle_lure(&self, id: &str, enabled: bool) -> Result<Option<RuleBundleSummary>> {
         let _guard = self.edit_lock.lock();
         let snap = self.snapshot();
-        let mut hp = snap.honeypot_pack.clone();
+        let mut hp = snap.base_honeypot_pack.clone();
         let Some(target) = hp.lures.iter_mut().find(|l| l.id == id) else {
             return Ok(None);
         };
         target.enabled = enabled;
         let toml_body = toml::to_string_pretty(&hp)?;
-        let next_bundle = compile_from_raw(
-            self.rules_dir.as_deref(),
-            snap.version + 1,
-            snap.all_web_rules.clone(),
-            snap.agent_sigs.defs.clone(),
-            snap.agent_sigs.ai_crawler_defs.clone(),
+        let next_bundle = self.recompile_with_plugins(
+            &snap,
+            snap.base_web_rules.clone(),
+            snap.base_agent_sigs.clone(),
             hp,
-            snap.dictionaries.raw.clone(),
         )?;
         let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
         Ok(Some(summary))
@@ -469,21 +515,21 @@ impl RuleStore {
     pub fn delete_lure(&self, id: &str) -> Result<(bool, RuleBundleSummary)> {
         let _guard = self.edit_lock.lock();
         let snap = self.snapshot();
-        let mut hp = snap.honeypot_pack.clone();
+        if let Some(pid) = snap.plugin_rule_sources.get(id) {
+            bail!("诱饵「{}」由插件「{}」提供，请前往插件仓库卸载该插件", id, pid);
+        }
+        let mut hp = snap.base_honeypot_pack.clone();
         let before = hp.lures.len();
         hp.lures.retain(|l| l.id != id);
         if hp.lures.len() == before {
             return Ok((false, self.summary()));
         }
         let toml_body = toml::to_string_pretty(&hp)?;
-        let next_bundle = compile_from_raw(
-            self.rules_dir.as_deref(),
-            snap.version + 1,
-            snap.all_web_rules.clone(),
-            snap.agent_sigs.defs.clone(),
-            snap.agent_sigs.ai_crawler_defs.clone(),
+        let next_bundle = self.recompile_with_plugins(
+            &snap,
+            snap.base_web_rules.clone(),
+            snap.base_agent_sigs.clone(),
             hp,
-            snap.dictionaries.raw.clone(),
         )?;
         let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
         Ok((true, summary))
@@ -493,21 +539,21 @@ impl RuleStore {
         validate_trap(&mut trap)?;
         let _guard = self.edit_lock.lock();
         let snap = self.snapshot();
-        let mut hp = snap.honeypot_pack.clone();
+        if let Some(pid) = snap.plugin_rule_sources.get(&trap.id) {
+            bail!("蜜罐陷阱「{}」由插件「{}」提供，请前往插件仓库管理该插件", trap.id, pid);
+        }
+        let mut hp = snap.base_honeypot_pack.clone();
         if let Some(existing) = hp.traps.iter_mut().find(|t| t.id == trap.id) {
             *existing = trap.clone();
         } else {
             hp.traps.push(trap.clone());
         }
         let toml_body = toml::to_string_pretty(&hp)?;
-        let next_bundle = compile_from_raw(
-            self.rules_dir.as_deref(),
-            snap.version + 1,
-            snap.all_web_rules.clone(),
-            snap.agent_sigs.defs.clone(),
-            snap.agent_sigs.ai_crawler_defs.clone(),
+        let next_bundle = self.recompile_with_plugins(
+            &snap,
+            snap.base_web_rules.clone(),
+            snap.base_agent_sigs.clone(),
             hp,
-            snap.dictionaries.raw.clone(),
         )?;
         let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
         Ok((trap, summary))
@@ -516,20 +562,17 @@ impl RuleStore {
     pub fn toggle_trap(&self, id: &str, enabled: bool) -> Result<Option<RuleBundleSummary>> {
         let _guard = self.edit_lock.lock();
         let snap = self.snapshot();
-        let mut hp = snap.honeypot_pack.clone();
+        let mut hp = snap.base_honeypot_pack.clone();
         let Some(target) = hp.traps.iter_mut().find(|t| t.id == id) else {
             return Ok(None);
         };
         target.enabled = enabled;
         let toml_body = toml::to_string_pretty(&hp)?;
-        let next_bundle = compile_from_raw(
-            self.rules_dir.as_deref(),
-            snap.version + 1,
-            snap.all_web_rules.clone(),
-            snap.agent_sigs.defs.clone(),
-            snap.agent_sigs.ai_crawler_defs.clone(),
+        let next_bundle = self.recompile_with_plugins(
+            &snap,
+            snap.base_web_rules.clone(),
+            snap.base_agent_sigs.clone(),
             hp,
-            snap.dictionaries.raw.clone(),
         )?;
         let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
         Ok(Some(summary))
@@ -538,21 +581,21 @@ impl RuleStore {
     pub fn delete_trap(&self, id: &str) -> Result<(bool, RuleBundleSummary)> {
         let _guard = self.edit_lock.lock();
         let snap = self.snapshot();
-        let mut hp = snap.honeypot_pack.clone();
+        if let Some(pid) = snap.plugin_rule_sources.get(id) {
+            bail!("蜜罐陷阱「{}」由插件「{}」提供，请前往插件仓库卸载该插件", id, pid);
+        }
+        let mut hp = snap.base_honeypot_pack.clone();
         let before = hp.traps.len();
         hp.traps.retain(|t| t.id != id);
         if hp.traps.len() == before {
             return Ok((false, self.summary()));
         }
         let toml_body = toml::to_string_pretty(&hp)?;
-        let next_bundle = compile_from_raw(
-            self.rules_dir.as_deref(),
-            snap.version + 1,
-            snap.all_web_rules.clone(),
-            snap.agent_sigs.defs.clone(),
-            snap.agent_sigs.ai_crawler_defs.clone(),
+        let next_bundle = self.recompile_with_plugins(
+            &snap,
+            snap.base_web_rules.clone(),
+            snap.base_agent_sigs.clone(),
             hp,
-            snap.dictionaries.raw.clone(),
         )?;
         let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
         Ok((true, summary))
@@ -592,17 +635,14 @@ impl RuleStore {
 
         let _guard = self.edit_lock.lock();
         let snap = self.snapshot();
-        let mut hp = snap.honeypot_pack.clone();
+        let mut hp = snap.base_honeypot_pack.clone();
         hp.fingerprint = fp.clone();
         let toml_body = toml::to_string_pretty(&hp)?;
-        let next_bundle = compile_from_raw(
-            self.rules_dir.as_deref(),
-            snap.version + 1,
-            snap.all_web_rules.clone(),
-            snap.agent_sigs.defs.clone(),
-            snap.agent_sigs.ai_crawler_defs.clone(),
+        let next_bundle = self.recompile_with_plugins(
+            &snap,
+            snap.base_web_rules.clone(),
+            snap.base_agent_sigs.clone(),
             hp,
-            snap.dictionaries.raw.clone(),
         )?;
         let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
         Ok((fp, summary))
@@ -629,17 +669,14 @@ impl RuleStore {
 
         let _guard = self.edit_lock.lock();
         let snap = self.snapshot();
-        let mut hp = snap.honeypot_pack.clone();
+        let mut hp = snap.base_honeypot_pack.clone();
         hp.sinkhole = sh.clone();
         let toml_body = toml::to_string_pretty(&hp)?;
-        let next_bundle = compile_from_raw(
-            self.rules_dir.as_deref(),
-            snap.version + 1,
-            snap.all_web_rules.clone(),
-            snap.agent_sigs.defs.clone(),
-            snap.agent_sigs.ai_crawler_defs.clone(),
+        let next_bundle = self.recompile_with_plugins(
+            &snap,
+            snap.base_web_rules.clone(),
+            snap.base_agent_sigs.clone(),
             hp,
-            snap.dictionaries.raw.clone(),
         )?;
         let summary = self.persist_and_swap(next_bundle, Some(("honeypots.toml", toml_body)))?;
         Ok((sh, summary))
@@ -730,7 +767,7 @@ fn write_toml_atomic(dir: &Path, filename: &str, content: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_web_rule(rule: &mut DeclarativeRule) -> Result<()> {
+pub(crate) fn validate_web_rule(rule: &mut DeclarativeRule) -> Result<()> {
     rule.id = rule.id.trim().to_string();
     rule.name = rule.name.trim().to_string();
     rule.category = rule.category.trim().to_string();
@@ -794,7 +831,7 @@ fn validate_web_rule(rule: &mut DeclarativeRule) -> Result<()> {
     Ok(())
 }
 
-fn validate_lure(lure: &mut LureDef) -> Result<()> {
+pub(crate) fn validate_lure(lure: &mut LureDef) -> Result<()> {
     lure.id = lure.id.trim().to_string();
     lure.trigger = lure.trigger.trim().to_string();
     lure.place = lure.place.trim().to_ascii_lowercase();
@@ -834,7 +871,7 @@ fn clean_opt(opt: &mut Option<String>) {
     }
 }
 
-fn validate_trap(trap: &mut TrapDef) -> Result<()> {
+pub(crate) fn validate_trap(trap: &mut TrapDef) -> Result<()> {
     trap.id = trap.id.trim().to_string();
     trap.name = trap.name.trim().to_string();
     trap.action = trap.action.trim().to_ascii_lowercase();
@@ -890,7 +927,11 @@ fn validate_trap(trap: &mut TrapDef) -> Result<()> {
     Ok(())
 }
 
-fn compile_bundle(dir: Option<&Path>, version: u64) -> Result<CompiledRuleBundle> {
+fn compile_bundle(
+    dir: Option<&Path>,
+    version: u64,
+    plugin_packs: &[PluginPack],
+) -> Result<CompiledRuleBundle> {
     let mut raw_web_rules = Vec::new();
     let mut seen_web_ids = HashSet::new();
     let main_web = load_or_default(dir, "web_patches.toml", DEFAULT_WEB_PATCHES_TOML);
@@ -987,18 +1028,66 @@ fn compile_bundle(dir: Option<&Path>, version: u64) -> Result<CompiledRuleBundle
         agent_file.ai_crawlers,
         hp_pack,
         dict_parsed,
+        plugin_packs,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_from_raw(
     dir: Option<&Path>,
     version: u64,
-    all_web_rules: Vec<DeclarativeRule>,
-    agent_defs: Vec<AgentUaSigDef>,
+    base_web_rules: Vec<DeclarativeRule>,
+    base_agent_sigs: Vec<AgentUaSigDef>,
     ai_crawler_defs: Vec<AgentUaSigDef>,
-    honeypot_pack: HoneypotPackFile,
+    base_honeypot_pack: HoneypotPackFile,
     dict_parsed: SemanticDictionaries,
+    plugin_packs: &[PluginPack],
 ) -> Result<CompiledRuleBundle> {
+    let mut plugin_rule_sources: HashMap<String, String> = HashMap::new();
+
+    let mut all_web_rules = base_web_rules.clone();
+    let mut seen_web_ids: HashSet<String> = all_web_rules.iter().map(|r| r.id.clone()).collect();
+
+    let mut agent_defs = base_agent_sigs.clone();
+    let mut honeypot_pack = base_honeypot_pack.clone();
+    let mut seen_lure_ids: HashSet<String> =
+        honeypot_pack.lures.iter().map(|l| l.id.clone()).collect();
+    let mut seen_trap_ids: HashSet<String> =
+        honeypot_pack.traps.iter().map(|t| t.id.clone()).collect();
+
+    for pack in plugin_packs {
+        for r in &pack.rules {
+            if seen_web_ids.insert(r.id.clone()) {
+                all_web_rules.push(r.clone());
+                plugin_rule_sources.insert(r.id.clone(), pack.id.clone());
+            }
+        }
+        for sig in &pack.ua_signatures {
+            if !agent_defs
+                .iter()
+                .any(|d| d.pattern.eq_ignore_ascii_case(&sig.pattern))
+            {
+                agent_defs.push(sig.clone());
+                plugin_rule_sources.insert(
+                    format!("ua:{}", sig.pattern.to_ascii_lowercase()),
+                    pack.id.clone(),
+                );
+            }
+        }
+        for lure in &pack.lures {
+            if seen_lure_ids.insert(lure.id.clone()) {
+                honeypot_pack.lures.push(lure.clone());
+                plugin_rule_sources.insert(lure.id.clone(), pack.id.clone());
+            }
+        }
+        for trap in &pack.traps {
+            if seen_trap_ids.insert(trap.id.clone()) {
+                honeypot_pack.traps.push(trap.clone());
+                plugin_rule_sources.insert(trap.id.clone(), pack.id.clone());
+            }
+        }
+    }
+
     let mut web_rules = Vec::with_capacity(all_web_rules.len());
     for rule in &all_web_rules {
         if !rule.enabled {
@@ -1075,6 +1164,10 @@ fn compile_from_raw(
     Ok(CompiledRuleBundle {
         version,
         source_dir: dir.map(|d| d.to_path_buf()),
+        base_web_rules,
+        base_agent_sigs,
+        base_honeypot_pack,
+        plugin_rule_sources,
         all_web_rules,
         web_rules,
         agent_sigs,

@@ -1354,6 +1354,45 @@ impl Default for RuleSubscription {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginRegistryConfig {
+    pub id: String,
+    pub name: String,
+    /// Remote repository `index.json` URL (e.g. GitHub raw or internal HTTP server)
+    pub index_url: String,
+    pub enabled: bool,
+    pub last_sync_at: Option<String>,
+    pub last_error: Option<String>,
+    pub plugin_count: usize,
+}
+
+impl Default for PluginRegistryConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            index_url: String::new(),
+            enabled: true,
+            last_sync_at: None,
+            last_error: None,
+            plugin_count: 0,
+        }
+    }
+}
+
+pub fn default_plugin_registries() -> Vec<PluginRegistryConfig> {
+    vec![PluginRegistryConfig {
+        id: "official-github".to_string(),
+        name: "NanoWAF 官方插件市场 (GitHub)".to_string(),
+        index_url: crate::plugins::OFFICIAL_GITHUB_INDEX_URL.to_string(),
+        enabled: true,
+        last_sync_at: None,
+        last_error: None,
+        plugin_count: 9,
+    }]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub server: ServerConfig,
@@ -1413,6 +1452,8 @@ pub struct AppConfig {
     pub cc_rules: Vec<CcRule>,
     #[serde(default)]
     pub api_tokens: Vec<ApiTokenConfig>,
+    #[serde(default = "default_plugin_registries")]
+    pub plugin_registries: Vec<PluginRegistryConfig>,
 }
 
 impl Default for AppConfig {
@@ -1447,6 +1488,7 @@ impl Default for AppConfig {
             ja4_blacklist: default_ja4_blacklist(),
             cc_rules: Vec::new(),
             api_tokens: Vec::new(),
+            plugin_registries: default_plugin_registries(),
         }
     }
 }

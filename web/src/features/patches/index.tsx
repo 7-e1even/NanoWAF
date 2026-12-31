@@ -1,264 +1,521 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useSearch } from '@tanstack/react-router'
 import {
-  FileCode2,
-  Pencil,
-  Plus,
+  ArrowUpCircle,
+  CheckCircle2,
+  CloudDownload,
+  ExternalLink,
+  GitPullRequest,
+  Globe,
+  ListChecks,
+  Loader2,
+  Package,
   RefreshCw,
   Search,
+  ShieldCheck,
+  Sparkles,
   Trash2,
+  Upload,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import type { DeclarativeRule } from '@/types/api'
+import type {
+  DeclarativeRule,
+  LureDef,
+  PluginCatalogView,
+  PluginDetailResponse,
+  PluginRegistryConfig,
+  RuleBundleSummary,
+  TrapDef,
+} from '@/types/api'
 import { api } from '@/lib/api'
-import { tr, useI18n } from '@/lib/i18n'
+import { useI18n } from '@/lib/i18n'
 import { useWafStore } from '@/stores/waf-store'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Switch } from '@/components/ui/switch'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Main } from '@/components/layout/main'
 import { PageHeader } from '@/components/layout/page-header'
 import { WafHeader } from '@/components/layout/waf-header'
-import { ActionBadge, SeverityBadge } from '@/components/waf-badges'
-import { WebRuleDialog } from '@/features/deception/bundle-dialogs'
+import {
+  ImportPluginDialog,
+  PluginDetailDialog,
+  PluginRegistriesDialog,
+} from './plugin-dialogs'
 
-const CATEGORY_LABELS: Record<string, [string, string]> = {
-  rce: ['RCE', '远程命令执行'],
-  expression_injection: ['Expression Injection', '表达式注入'],
-  deserialization: ['Deserialization', '反序列化'],
-  webshell: ['Webshell', '木马上传'],
-  ssrf: ['SSRF', '内网探测'],
-  path_traversal: ['Path Traversal', '路径穿越'],
-  sqli: ['SQLi', 'SQL 注入'],
-  xss: ['XSS', '跨站脚本'],
-  virtual_patch: ['Virtual Patch', '漏洞补丁'],
-  info_leak: ['Info Leak', '信息泄露'],
-}
-
-const TARGET_LABELS: Record<string, [string, string]> = {
-  uri: ['Full URI', '完整URL'],
-  path: ['Path', '路径'],
-  query: ['Query', '查询参数'],
-  headers: ['All Headers', '全部请求头'],
-  header: ['Header', '请求头'],
-  cookie: ['Cookie', 'Cookie'],
-  body: ['Body', '请求体'],
-  fields: ['Form Fields', '参数值'],
-  method: ['Method', '请求方法'],
-  filename: ['Filename', '上传文件名'],
-}
-
-const MATCH_LABELS: Record<string, [string, string]> = {
-  contains: ['contains', '包含'],
-  exact: ['equals', '等于'],
-  prefix: ['starts with', '开头为'],
-  regex: ['regex', '正则'],
+const PACK_CATEGORY_LABELS: Record<string, [string, string]> = {
+  protection: ['Protection Rules', '漏洞防护'],
+  honeypot: ['Honeypot Traps', '蜜罐陷阱'],
+  ai_defense: ['AI & Scanner Defense', 'AI 反制'],
+  java_framework: ['Java & Frameworks', 'Java 与框架'],
+  enterprise_oa: ['Enterprise OA & Portals', '政企 OA 与门户'],
+  cloud_middleware: ['Cloud Middleware', '云原生中间件'],
+  php_cms: ['PHP & CMS', 'PHP 与 CMS'],
+  honeypot_deception: ['Honeypot & Deception', '蜜罐与反制'],
+  custom_patch: ['Custom Plugin', '自定义插件'],
 }
 
 export function PatchesPage() {
   const { t, isZh } = useI18n()
-  const labelOf = (map: Record<string, [string, string]>, key: string) =>
-    map[key] ? (isZh ? map[key][1] : map[key][0]) : key
+  const searchParams = useSearch({ from: '/_authenticated/patches/' })
   const setRuleBundle = useWafStore((s) => s.setRuleBundle)
-  const [rules, setRules] = useState<DeclarativeRule[]>([])
+
+  const [plugins, setPlugins] = useState<PluginCatalogView[]>([])
+  const [registries, setRegistries] = useState<PluginRegistryConfig[]>([])
   const [writableDir, setWritableDir] = useState<string | null>(null)
-  const [search, setSearch] = useState('')
-  const [categoryFilter, setCategoryFilter] = useState<string>('all')
+  const [pluginsRepoUrl, setPluginsRepoUrl] = useState<string>(
+    'https://github.com/7-e1even/NanoWAF-Plugins/tree/main/packs'
+  )
+  const [submitPrUrl, setSubmitPrUrl] = useState<string>(
+    'https://github.com/7-e1even/NanoWAF-Plugins#如何贡献插件pr'
+  )
   const [loading, setLoading] = useState(true)
-  const [reloading, setReloading] = useState(false)
+  const [syncingAll, setSyncingAll] = useState(false)
+  const [installingRec, setInstallingRec] = useState(false)
+  const [search, setSearch] = useState('')
+  const [categoryFilter, setCategoryFilter] = useState<string>(
+    searchParams.category || 'all'
+  )
+  const [onlyInstalled, setOnlyInstalled] = useState(false)
+  const [busyId, setBusyId] = useState<string | null>(null)
 
-  const [dialogOpen, setDialogOpen] = useState(false)
-  const [editingRule, setEditingRule] = useState<DeclarativeRule | null>(null)
-  const [deleteTarget, setDeleteTarget] = useState<DeclarativeRule | null>(null)
-  const [deleting, setDeleting] = useState(false)
+  useEffect(() => {
+    if (searchParams.category) {
+      setCategoryFilter(searchParams.category)
+    }
+  }, [searchParams.category])
 
-  const loadRules = useCallback(async () => {
+  const [detailOpen, setDetailOpen] = useState(false)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [detailData, setDetailData] = useState<PluginDetailResponse | null>(null)
+  const [importOpen, setImportOpen] = useState(false)
+  const [editInitialYaml, setEditInitialYaml] = useState<string | undefined>(
+    undefined
+  )
+  const [registryOpen, setRegistryOpen] = useState(false)
+  const [uninstallTarget, setUninstallTarget] =
+    useState<PluginCatalogView | null>(null)
+  const [uninstalling, setUninstalling] = useState(false)
+
+  const labelOfCategory = (cat: string) =>
+    PACK_CATEGORY_LABELS[cat]
+      ? isZh
+        ? PACK_CATEGORY_LABELS[cat][1]
+        : PACK_CATEGORY_LABELS[cat][0]
+      : cat
+
+  const loadCatalog = useCallback(async () => {
     setLoading(true)
     try {
-      const data = await api.getRuleBundle()
-      setRules(data.web_rules || [])
-      setWritableDir(data.writable_dir ?? null)
-      if (data.summary) setRuleBundle(data.summary)
+      const [res, bundle] = await Promise.all([
+        api.listPlugins(),
+        api.getRuleBundle().catch(() => null),
+      ])
+      setPlugins(res.plugins || [])
+      setRegistries(res.registries || [])
+      setWritableDir(res.writable_dir ?? null)
+      if (res.plugins_repo_url) setPluginsRepoUrl(res.plugins_repo_url)
+      if (res.submit_pr_url) setSubmitPrUrl(res.submit_pr_url)
+      if (bundle?.summary) setRuleBundle(bundle.summary)
     } catch (err) {
       toast.error(
         err instanceof Error
           ? err.message
-          : tr('Failed to load virtual patches', '加载漏洞补丁失败')
+          : t('Failed to load Rule Hub', '加载规则仓库失败')
       )
     } finally {
       setLoading(false)
     }
-  }, [setRuleBundle])
+  }, [t, setRuleBundle])
 
   useEffect(() => {
-    loadRules()
-  }, [loadRules])
+    loadCatalog()
+  }, [loadCatalog])
 
-  const handleReload = async () => {
-    setReloading(true)
+  const openDetail = useCallback(
+    async (id: string) => {
+      setDetailOpen(true)
+      setDetailLoading(true)
+      setDetailData(null)
+      try {
+        setDetailData(await api.getPluginDetail(id))
+      } catch (err) {
+        toast.error(
+          err instanceof Error
+            ? err.message
+            : t('Failed to load rule pack details', '加载规则包详情失败')
+        )
+        setDetailOpen(false)
+      } finally {
+        setDetailLoading(false)
+      }
+    },
+    [t]
+  )
+
+  const handleTogglePackRule = async (
+    rule: DeclarativeRule,
+    nextEnabled: boolean
+  ) => {
     try {
-      const res = await api.reloadRules()
+      const res = await api.toggleBundleWebRule(rule.id, nextEnabled)
       if (res.summary) setRuleBundle(res.summary)
-      await loadRules()
-      toast.success(t('Virtual patches hot-reloaded', '漏洞补丁已热重载'))
+      setDetailData((prev) =>
+        prev
+          ? {
+              ...prev,
+              pack: {
+                ...prev.pack,
+                rules: prev.pack.rules.map((r) =>
+                  r.id === rule.id ? { ...r, enabled: nextEnabled } : r
+                ),
+              },
+            }
+          : null
+      )
+      toast.success(
+        t(
+          `Rule "${rule.id}" ${nextEnabled ? 'enabled' : 'disabled'}`,
+          `规则「${rule.id}」已${nextEnabled ? '启用' : '停用'}`
+        )
+      )
+      await loadCatalog()
     } catch (err) {
       toast.error(
-        err instanceof Error
-          ? err.message
-          : t('Failed to reload patches', '重载失败')
+        err instanceof Error ? err.message : t('Failed to toggle rule', '切换规则失败')
       )
-    } finally {
-      setReloading(false)
     }
   }
 
-  const handleSave = async (rule: DeclarativeRule, isEdit: boolean) => {
-    const res = await api.saveBundleWebRule(rule, isEdit)
-    if (res.summary) setRuleBundle(res.summary)
-    toast.success(
-      isEdit
-        ? t(`Virtual patch "${rule.id}" updated`, `漏洞补丁「${rule.id}」已更新`)
-        : t(`Virtual patch "${rule.id}" created`, `已新建漏洞补丁「${rule.id}」`)
-    )
-    await loadRules()
+  const handleTogglePackTrap = async (trap: TrapDef, nextEnabled: boolean) => {
+    try {
+      const res = await api.toggleBundleTrap(trap.id, nextEnabled)
+      if (res.summary) setRuleBundle(res.summary)
+      setDetailData((prev) =>
+        prev
+          ? {
+              ...prev,
+              pack: {
+                ...prev.pack,
+                traps: prev.pack.traps.map((item) =>
+                  item.id === trap.id ? { ...item, enabled: nextEnabled } : item
+                ),
+              },
+            }
+          : null
+      )
+      toast.success(
+        t(
+          `Trap "${trap.id}" ${nextEnabled ? 'enabled' : 'disabled'}`,
+          `蜜罐「${trap.id}」已${nextEnabled ? '启用' : '停用'}`
+        )
+      )
+      await loadCatalog()
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : t('Failed to toggle trap', '切换蜜罐失败')
+      )
+    }
   }
 
-  const handleToggle = async (rule: DeclarativeRule) => {
-    const next = !rule.enabled
-    setRules((prev) =>
-      prev.map((r) => (r.id === rule.id ? { ...r, enabled: next } : r))
-    )
+  const handleTogglePackLure = async (lure: LureDef, nextEnabled: boolean) => {
     try {
-      const res = await api.toggleBundleWebRule(rule.id, next)
+      const res = await api.toggleBundleLure(lure.id, nextEnabled)
+      if (res.summary) setRuleBundle(res.summary)
+      setDetailData((prev) =>
+        prev
+          ? {
+              ...prev,
+              pack: {
+                ...prev.pack,
+                lures: prev.pack.lures.map((item) =>
+                  item.id === lure.id ? { ...item, enabled: nextEnabled } : item
+                ),
+              },
+            }
+          : null
+      )
+      toast.success(
+        t(
+          `Lure "${lure.id}" ${nextEnabled ? 'enabled' : 'disabled'}`,
+          `诱饵「${lure.id}」已${nextEnabled ? '启用' : '停用'}`
+        )
+      )
+      await loadCatalog()
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : t('Failed to toggle lure', '切换诱饵失败')
+      )
+    }
+  }
+
+  const handleInstall = async (plugin: PluginCatalogView) => {
+    setBusyId(plugin.id)
+    try {
+      const res = await api.installPlugin(plugin.id)
       if (res.summary) setRuleBundle(res.summary)
       toast.success(
         t(
-          `Virtual patch "${rule.id}" ${next ? 'enabled' : 'disabled'}`,
-          `漏洞补丁「${rule.id}」已${next ? '启用' : '停用'}`
+          `Installed "${plugin.name}" — rules are live immediately`,
+          `已安装规则包「${plugin.name}」，立即热生效`
         )
       )
-      await loadRules()
+      await loadCatalog()
     } catch (err) {
-      await loadRules()
       toast.error(
         err instanceof Error
           ? err.message
-          : t('Failed to toggle patch', '切换失败')
+          : t('Failed to install rule pack', '安装规则包失败')
       )
+    } finally {
+      setBusyId(null)
     }
   }
 
-  const handleConfirmDelete = async () => {
-    if (!deleteTarget) return
-    setDeleting(true)
+  const handleInstallRecommended = async () => {
+    setInstallingRec(true)
     try {
-      const res = await api.deleteBundleWebRule(deleteTarget.id)
+      const res = await api.installRecommendedPlugins()
       if (res.summary) setRuleBundle(res.summary)
-      toast.success(
-        t(
-          `Virtual patch "${deleteTarget.id}" deleted`,
-          `已删除漏洞补丁「${deleteTarget.id}」`
+      if (res.installed.length > 0) {
+        toast.success(
+          t(
+            `Installed ${res.installed.length} essential rule pack(s)`,
+            `已一键安装 ${res.installed.length} 个推荐必装规则包并热生效`
+          )
         )
-      )
-      setDeleteTarget(null)
-      await loadRules()
+      } else {
+        toast.info(
+          t('All recommended rule packs are already installed', '所有推荐必装规则包均已安装')
+        )
+      }
+      await loadCatalog()
     } catch (err) {
       toast.error(
         err instanceof Error
           ? err.message
-          : t('Failed to delete patch', '删除失败')
+          : t('Failed to install recommended packs', '拉取推荐规则包失败')
+      )
+      await loadCatalog()
+    } finally {
+      setInstallingRec(false)
+    }
+  }
+
+  const handleConfirmUninstall = async () => {
+    if (!uninstallTarget) return
+    setUninstalling(true)
+    try {
+      const res = await api.uninstallPlugin(uninstallTarget.id)
+      if (res.summary) setRuleBundle(res.summary)
+      toast.success(
+        t(
+          `Uninstalled "${uninstallTarget.name}"`,
+          `已卸载规则包「${uninstallTarget.name}」，关联规则已移除`
+        )
+      )
+      setUninstallTarget(null)
+      await loadCatalog()
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : t('Failed to uninstall pack', '卸载规则包失败')
       )
     } finally {
-      setDeleting(false)
+      setUninstalling(false)
     }
+  }
+
+  const handleSyncAllRegistries = async () => {
+    const enabledRegs = registries.filter((r) => r.enabled)
+    if (enabledRegs.length === 0) {
+      setRegistryOpen(true)
+      toast.info(t('Add a GitHub/HTTP registry first', '请先添加至少一个规则仓库源'))
+      return
+    }
+    setSyncingAll(true)
+    let okCount = 0
+    let totalPlugins = 0
+    const errors: string[] = []
+    try {
+      for (const reg of enabledRegs) {
+        try {
+          const res = await api.syncPluginRegistry(reg.id)
+          okCount += 1
+          totalPlugins += res.plugin_count
+        } catch (err) {
+          errors.push(
+            `${reg.name}: ${err instanceof Error ? err.message : 'sync failed'}`
+          )
+        }
+      }
+      await loadCatalog()
+      if (okCount > 0 && errors.length === 0) {
+        toast.success(
+          t(
+            `Synced ${totalPlugins} rule packs from GitHub`,
+            `已同步最新规则仓库索引，共发现 ${totalPlugins} 个规则包`
+          )
+        )
+      } else if (okCount > 0) {
+        toast.warning(
+          t(
+            `Partially synced (${okCount}/${enabledRegs.length}): ${errors.join('; ')}`,
+            `部分仓库同步成功（${okCount}/${enabledRegs.length}），失败项：${errors.join('；')}`
+          )
+        )
+      } else {
+        toast.error(
+          t(
+            `Sync failed: ${errors.join('; ')}`,
+            `同步 GitHub 仓库失败（请确认已推送 plugins/index.json 到远端，或点击「导入 / 新建 YAML」本地导入）：${errors.join('；')}`
+          )
+        )
+      }
+    } finally {
+      setSyncingAll(false)
+    }
+  }
+
+  const handleImported = async (summary?: RuleBundleSummary) => {
+    if (summary) setRuleBundle(summary)
+    await loadCatalog()
   }
 
   const categories = useMemo(() => {
     const counts = new Map<string, number>()
-    for (const r of rules) {
-      counts.set(r.category, (counts.get(r.category) ?? 0) + 1)
+    for (const p of plugins) {
+      counts.set(p.category, (counts.get(p.category) ?? 0) + 1)
     }
-    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1])
-  }, [rules])
+    return Array.from(counts.entries())
+  }, [plugins])
+
+  const installedPacks = useMemo(
+    () => plugins.filter((p) => p.installed),
+    [plugins]
+  )
+  const activeRulesCount = useMemo(
+    () =>
+      installedPacks.reduce((acc, p) => acc + (p.enabled_rules_count ?? p.rules_count), 0),
+    [installedPacks]
+  )
+  const activeTrapsCount = useMemo(
+    () => installedPacks.reduce((acc, p) => acc + p.traps_count, 0),
+    [installedPacks]
+  )
+  const uninstalledRecommendedCount = useMemo(
+    () => plugins.filter((p) => p.recommended && !p.installed).length,
+    [plugins]
+  )
 
   const q = search.trim().toLowerCase()
-  const filtered = rules.filter((r) => {
-    if (categoryFilter !== 'all' && r.category !== categoryFilter) return false
-    if (!q) return true
-    return (
-      r.id.toLowerCase().includes(q) ||
-      r.name.toLowerCase().includes(q) ||
-      r.category.toLowerCase().includes(q) ||
-      r.conditions.some((c) => c.pattern.toLowerCase().includes(q))
-    )
-  })
-  const activeCount = rules.filter((r) => r.enabled).length
+  const filtered = useMemo(
+    () =>
+      plugins.filter((p) => {
+        if (onlyInstalled && !p.installed) return false
+        if (categoryFilter !== 'all' && p.category !== categoryFilter) return false
+        if (!q) return true
+        return (
+          p.id.toLowerCase().includes(q) ||
+          p.name.toLowerCase().includes(q) ||
+          p.vendor.toLowerCase().includes(q) ||
+          p.description.toLowerCase().includes(q) ||
+          p.cves.some((c) => c.toLowerCase().includes(q)) ||
+          p.tags.some((tg) => tg.toLowerCase().includes(q))
+        )
+      }),
+    [plugins, onlyInstalled, categoryFilter, q]
+  )
 
   return (
     <>
-      <WafHeader />
+      <WafHeader breadcrumbs={[{ label: t('Plugin Market', '插件市场') }]} />
 
-      <Main className='space-y-6'>
+      <Main className='space-y-5'>
         <PageHeader
-          title={t('Virtual Patches', '漏洞补丁')}
+          title={t('Plugin Market', '插件市场')}
           badge={
             <Badge
               variant='secondary'
               className='rounded-full px-2.5 py-0.5 text-xs font-normal tabular-nums'
             >
               {t(
-                `${activeCount} / ${rules.length} active`,
-                `已启用 ${activeCount} / ${rules.length}`
+                `${installedPacks.length} installed · ${activeRulesCount} rules · ${activeTrapsCount} traps`,
+                `已装 ${installedPacks.length} 个插件 · ${activeRulesCount} 条防护规则 · ${activeTrapsCount} 个蜜罐`
               )}
             </Badge>
           }
-          description={`${t(
-            'Deploy gateway-level virtual patches for critical CVEs (Log4j2, Fastjson, Spring4Shell) with instant Hot Reload on save',
-            '针对 Log4j2、Fastjson、Spring4Shell 等高危 CVE 在网关层快速下发虚拟补丁，保存即热生效'
-          )}${
-            writableDir ? t(' and disk persistence', '并同步写回磁盘') : ''
-          }`}
+          description={t(
+            'Open-source ecosystem for vulnerability rules, honeypot traps, decoy lures, and AI scanner signatures — zero hardcoded bloat in NanoWAF core.',
+            'NanoWAF 开放插件生态：统一管理组件防护规则、蜜罐陷阱、语义诱饵与 AI 反制扩展，内核不再内置臃肿规则，首次启动自动拉取推荐必装插件。'
+          )}
           actions={
             <>
+              {(plugins.length === 0 || uninstalledRecommendedCount > 0) && (
+                <Button
+                  variant='outline'
+                  size='sm'
+                  className='h-9 bg-card text-xs'
+                  onClick={handleInstallRecommended}
+                  disabled={installingRec}
+                >
+                  {installingRec ? (
+                    <Loader2 className='size-3.5 animate-spin' />
+                  ) : (
+                    <Sparkles className='size-3.5 text-amber-500' />
+                  )}
+                  {installingRec
+                    ? t('Installing...', '安装中...')
+                    : t('Install Essential Packs', '一键安装推荐必装包')}
+                </Button>
+              )}
               <Button
                 variant='outline'
                 size='sm'
                 className='h-9 bg-card text-xs'
-                onClick={handleReload}
-                disabled={reloading}
+                onClick={handleSyncAllRegistries}
+                disabled={syncingAll}
               >
                 <RefreshCw
-                  className={`size-3.5 ${reloading ? 'animate-spin' : ''}`}
+                  className={`size-3.5 ${syncingAll ? 'animate-spin' : ''}`}
                 />
-                {t('Hot Reload', '热重载')}
+                {syncingAll
+                  ? t('Syncing...', '同步中...')
+                  : t('Sync GitHub', '从 GitHub 同步')}
+              </Button>
+              <Button
+                variant='outline'
+                size='sm'
+                className='h-9 bg-card text-xs'
+                onClick={() => setRegistryOpen(true)}
+              >
+                <Globe className='size-3.5' />
+                {t('Registries', '仓库源')}
+                {registries.length > 0 && (
+                  <span className='rounded bg-muted px-1.5 font-mono text-[10px]'>
+                    {registries.length}
+                  </span>
+                )}
               </Button>
               <Button
                 size='sm'
                 className='h-9 px-3.5 text-xs'
                 onClick={() => {
-                  setEditingRule(null)
-                  setDialogOpen(true)
+                  setEditInitialYaml(undefined)
+                  setImportOpen(true)
                 }}
               >
-                <Plus className='size-4' />
-                {t('New Virtual Patch', '新建漏洞补丁')}
+                <Upload className='size-3.5' />
+                {t('Import / New YAML', '导入 / 新建 YAML')}
               </Button>
             </>
           }
         />
 
-        <div className='overflow-hidden rounded-xl border border-border/70 bg-card shadow-2xs'>
-          {/* Integrated Filter & Search Bar */}
-          <div className='flex flex-col justify-between gap-3 border-b border-border/60 bg-muted/20 px-5 py-3.5 lg:flex-row lg:items-center'>
+        {/* Filter & Repo Bar */}
+        <div className='rounded-xl border border-border/70 bg-card shadow-2xs'>
+          <div className='flex flex-col justify-between gap-3 px-5 py-3.5 lg:flex-row lg:items-center'>
             <div className='flex flex-wrap items-center gap-1.5'>
               <button
                 type='button'
@@ -266,10 +523,10 @@ export function PatchesPage() {
                 className={`h-7 rounded-md border px-2.5 text-xs transition-colors ${
                   categoryFilter === 'all'
                     ? 'border-foreground/30 bg-background font-medium text-foreground shadow-2xs'
-                    : 'border-transparent text-muted-foreground hover:bg-background/70 hover:text-foreground'
+                    : 'border-transparent text-muted-foreground hover:bg-muted/50 hover:text-foreground'
                 }`}
               >
-                {t('All', '全部')} ({rules.length})
+                {t('All', '全部')} ({plugins.length})
               </button>
               {categories.map(([cat, count]) => (
                 <button
@@ -279,12 +536,26 @@ export function PatchesPage() {
                   className={`h-7 rounded-md border px-2.5 text-xs transition-colors ${
                     categoryFilter === cat
                       ? 'border-foreground/30 bg-background font-medium text-foreground shadow-2xs'
-                      : 'border-transparent text-muted-foreground hover:bg-background/70 hover:text-foreground'
+                      : 'border-transparent text-muted-foreground hover:bg-muted/50 hover:text-foreground'
                   }`}
                 >
-                  {labelOf(CATEGORY_LABELS, cat)} ({count})
+                  {labelOfCategory(cat)} ({count})
                 </button>
               ))}
+              <button
+                type='button'
+                onClick={() => setOnlyInstalled((v) => !v)}
+                className={`ms-1 h-7 rounded-md border px-2.5 text-xs transition-colors ${
+                  onlyInstalled
+                    ? 'border-emerald-500/40 bg-emerald-500/10 font-medium text-emerald-700 dark:text-emerald-300'
+                    : 'border-border/70 text-muted-foreground hover:bg-muted/50 hover:text-foreground'
+                }`}
+              >
+                {t(
+                  `Installed (${installedPacks.length})`,
+                  `仅看已安装 (${installedPacks.length})`
+                )}
+              </button>
             </div>
 
             <div className='relative w-full shrink-0 lg:w-64'>
@@ -293,183 +564,332 @@ export function PatchesPage() {
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder={t(
-                  'Search CVE, name, or pattern...',
-                  '搜索 CVE、名称或特征...'
+                  'Search CVE, vendor, or rule pack...',
+                  '搜索 CVE、厂商或规则包...'
                 )}
                 className='h-8 bg-background ps-8 text-xs'
               />
             </div>
           </div>
 
-          <Table>
-            <TableHeader>
-              <TableRow className='bg-muted/30 hover:bg-muted/30'>
-                <TableHead className='w-16 ps-5'>
-                  {t('Enabled', '启用')}
-                </TableHead>
-                <TableHead>{t('Patch & Category', '漏洞补丁与分类')}</TableHead>
-                <TableHead className='w-20'>{t('Severity', '级别')}</TableHead>
-                <TableHead className='w-28'>
-                  {t('Action / Score', '动作 / 评分')}
-                </TableHead>
-                <TableHead>{t('Match Criteria', '匹配特征')}</TableHead>
-                <TableHead className='w-24 pe-5 text-right'>
-                  {t('Actions', '操作')}
-                </TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {loading && rules.length === 0 ? (
-                <TableRow>
-                  <TableCell
-                    colSpan={6}
-                    className='h-36 text-center text-sm text-muted-foreground'
-                  >
-                    {t('Loading virtual patches...', '正在加载漏洞补丁规则...')}
-                  </TableCell>
-                </TableRow>
-              ) : filtered.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={6} className='py-14 text-center'>
-                    <div className='flex flex-col items-center gap-2 text-muted-foreground'>
-                      <FileCode2 className='size-6 opacity-50' />
-                      <p className='text-sm'>
-                        {t('No matching virtual patches', '暂无匹配的漏洞补丁规则')}
-                      </p>
-                      {(search || categoryFilter !== 'all') && (
+          <div className='flex flex-wrap items-center justify-between gap-2 border-t border-border/60 bg-muted/20 px-5 py-2 text-xs text-muted-foreground'>
+            <div className='flex flex-wrap items-center gap-2'>
+              <span>
+                {t(
+                  'Standalone GitHub plugin repository (auto jsDelivr CDN fallback):',
+                  '独立开源插件仓库（自动支持 GitHub Raw + jsDelivr CDN 兜底）：'
+                )}
+              </span>
+              <a
+                href={pluginsRepoUrl}
+                target='_blank'
+                rel='noreferrer'
+                className='inline-flex items-center gap-1 font-medium text-foreground underline-offset-4 hover:underline'
+              >
+                7-e1even/NanoWAF-Plugins
+                <ExternalLink className='size-3' />
+              </a>
+            </div>
+            <div className='flex items-center gap-3'>
+              <a
+                href={submitPrUrl}
+                target='_blank'
+                rel='noreferrer'
+                className='inline-flex items-center gap-1 font-medium text-primary underline-offset-4 hover:underline'
+              >
+                <GitPullRequest className='size-3.5' />
+                {t('Contribute Plugin PR', '去 GitHub 提交插件 PR')}
+              </a>
+              {writableDir && (
+                <span className='hidden font-mono text-[11px] opacity-80 xl:inline'>
+                  {t('Dir:', '落盘目录:')} {writableDir}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Rule Pack Cards Grid */}
+        {loading && plugins.length === 0 ? (
+          <div className='flex h-52 items-center justify-center rounded-xl border border-border/70 bg-card text-sm text-muted-foreground'>
+            <Loader2 className='me-2 size-4 animate-spin' />
+            {t('Loading Rule Hub...', '正在加载规则仓库...')}
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className='flex flex-col items-center justify-center gap-3 rounded-xl border border-border/70 bg-card px-6 py-16 text-center'>
+            <Package className='size-8 text-muted-foreground/50' />
+            <div className='space-y-1'>
+              <p className='text-sm font-medium'>
+                {plugins.length === 0
+                  ? t('No rule packs synced or installed yet', '尚未同步远程仓库或安装任何规则包')
+                  : t('No matching rule packs found', '没有找到符合条件的规则包')}
+              </p>
+              <p className='max-w-md text-xs text-muted-foreground'>
+                {plugins.length === 0
+                  ? t(
+                      'Sync the open-source GitHub repository to install recommended essential packs, or import a custom YAML rule pack directly.',
+                      'NanoWAF 不再内置硬编码规则。你可以一键从 GitHub 同步并安装推荐必装规则包，或直接导入自定义 YAML 文件。'
+                    )
+                  : t('Try clearing your search or category filters.', '可尝试清空关键词或分类筛选条件。')}
+              </p>
+            </div>
+            {plugins.length === 0 ? (
+              <div className='mt-1 flex flex-wrap items-center justify-center gap-2'>
+                <Button
+                  size='sm'
+                  className='h-8 text-xs'
+                  onClick={handleInstallRecommended}
+                  disabled={installingRec}
+                >
+                  {installingRec ? (
+                    <Loader2 className='size-3.5 animate-spin' />
+                  ) : (
+                    <Sparkles className='size-3.5' />
+                  )}
+                  {t('Sync & Install Essential Packs', '同步并安装推荐必装包')}
+                </Button>
+                <Button
+                  variant='outline'
+                  size='sm'
+                  className='h-8 text-xs'
+                  onClick={() => {
+                    setEditInitialYaml(undefined)
+                    setImportOpen(true)
+                  }}
+                >
+                  <Upload className='size-3.5' />
+                  {t('Import / New YAML', '导入 / 新建 YAML')}
+                </Button>
+              </div>
+            ) : (
+              <Button
+                variant='outline'
+                size='sm'
+                onClick={() => {
+                  setSearch('')
+                  setCategoryFilter('all')
+                  setOnlyInstalled(false)
+                }}
+              >
+                {t('Clear Filters', '清空筛选')}
+              </Button>
+            )}
+          </div>
+        ) : (
+          <div className='grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3'>
+            {filtered.map((p) => {
+              const isBusy = busyId === p.id
+              return (
+                <div
+                  key={p.id}
+                  className={`flex flex-col justify-between rounded-xl border bg-card p-5 shadow-2xs transition-colors ${
+                    p.installed
+                      ? 'border-emerald-500/40 ring-1 ring-emerald-500/15'
+                      : 'border-border/70 hover:border-border'
+                  }`}
+                >
+                  <div className='space-y-3'>
+                    <div className='flex items-start justify-between gap-2'>
+                      <div className='min-w-0'>
+                        <div className='flex flex-wrap items-center gap-1.5'>
+                          <h3 className='truncate text-sm font-semibold'>
+                            {p.name}
+                          </h3>
+                          <span className='font-mono text-[11px] text-muted-foreground'>
+                            v{p.version}
+                          </span>
+                        </div>
+                        <div className='mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground'>
+                          <span className='font-mono'>{p.id}</span>
+                          <span>·</span>
+                          <span>{p.source_registry}</span>
+                        </div>
+                      </div>
+                      <div className='flex shrink-0 items-center gap-1'>
+                        {p.recommended && (
+                          <Badge
+                            variant='outline'
+                            className='border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-800 dark:text-amber-300'
+                          >
+                            {t('Essential', '推荐')}
+                          </Badge>
+                        )}
+                        {p.installed ? (
+                          <Badge className='gap-1 border-emerald-500/30 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300'>
+                            <CheckCircle2 className='size-3' />
+                            {t('Installed', '已安装')}
+                          </Badge>
+                        ) : (
+                          <Badge variant='outline' className='text-muted-foreground'>
+                            {labelOfCategory(p.category)}
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+
+                    <p className='line-clamp-3 text-xs leading-relaxed text-muted-foreground'>
+                      {p.description || t('No description provided', '暂无说明')}
+                    </p>
+
+                    {(p.cves.length > 0 || p.tags.length > 0) && (
+                      <div className='flex flex-wrap gap-1'>
+                        {p.cves.slice(0, 3).map((cve) => (
+                          <span
+                            key={cve}
+                            className='rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-800 dark:text-amber-300'
+                          >
+                            {cve}
+                          </span>
+                        ))}
+                        {p.tags.slice(0, 4).map((tag) => (
+                          <span
+                            key={tag}
+                            className='rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 text-[10px] text-muted-foreground'
+                          >
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className='flex flex-wrap items-center gap-2 pt-1 text-[11px] text-muted-foreground'>
+                      {p.rules_count > 0 && (
+                        <span className='inline-flex items-center gap-1 rounded-md bg-primary/8 px-2 py-0.5 font-medium text-primary'>
+                          <ShieldCheck className='size-3' />
+                          {p.installed && p.enabled_rules_count < p.rules_count
+                            ? t(
+                                `${p.enabled_rules_count}/${p.rules_count} rules active`,
+                                `已启用 ${p.enabled_rules_count}/${p.rules_count} 条规则`
+                              )
+                            : t(`${p.rules_count} rules`, `${p.rules_count} 条防护规则`)}
+                        </span>
+                      )}
+                      {p.traps_count > 0 && (
+                        <span className='inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5'>
+                          {t(`${p.traps_count} traps`, `${p.traps_count} 个蜜罐陷阱`)}
+                        </span>
+                      )}
+                      {p.lures_count > 0 && (
+                        <span className='inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5'>
+                          {t(`${p.lures_count} lures`, `${p.lures_count} 条诱饵`)}
+                        </span>
+                      )}
+                      {p.ua_sigs_count > 0 && (
+                        <span className='inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5'>
+                          {t(
+                            `${p.ua_sigs_count} UA sigs`,
+                            `${p.ua_sigs_count} 条扫描器特征`
+                          )}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className='mt-4 flex items-center justify-between gap-2 border-t border-border/50 pt-3'>
+                    <Button
+                      variant='ghost'
+                      size='sm'
+                      className='h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground'
+                      onClick={() => openDetail(p.id)}
+                    >
+                      <ListChecks className='size-3.5' />
+                      {p.installed
+                        ? t('Manage Rules', '规则明细 / YAML')
+                        : t('Inspect Rules', '查看规则 / YAML')}
+                    </Button>
+
+                    {p.installed ? (
+                      <div className='flex items-center gap-1.5'>
+                        {p.has_update && (
+                          <Button
+                            size='sm'
+                            className='h-8 text-xs'
+                            onClick={() => handleInstall(p)}
+                            disabled={isBusy}
+                          >
+                            {isBusy ? (
+                              <Loader2 className='size-3.5 animate-spin' />
+                            ) : (
+                              <ArrowUpCircle className='size-3.5' />
+                            )}
+                            {t(`Update v${p.version}`, `更新 v${p.version}`)}
+                          </Button>
+                        )}
                         <Button
                           variant='outline'
                           size='sm'
-                          onClick={() => {
-                            setSearch('')
-                            setCategoryFilter('all')
-                          }}
-                        >
-                          {t('Clear Filters', '清空筛选')}
-                        </Button>
-                      )}
-                    </div>
-                  </TableCell>
-                </TableRow>
-              ) : (
-                filtered.map((r) => (
-                  <TableRow
-                    key={r.id}
-                    className={!r.enabled ? 'opacity-60' : undefined}
-                  >
-                    <TableCell className='ps-5'>
-                      <Switch
-                        checked={r.enabled}
-                        onCheckedChange={() => handleToggle(r)}
-                        aria-label={t(`Toggle ${r.id}`, `切换 ${r.id}`)}
-                      />
-                    </TableCell>
-                    <TableCell className='max-w-[280px] whitespace-normal'>
-                      <div className='text-sm font-medium leading-snug'>
-                        {r.name}
-                      </div>
-                      <div className='mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground'>
-                        <span className='font-mono text-[11px] font-medium text-foreground/80'>
-                          {r.id}
-                        </span>
-                        <span>·</span>
-                        <span>{labelOf(CATEGORY_LABELS, r.category)}</span>
-                        <span>·</span>
-                        <span>
-                          {r.match_logic === 'any'
-                            ? t('Match Any', '任一匹配')
-                            : t('Match All', '全部匹配')}
-                        </span>
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <SeverityBadge severity={r.severity} />
-                    </TableCell>
-                    <TableCell className='whitespace-nowrap'>
-                      <div className='flex items-center gap-1.5'>
-                        <ActionBadge action={r.action} />
-                        <span className='font-mono text-xs text-muted-foreground tabular-nums'>
-                          +{r.score}
-                        </span>
-                      </div>
-                    </TableCell>
-                    <TableCell className='max-w-[340px] whitespace-normal'>
-                      <div className='flex flex-wrap gap-1'>
-                        {r.conditions.map((c, i) => {
-                          const targetText =
-                            labelOf(TARGET_LABELS, c.target) +
-                            (c.header_name ? `[${c.header_name}]` : '')
-                          const opText = labelOf(MATCH_LABELS, c.match_type)
-                          const label = `${c.negate ? t('NOT ', '不') : ''}${targetText} ${opText} ${c.pattern}`
-                          return (
-                            <span
-                              key={i}
-                              className='inline-block max-w-[280px] truncate rounded border bg-muted/40 px-1.5 py-0.5 text-xs'
-                              title={label}
-                            >
-                              <span className='text-muted-foreground'>
-                                {c.negate ? t('NOT ', '非 ') : ''}
-                                {targetText} {opText}{' '}
-                              </span>
-                              <span className='font-mono'>{c.pattern}</span>
-                            </span>
-                          )
-                        })}
-                      </div>
-                    </TableCell>
-                    <TableCell className='pe-5 text-right whitespace-nowrap'>
-                      <div className='inline-flex items-center gap-1'>
-                        <Button
-                          variant='ghost'
-                          size='icon'
-                          className='size-8'
-                          title={t('Edit patch', '编辑补丁')}
-                          onClick={() => {
-                            setEditingRule(r)
-                            setDialogOpen(true)
-                          }}
-                        >
-                          <Pencil className='size-3.5' />
-                        </Button>
-                        <Button
-                          variant='ghost'
-                          size='icon'
-                          className='size-8 text-muted-foreground hover:text-destructive'
-                          title={t('Delete patch', '删除补丁')}
-                          onClick={() => setDeleteTarget(r)}
+                          className='h-8 border-destructive/30 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive'
+                          onClick={() => setUninstallTarget(p)}
+                          disabled={isBusy}
                         >
                           <Trash2 className='size-3.5' />
+                          {t('Uninstall', '卸载')}
                         </Button>
                       </div>
-                    </TableCell>
-                  </TableRow>
-                ))
-              )}
-            </TableBody>
-          </Table>
-        </div>
+                    ) : (
+                      <Button
+                        size='sm'
+                        className='h-8 text-xs'
+                        onClick={() => handleInstall(p)}
+                        disabled={isBusy}
+                      >
+                        {isBusy ? (
+                          <Loader2 className='size-3.5 animate-spin' />
+                        ) : (
+                          <CloudDownload className='size-3.5' />
+                        )}
+                        {isBusy ? t('Installing...', '安装中...') : t('Install', '一键安装')}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
 
-        <WebRuleDialog
-          open={dialogOpen}
-          onOpenChange={setDialogOpen}
-          initialRule={editingRule}
-          onSave={handleSave}
+        <PluginDetailDialog
+          open={detailOpen}
+          onOpenChange={setDetailOpen}
+          loading={detailLoading}
+          detail={detailData}
+          onToggleRule={handleTogglePackRule}
+          onToggleTrap={handleTogglePackTrap}
+          onToggleLure={handleTogglePackLure}
+          onEditYaml={(yaml) => {
+            setEditInitialYaml(yaml)
+            setImportOpen(true)
+          }}
+        />
+
+        <ImportPluginDialog
+          open={importOpen}
+          onOpenChange={setImportOpen}
+          initialYaml={editInitialYaml}
+          onImported={handleImported}
+        />
+
+        <PluginRegistriesDialog
+          open={registryOpen}
+          onOpenChange={setRegistryOpen}
+          registries={registries}
+          onChanged={loadCatalog}
         />
 
         <ConfirmDialog
-          open={Boolean(deleteTarget)}
-          onOpenChange={(o) => !o && setDeleteTarget(null)}
-          title={t('Delete Virtual Patch', '确认删除漏洞补丁')}
+          open={Boolean(uninstallTarget)}
+          onOpenChange={(o) => !o && setUninstallTarget(null)}
+          title={t('Uninstall Rule Pack', '确认卸载规则包')}
           desc={t(
-            `Permanently delete virtual patch "${deleteTarget?.id ?? ''} (${deleteTarget?.name ?? ''})"?`,
-            `确定永久删除漏洞补丁「${deleteTarget?.id ?? ''} (${deleteTarget?.name ?? ''})」吗？`
+            `Uninstall "${uninstallTarget?.name ?? ''}" (${uninstallTarget?.id ?? ''})? All rules and traps from this pack will stop immediately.`,
+            `确定卸载规则包「${uninstallTarget?.name ?? ''}」(${uninstallTarget?.id ?? ''}) 吗？该规则包内的防护规则将立即停用移除。`
           )}
           confirmText={
-            deleting ? t('Deleting...', '删除中...') : t('Delete', '确认删除')
+            uninstalling ? t('Uninstalling...', '卸载中...') : t('Uninstall', '确认卸载')
           }
           destructive
-          isLoading={deleting}
-          handleConfirm={handleConfirmDelete}
+          isLoading={uninstalling}
+          handleConfirm={handleConfirmUninstall}
         />
       </Main>
     </>

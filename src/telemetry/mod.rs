@@ -517,7 +517,10 @@ impl TelemetryStore {
             store.enqueue_minute_metric(delta);
 
             for f in &event.findings {
-                if f.rule_id.starts_with("CUSTOM-") || f.rule_id.starts_with("VP-") {
+                if f.rule_id.starts_with("CUSTOM-")
+                    || f.rule_id.starts_with("VP-")
+                    || f.rule_id.starts_with("PLG-")
+                {
                     store.enqueue_rule_hit(&f.rule_id);
                 }
             }
