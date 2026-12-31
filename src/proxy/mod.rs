@@ -15,7 +15,7 @@ use crate::config::{
     SiteType,
 };
 use crate::deception::{
-    is_server_signature_etag, perturb_favicon_bytes, render_template,
+    is_server_signature_etag, perturb_favicon_bytes, render_template, request_template_vars,
     sanitize_default_error_page_html, CompiledDeceptionPack, DeceptionResponse,
 };
 use crate::normalize::{ip_matches_any_cidr, resolve_client_ip};
@@ -1667,12 +1667,22 @@ async fn handle_request_inner(
 
     match decision.action {
         Action::Deceive | Action::Tarpit => {
+            let is_stealth_synth = decision
+                .deception_response
+                .as_ref()
+                .map(|r| r.trap_id.starts_with("STEALTH-"))
+                .unwrap_or(false);
             if decision.tarpit_ms > 0
                 && let Some(_guard) = core
                     .agent
                     .try_acquire_tarpit(cfg.l2_agent.max_concurrent_tarpits)
             {
-                tokio::time::sleep(Duration::from_millis(decision.tarpit_ms)).await;
+                let sleep_ms = compute_jittered_tarpit_ms(
+                    decision.tarpit_ms,
+                    is_stealth_synth,
+                    &ctx.request_id,
+                );
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
             }
             if let Some(ref dresp) = decision.deception_response {
                 core.notify_alert(AlertMessage {
@@ -1685,16 +1695,25 @@ async fn handle_request_inner(
                     reason: decision.reason.clone(),
                     details: format!("Client triggered deception trap {} (action: {})", dresp.trap_id, dresp.trap_action),
                 });
-                core.telemetry.record_http_status(&route.name, dresp.status);
-                let is_stealth_synth = dresp.trap_id.starts_with("STEALTH-");
-                return Ok(build_deception_http_response(
+                // High-fidelity traps that explicitly declare stack-appropriate response headers
+                // should never be contaminated with multi-stack Chaos headers for non-scanner clients
+                // (AI agents / browsers / curl), even when global Stealth Mode is not toggled on.
+                let suppress_chaos_for_non_scanner = is_stealth_synth
+                    || (!dresp.headers.is_empty() && !decision.is_classic_scanner);
+                let is_head = ctx.method.eq_ignore_ascii_case("HEAD");
+                let resp = build_deception_http_response(
                     dresp,
                     &bundle.deception,
                     token_str,
-                    !is_stealth_synth && allow_chaos_for_client,
-                    !is_stealth_synth && include_chaos_cookies,
+                    !suppress_chaos_for_non_scanner && allow_chaos_for_client,
+                    include_chaos_cookies,
                     &decision.clear_cookies,
-                ));
+                    is_head,
+                    ctx.header("if-none-match"),
+                );
+                core.telemetry
+                    .record_http_status(&route.name, resp.status().as_u16());
+                return Ok(resp);
             }
             let status =
                 StatusCode::from_u16(decision.status_code).unwrap_or(StatusCode::TOO_MANY_REQUESTS);
@@ -2437,8 +2456,8 @@ async fn forward_to_upstream(
         && dec.fingerprint.enabled
         && dec.fingerprint.chaos_html_on_scanner_4xx
     {
-        let empty_vars = HashMap::new();
-        let html = render_template(&dec.fingerprint.chaos_html_snippet, &empty_vars, token_str);
+        let req_vars = request_template_vars(ctx);
+        let html = render_template(&dec.fingerprint.chaos_html_snippet, &req_vars, token_str);
         let bytes = Bytes::from(html.into_bytes());
         let mut b = Response::builder()
             .status(StatusCode::NOT_FOUND)
@@ -3667,7 +3686,7 @@ fn append_matching_lure_headers(
     is_public_cached: bool,
     token: &str,
 ) -> http::response::Builder {
-    let empty_vars = HashMap::new();
+    let req_vars = request_template_vars(ctx);
     for lure in &dec.lures {
         if lure.place != "header" {
             continue;
@@ -3677,7 +3696,7 @@ fn append_matching_lure_headers(
             continue;
         }
         if let Some(ref hn_str) = lure.header_name {
-            let rendered = render_template(&lure.content, &empty_vars, token);
+            let rendered = render_template(&lure.content, &req_vars, token);
             if let (Ok(hn), Ok(hv)) = (
                 HeaderName::from_bytes(hn_str.as_bytes()),
                 HeaderValue::from_str(&rendered),
@@ -3700,7 +3719,7 @@ fn apply_body_lures(
     token: &str,
     suppress_robots_lure: bool,
 ) -> Option<Vec<u8>> {
-    let empty_vars = HashMap::new();
+    let req_vars = request_template_vars(ctx);
     let mut additions = String::new();
     for lure in &dec.lures {
         if !lure_trigger_matches(&lure.trigger, ctx, status, is_scanner_or_suspect, false) {
@@ -3708,19 +3727,19 @@ fn apply_body_lures(
         }
         match lure.place.as_str() {
             "html_comment" if is_html => {
-                let c = render_template(&lure.content, &empty_vars, token);
+                let c = render_template(&lure.content, &req_vars, token);
                 additions.push_str("\n<!-- ");
                 additions.push_str(&c);
                 additions.push_str(" -->");
             }
             "html_script" if is_html => {
-                let c = render_template(&lure.content, &empty_vars, token);
+                let c = render_template(&lure.content, &req_vars, token);
                 additions.push_str("\n<script>");
                 additions.push_str(&c);
                 additions.push_str("</script>");
             }
             "robots" if !suppress_robots_lure && ctx.path.eq_ignore_ascii_case("/robots.txt") => {
-                let c = render_template(&lure.content, &empty_vars, token);
+                let c = render_template(&lure.content, &req_vars, token);
                 additions.push('\n');
                 additions.push_str(&c);
             }
@@ -3753,17 +3772,84 @@ fn scrub_stealth_html(html: &str, edge_prefix: &str) -> String {
         .replace("NanoWAF", "Gateway")
 }
 
+fn compute_jittered_tarpit_ms(base_ms: u64, already_jittered: bool, seed: &str) -> u64 {
+    if base_ms == 0 || already_jittered {
+        return base_ms;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let h = xxhash_rust::xxh3::xxh3_64(format!("{seed}:{nanos}:{base_ms}").as_bytes());
+    // Randomize within [78%..126%] of base_ms to eliminate flat constant-delay timing cliffs
+    // while keeping E2E lower-bound expectations intact.
+    let pct = 78 + (h % 49);
+    ((base_ms.saturating_mul(pct)) / 100).max(1)
+}
+
+fn etag_matches_if_none_match(etag: &str, if_none_match: &str) -> bool {
+    fn norm(s: &str) -> &str {
+        let t = s.trim();
+        let t = t.strip_prefix("W/").or_else(|| t.strip_prefix("w/")).unwrap_or(t);
+        t.trim().trim_matches('"')
+    }
+    let target = norm(etag);
+    if target.is_empty() {
+        return false;
+    }
+    if_none_match.split(',').any(|cand| {
+        let c = cand.trim();
+        c == "*" || norm(c) == target
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_deception_http_response(
     dresp: &DeceptionResponse,
     dec: &CompiledDeceptionPack,
     token: &str,
     include_chaos: bool,
-    include_chaos_cookies: bool,
+    allow_set_cookies: bool,
     clear_cookies: &[String],
+    is_head: bool,
+    if_none_match: Option<&str>,
 ) -> Response<RespBody> {
     let status = StatusCode::from_u16(dresp.status).unwrap_or(StatusCode::OK);
-    let bytes = Bytes::from(dresp.body.clone());
     let is_stealth_synth = dresp.trap_id.starts_with("STEALTH-");
+
+    // RFC 9110 §15.4.5: return authentic `304 Not Modified` when client validates a static trap's ETag.
+    if !is_stealth_synth && status == StatusCode::OK {
+        if let Some(inm) = if_none_match {
+            if let Some((_, etag_val)) = dresp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("etag"))
+            {
+                if etag_matches_if_none_match(etag_val, inm) {
+                    let mut b = Response::builder().status(StatusCode::NOT_MODIFIED);
+                    for (k, v) in &dresp.headers {
+                        if matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "etag" | "last-modified" | "cache-control" | "vary" | "expires"
+                        ) {
+                            if let (Ok(hn), Ok(hv)) = (
+                                HeaderName::from_bytes(k.as_bytes()),
+                                HeaderValue::from_str(v),
+                            ) {
+                                b = b.header(hn, hv);
+                            }
+                        }
+                    }
+                    if !clear_cookies.is_empty() {
+                        b = append_clear_cookies(b, clear_cookies);
+                    }
+                    return b.body(full_body(Bytes::new())).unwrap();
+                }
+            }
+        }
+    }
+
+    let bytes = Bytes::from(dresp.body.clone());
     let mut builder = Response::builder()
         .status(status)
         .header("content-type", &dresp.content_type)
@@ -3772,13 +3858,16 @@ fn build_deception_http_response(
         .headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
-    if !is_stealth_synth && !has_dresp_cache_control {
+    let has_static_validator = dresp.headers.iter().any(|(k, _)| {
+        k.eq_ignore_ascii_case("last-modified") || k.eq_ignore_ascii_case("accept-ranges")
+    });
+    if !is_stealth_synth && !has_dresp_cache_control && !has_static_validator {
         builder = builder.header("cache-control", "no-store");
     }
 
     let mut has_server = false;
     for (k, v) in &dresp.headers {
-        if !include_chaos_cookies && k.eq_ignore_ascii_case("set-cookie") {
+        if !allow_set_cookies && k.eq_ignore_ascii_case("set-cookie") {
             continue;
         }
         if k.eq_ignore_ascii_case("server") {
@@ -3793,12 +3882,13 @@ fn build_deception_http_response(
     }
     // Avoid duplicating chaos headers if build_sinkhole_response already embedded them
     if include_chaos && !has_server && dec.fingerprint.enabled && dec.fingerprint.chaos_mode {
-        builder = append_chaos_headers(builder, dec, token, include_chaos_cookies);
+        builder = append_chaos_headers(builder, dec, token, allow_set_cookies);
     }
     if !clear_cookies.is_empty() {
         builder = append_clear_cookies(builder, clear_cookies);
     }
-    builder.body(full_body(bytes)).unwrap()
+    let body = if is_head { Bytes::new() } else { bytes };
+    builder.body(full_body(body)).unwrap()
 }
 
 fn full_body(bytes: Bytes) -> RespBody {

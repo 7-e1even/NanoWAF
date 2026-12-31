@@ -4693,3 +4693,193 @@ async fn test_e2e_unified_fingerprint_hiding_headers_shell_lures_404_and_favicon
         "Apache static-file ETag must be stripped: {hdrs_rob:?}"
     );
 }
+
+#[tokio::test]
+async fn test_e2e_high_fidelity_trap_head_etag_304_cookies_and_no_chaos_leak() {
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = Router::new().route("/health", get(|| async { "ok" }));
+        let _ = axum::serve(up_listener, app).await;
+    });
+
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+
+    let mut cfg = AppConfig::default();
+    cfg.server.rules_dir = None;
+    cfg.server.proxy_listen = proxy_addr.clone();
+    cfg.server.mode = GuardMode::Deceive;
+    cfg.server.trusted_proxies = vec!["127.0.0.1/32".into()];
+    // Intentionally keep global Stealth Mode OFF to verify high-fidelity trap realism works out of the box!
+    cfg.stealth.enabled = false;
+    cfg.routes = vec![RouteConfig {
+        id: "site-realistic".into(),
+        name: "realistic-demo".into(),
+        path_prefix: "/".into(),
+        upstream: format!("http://{upstream_addr}"),
+        upstreams: vec![format!("http://{upstream_addr}")],
+        ..Default::default()
+    }];
+
+    let core = NanoWafCore::new(cfg);
+    let pack_yaml = r#"id: test-realistic-traps
+name: Realistic Simulation Test Pack
+version: "1.1.0"
+category: honeypot
+traps:
+  - id: TRAP-TEST-DOTENV
+    name: Application Environment File
+    method: GET
+    path: /.env
+    status: 200
+    content_type: text/plain; charset=utf-8
+    tarpit_ms: 25
+    action: log_only
+    headers:
+      - name: Last-Modified
+        value: '{{recent_http(dotenv)}}'
+      - name: ETag
+        value: '"{{stable_hex(etag_dotenv, 32)}}"'
+      - name: Accept-Ranges
+        value: bytes
+    body: |
+      APP_NAME={{host_slug}}-api
+      APP_URL=https://{{host}}
+      DB_PASSWORD={{stable_alnum(db_pass, 24)}}
+      MAIL_HOST=smtp.{{host_domain}}
+  - id: TRAP-TEST-COMPOSE
+    name: Compose Config
+    method: GET
+    path: /docker-compose.yml
+    status: 200
+    content_type: text/yaml; charset=utf-8
+    tarpit_ms: 25
+    action: log_only
+    headers:
+      - name: Last-Modified
+        value: '{{recent_http(docker_compose)}}'
+      - name: ETag
+        value: '"{{stable_hex(etag_compose, 32)}}"'
+      - name: Accept-Ranges
+        value: bytes
+    body: |
+      POSTGRES_PASSWORD={{stable_alnum(db_pass, 24)}}
+  - id: TRAP-TEST-WP
+    name: WordPress Login Portal
+    method: GET
+    path: /wp-login.php
+    status: 200
+    content_type: text/html; charset=utf-8
+    tarpit_ms: 25
+    action: log_only
+    headers:
+      - name: X-Powered-By
+        value: PHP/8.2.18
+      - name: Cache-Control
+        value: no-cache, must-revalidate, max-age=0
+      - name: Set-Cookie
+        value: wordpress_test_cookie=WP%20Cookie%20check; path=/
+    body: '<!DOCTYPE html><html><head><title>Log In &lsaquo; {{host}}</title></head><body>ok</body></html>'
+"#;
+    let pack: nanowaf::plugins::PluginPack = serde_yaml_ng::from_str(pack_yaml).unwrap();
+    core.rules.set_plugin_packs(vec![pack]).unwrap();
+
+    let p_core = core.clone();
+    tokio::spawn(async move {
+        let _ = run_proxy_server(p_core).await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let ai_hdrs = [
+        ("host", "shop.acme-cloud.io"),
+        ("x-forwarded-for", "198.51.100.81"),
+        ("user-agent", "curl/8.7.1"),
+    ];
+
+    // 1. HEAD /.env matches GET trap, returns 200, empty body, exact Content-Length, static validators, zero Chaos headers!
+    let (st_head, hdrs_head, body_head) =
+        send_http_full(&proxy_addr, "HEAD", "/.env", &ai_hdrs, "").await;
+    assert_eq!(st_head, 200);
+    assert!(body_head.is_empty(), "HEAD response must have empty body");
+    assert!(!hdrs_head.iter().any(|(k, _)| k == "x-jenkins" || k == "x-drupal-cache" || k == "cache-control"));
+    let head_cl: usize = hdrs_head
+        .iter()
+        .find(|(k, _)| k == "content-length")
+        .map(|(_, v)| v.parse().unwrap())
+        .expect("HEAD must include Content-Length");
+    let head_etag = hdrs_head
+        .iter()
+        .find(|(k, _)| k == "etag")
+        .map(|(_, v)| v.clone())
+        .expect("HEAD must include ETag");
+
+    // 2. GET /.env matches HEAD's Content-Length & ETag, adapts host/domain, and matches docker-compose.yml DB_PASSWORD!
+    let (st_get, hdrs_get, body_get) =
+        send_http_full(&proxy_addr, "GET", "/.env", &ai_hdrs, "").await;
+    assert_eq!(st_get, 200);
+    assert_eq!(body_get.len(), head_cl);
+    let get_etag = hdrs_get
+        .iter()
+        .find(|(k, _)| k == "etag")
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    assert_eq!(get_etag, head_etag, "Static trap ETag must remain stable across HEAD and GET");
+    let env_text = String::from_utf8_lossy(&body_get);
+    assert!(env_text.contains("APP_NAME=shop-api"));
+    assert!(env_text.contains("APP_URL=https://shop.acme-cloud.io"));
+    assert!(env_text.contains("MAIL_HOST=smtp.acme-cloud.io"));
+    let db_pass = env_text
+        .lines()
+        .find_map(|l| l.strip_prefix("DB_PASSWORD="))
+        .expect("DB_PASSWORD line")
+        .trim();
+
+    let (st_comp, _, body_comp) =
+        send_http_full(&proxy_addr, "GET", "/docker-compose.yml", &ai_hdrs, "").await;
+    assert_eq!(st_comp, 200);
+    assert!(
+        String::from_utf8_lossy(&body_comp).contains(&format!("POSTGRES_PASSWORD={db_pass}")),
+        "Shared stable_alnum key must keep .env and docker-compose.yml credentials consistent"
+    );
+
+    // 3. Conditional GET with matching If-None-Match returns authentic 304 Not Modified with empty body!
+    let (st_304, hdrs_304, body_304) = send_http_full(
+        &proxy_addr,
+        "GET",
+        "/.env",
+        &[
+            ("host", "shop.acme-cloud.io"),
+            ("x-forwarded-for", "198.51.100.81"),
+            ("user-agent", "curl/8.7.1"),
+            ("if-none-match", &get_etag),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_304, 304);
+    assert!(body_304.is_empty());
+    assert!(hdrs_304.iter().any(|(k, v)| k == "etag" && v == &get_etag));
+    assert!(hdrs_304.iter().any(|(k, _)| k == "last-modified"));
+
+    // 4. High-fidelity trap with explicit Set-Cookie preserves its own stack cookie for non-scanner clients
+    //    while suppressing contradictory multi-stack Chaos headers & Chaos cookies!
+    let (st_wp, hdrs_wp, _) =
+        send_http_full(&proxy_addr, "GET", "/wp-login.php", &ai_hdrs, "").await;
+    assert_eq!(st_wp, 200);
+    assert!(hdrs_wp
+        .iter()
+        .any(|(k, v)| k == "x-powered-by" && v == "PHP/8.2.18"));
+    let wp_cookies: Vec<&str> = hdrs_wp
+        .iter()
+        .filter(|(k, _)| k == "set-cookie")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(
+        wp_cookies,
+        vec!["wordpress_test_cookie=WP%20Cookie%20check; path=/"],
+        "Non-scanner must receive only the trap's stack-native cookie, never multi-stack Chaos cookies"
+    );
+    assert!(!hdrs_wp.iter().any(|(k, _)| k == "x-jenkins" || k == "server"));
+}

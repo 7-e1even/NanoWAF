@@ -33,17 +33,25 @@ Lures plant decoy paths or tokens into responses based on `trigger` (`4xx`, `sca
 
 ### 4. Traps and Yarx Reverse-POC Echoes (`[[traps]]`)
 
-Traps intercept matching requests before they reach the upstream. They can match on `method`, `path`, `path_prefix`, `path_regex`, `query_regex`, `header_name` + `header_regex`, and `body_regex`. At compile time, traps are sorted by specificity (body/header/query constraints first, then exact paths, then regex/prefix).
+Traps intercept matching requests before they reach the upstream. They can match on `method` (`GET` traps automatically answer `HEAD` probes per RFC 9110 with accurate `Content-Length` and an empty body), `path`, `path_prefix`, `path_regex`, `query_regex`, `header_name` + `header_regex`, and `body_regex`. At compile time, traps are sorted by specificity (body/header/query constraints first, then exact paths, then regex/prefix).
 
-Named regex captures (`(?P<name>...)`) can be referenced in the response body and headers using template helpers:
+High-fidelity traps that declare explicit stack-appropriate `headers` are never contaminated with contradictory multi-stack Chaos headers for non-scanner clients (AI agents, browsers, curl). Traps declaring static validators (`Last-Modified`, `ETag`, `Accept-Ranges`) omit forced `Cache-Control: no-store` and answer matching `If-None-Match` probes with `304 Not Modified`. All trap/sinkhole delays apply natural `78%–126%` jitter to eliminate flat timing cliffs.
+
+Named regex captures (`(?P<name>...)`), request-context variables, deployment-stable secrets, and live timestamps can be referenced across trap bodies, headers, and lures:
 
 | Expression | Output |
 | :--- | :--- |
 | `{{var}}` | Value of named regex capture `var` |
-| `{{token}}` | Fresh signed tracking token for the current entity |
-| `{{rand_hex}}` | 8-char deterministic hex string derived from the token |
+| `{{token}}` | Fresh signed tracking token for the current entity (unique per slot in Stealth mode) |
+| `{{host}}` / `{{host_domain}}` / `{{host_slug}}` | Request `Host`, derived registrable domain, and service slug (clean fallback for IP/localhost) |
+| `{{client_ip}}` | Sanitized client IP address |
+| `{{now_iso}}` / `{{now_http}}` / `{{now_date}}` / `{{now_year}}` / `{{now_unix}}` | Current UTC time (ISO-8601 / HTTP Date / YYYY-MM-DD / YYYY / Unix seconds) |
+| `{{recent_http}}` / `{{recent_http(key)}}` | Stable recent deployment HTTP date (1–14 days ago per `key`, ideal for `Last-Modified`) |
+| `{{rand_hex}}` / `{{rand_hex16}}` / `{{rand_hex32}}` / `{{rand_uuid}}` | Token-derived 8-char hex, or fresh per-request 16/32-char hex and UUID v4 |
+| `{{rand_alnum(n)}}` / `{{rand_b64(n)}}` | Fresh per-request `n`-char alphanumeric or `n`-byte Base64 string |
+| `{{stable_hex(key,n)}}` / `{{stable_alnum(key,n)}}` / `{{stable_b64(key,n)}}` / `{{stable_uuid(key)}}` | Unpredictable per-deployment + `host_domain` + `key` stable values (consistent across repeated probes and related decoy files) |
 | `{{md5(var)}}` | Hex MD5 of `var` (or string literal) |
-| `{{b64(var)}}` | Standard Base64 of `var` |
+| `{{b64(var)}}` / `{{b64url(var)}}` | Standard Base64 / URL-safe Base64 of `var` |
 | `{{mul(a,b)}}` / `{{add(a,b)}}` | Integer product / sum of two captured values or literals |
 | `{{substr(v,start,len)}}` | Substring slice |
 

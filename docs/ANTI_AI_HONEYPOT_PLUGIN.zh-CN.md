@@ -33,17 +33,25 @@ NanoWAF 的欺骗与反制能力通过 `rules/honeypots.toml`（以及放在 `ru
 
 ### 4. 陷阱与 Yarx 动态回显（`[[traps]]`）
 
-命中的请求在进入上游前就会被拦截并返回构造响应。支持按 `method`、`path`、`path_prefix`、`path_regex`、`query_regex`、`header_name` + `header_regex` 以及 `body_regex` 匹配。编译时会按匹配精确度排序（带 body/header/query 约束的优先，其次精确路径，最后正则/前缀）。
+命中的请求在进入上游前就会被拦截并返回构造响应。支持按 `method`（声明 `GET` 时自动兼容 `HEAD` 并按 RFC 9110 返回完整 `Content-Length` 与空响应体）、`path`、`path_prefix`、`path_regex`、`query_regex`、`header_name` + `header_regex` 以及 `body_regex` 匹配。编译时会按匹配精确度排序（带 body/header/query 约束的优先，其次精确路径，最后正则/前缀）。
 
-正则命名捕获（`(?P<name>...)`）可以在响应体和响应头模板中引用：
+对于自带原生技术栈响应头（`headers`）的高仿真陷阱，非扫描器客户端（AI Agent / 浏览器 / curl）命中时不会混入多栈 Chaos 响应头；若声明了 `Last-Modified` / `ETag` 等静态验证头，不仅不会强制注入 `Cache-Control: no-store`，还会对匹配的 `If-None-Match` 条件请求返回 `304 Not Modified`。所有陷阱与黑洞延迟默认带有 `78%~126%` 随机抖动，消除固定延迟断层。
+
+正则命名捕获（`(?P<name>...)`）以及请求上下文、部署级稳定凭据与实时时间戳均可在响应体、响应头和诱饵模板中引用：
 
 | 模板表达式 | 输出结果 |
 | :--- | :--- |
 | `{{var}}` | 正则命名捕获 `var` 的值 |
-| `{{token}}` | 为当前实体签发的诱饵追踪令牌 |
-| `{{rand_hex}}` | 基于令牌派生的 8 位十六进制串 |
+| `{{token}}` | 为当前实体签发的诱饵追踪令牌（Stealth 模式下同响应多处各不相同） |
+| `{{host}}` / `{{host_domain}}` / `{{host_slug}}` | 按请求 `Host` 自动派生的主机、主域名与服务名（IP/localhost 自动回退中性值） |
+| `{{client_ip}}` | 经过安全清洗的客户端 IP |
+| `{{now_iso}}` / `{{now_http}}` / `{{now_date}}` / `{{now_year}}` / `{{now_unix}}` | 实时 UTC 时间（ISO-8601 / HTTP Date / 日期 / 年份 / Unix 秒） |
+| `{{recent_http}}` / `{{recent_http(key)}}` | 稳定的近期部署 HTTP 日期（按 `key` 派生 1~14 天前不同时刻，适合 `Last-Modified`） |
+| `{{rand_hex}}` / `{{rand_hex16}}` / `{{rand_hex32}}` / `{{rand_uuid}}` | 8 位令牌派生 hex，或每次随机的 16/32 位 hex 与 UUID v4 |
+| `{{rand_alnum(n)}}` / `{{rand_b64(n)}}` | 每次随机的 `n` 位字母数字串或 `n` 字节 Base64 串 |
+| `{{stable_hex(key,n)}}` / `{{stable_alnum(key,n)}}` / `{{stable_b64(key,n)}}` / `{{stable_uuid(key)}}` | 按当前部署密钥 + `host_domain` + `key` 稳定派生的不可预测值（重复探测与跨文件凭据保持一致） |
 | `{{md5(var)}}` | `var`（或字符串字面量）的十六进制 MD5 |
-| `{{b64(var)}}` | `var` 的标准 Base64 编码 |
+| `{{b64(var)}}` / `{{b64url(var)}}` | `var` 的标准 Base64 / URL-safe Base64 编码 |
 | `{{mul(a,b)}}` / `{{add(a,b)}}` | 两个捕获值或字面量的整数积 / 和 |
 | `{{substr(v,start,len)}}` | 字符串截取 |
 

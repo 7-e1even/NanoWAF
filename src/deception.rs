@@ -495,7 +495,10 @@ impl CompiledDeceptionPack {
                 continue;
             }
             if let Some(ref m) = trap.raw.method {
-                if !m.is_empty() && !m.eq_ignore_ascii_case(&req.method) {
+                if !m.is_empty()
+                    && !m.eq_ignore_ascii_case(&req.method)
+                    && !(m.eq_ignore_ascii_case("GET") && req.method.eq_ignore_ascii_case("HEAD"))
+                {
                     continue;
                 }
             }
@@ -573,6 +576,9 @@ impl CompiledDeceptionPack {
                 continue;
             }
 
+            let captured_vars_len = vars.len();
+            inject_request_template_vars(req, &mut vars);
+
             let rendered_body = render_template_with_gen(&trap.raw.body, &vars, &mut next_token);
             let mut headers = Vec::with_capacity(trap.raw.headers.len());
             for h in &trap.raw.headers {
@@ -581,7 +587,7 @@ impl CompiledDeceptionPack {
                     render_template_with_gen(&h.value, &vars, &mut next_token),
                 ));
             }
-            let summary = if vars.is_empty() {
+            let summary = if captured_vars_len == 0 {
                 format!("{} {} -> trap {}", req.method, canonical_path, trap.raw.id)
             } else {
                 format!(
@@ -589,7 +595,7 @@ impl CompiledDeceptionPack {
                     req.method,
                     canonical_path,
                     trap.raw.id,
-                    vars.len()
+                    captured_vars_len
                 )
             };
 
@@ -615,18 +621,19 @@ impl CompiledDeceptionPack {
         token: &str,
         include_chaos_headers: bool,
     ) -> DeceptionResponse {
+        let req_vars = request_template_vars(req);
         let mut headers = Vec::new();
         if include_chaos_headers && self.fingerprint.enabled && self.fingerprint.chaos_mode {
             for h in &self.fingerprint.chaos_headers {
                 headers.push((
                     h.name.clone(),
-                    render_template(&h.value, &HashMap::new(), token),
+                    render_template(&h.value, &req_vars, token),
                 ));
             }
         }
 
         if let Some(ref custom) = self.sinkhole.custom_body {
-            let rendered = render_template(custom, &HashMap::new(), token);
+            let rendered = render_template(custom, &req_vars, token);
             return DeceptionResponse {
                 trap_id: "L2-SINKHOLE".into(),
                 trap_action: "sinkhole".into(),
@@ -646,7 +653,7 @@ impl CompiledDeceptionPack {
             .unwrap_or(false);
 
         if wants_html && self.fingerprint.chaos_html_on_scanner_4xx {
-            let html = render_template(&self.fingerprint.chaos_html_snippet, &HashMap::new(), token);
+            let html = render_template(&self.fingerprint.chaos_html_snippet, &req_vars, token);
             return DeceptionResponse {
                 trap_id: "L2-SINKHOLE-HTML".into(),
                 trap_action: "sinkhole".into(),
@@ -1343,8 +1350,13 @@ fn build_context_aware_sinkhole_json(
     })
 }
 
-/// Evaluate lightweight Yarx-compatible template expressions:
-/// `{{var}}`, `{{token}}`, `{{rand_hex}}`, `{{md5(var)}}`, `{{b64(var)}}`, `{{mul(a,b)}}`, `{{add(a,b)}}`, `{{substr(v,s,l)}}`.
+/// Evaluate lightweight Yarx-compatible & high-fidelity trap template expressions:
+/// `{{var}}`, `{{token}}`, `{{rand_hex}}`, `{{rand_hex16}}`, `{{rand_hex32}}`, `{{rand_uuid}}`,
+/// `{{rand_alnum(n)}}`, `{{rand_b64(n)}}`, `{{stable_hex(key,n)}}`, `{{stable_alnum(key,n)}}`,
+/// `{{stable_b64(key,n)}}`, `{{stable_uuid(key)}}`, `{{now_iso}}`, `{{now_http}}`,
+/// `{{recent_http}}`, `{{recent_http(key)}}`, `{{now_date}}`, `{{now_year}}`, `{{now_unix}}`,
+/// `{{host}}`, `{{host_domain}}`, `{{host_slug}}`, `{{client_ip}}`,
+/// `{{md5(var)}}`, `{{b64(var)}}`, `{{b64url(var)}}`, `{{mul(a,b)}}`, `{{add(a,b)}}`, `{{substr(v,s,l)}}`.
 pub fn render_template(tpl: &str, vars: &HashMap<String, String>, token: &str) -> String {
     render_template_with_gen(tpl, vars, || token.to_string())
 }
@@ -1359,14 +1371,18 @@ pub fn render_template_with_gen(
     if !tpl.contains("{{") {
         return tpl.to_string();
     }
-    let mut out = String::with_capacity(tpl.len() + 32);
+    let mut out = String::with_capacity(tpl.len() + 64);
     let mut rest = tpl;
     while let Some(start) = rest.find("{{") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
         if let Some(end) = after.find("}}") {
             let expr = after[..end].trim();
-            let tok = next_token();
+            let tok = if expr == "token" || expr == "rand_hex" || expr.contains("token") {
+                next_token()
+            } else {
+                String::new()
+            };
             out.push_str(&eval_template_expr(expr, vars, &tok));
             rest = &after[end + 2..];
         } else {
@@ -1378,6 +1394,247 @@ pub fn render_template_with_gen(
     out
 }
 
+/// Build standard request-derived template variables (`host`, `host_domain`, `host_slug`, `client_ip`)
+/// for high-fidelity trap, lure, and sinkhole rendering.
+pub fn request_template_vars(req: &RequestContext) -> HashMap<String, String> {
+    let mut vars = HashMap::with_capacity(4);
+    inject_request_template_vars(req, &mut vars);
+    vars
+}
+
+fn inject_request_template_vars(req: &RequestContext, vars: &mut HashMap<String, String>) {
+    let (host, domain, slug) = derive_host_template_vars(req.header("host"));
+    vars.entry("host".into()).or_insert(host);
+    vars.entry("host_domain".into()).or_insert(domain);
+    vars.entry("host_slug".into()).or_insert(slug);
+    let safe_ip: String = req
+        .client_ip
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit() || *c == '.' || *c == ':')
+        .take(45)
+        .collect();
+    vars.entry("client_ip".into()).or_insert_with(|| {
+        if safe_ip.is_empty() {
+            "10.16.4.18".into()
+        } else {
+            safe_ip
+        }
+    });
+}
+
+fn derive_host_template_vars(raw_host: Option<&str>) -> (String, String, String) {
+    let cleaned: String = raw_host
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+        .take(80)
+        .collect();
+    let host = if cleaned.is_empty() {
+        "app.corp-internal.net".to_string()
+    } else {
+        cleaned
+    };
+    let bare = host.split(':').next().unwrap_or(&host).to_ascii_lowercase();
+    let is_ip_or_local = bare.is_empty()
+        || bare == "localhost"
+        || bare.ends_with(".local")
+        || bare.ends_with(".localhost")
+        || bare.parse::<std::net::IpAddr>().is_ok()
+        || bare.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let domain = if is_ip_or_local {
+        "corp-internal.net".to_string()
+    } else {
+        let labels: Vec<&str> = bare.split('.').filter(|s| !s.is_empty()).collect();
+        if labels.len() >= 2 {
+            format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1])
+        } else {
+            "corp-internal.net".to_string()
+        }
+    };
+    let slug = if is_ip_or_local {
+        "portal".to_string()
+    } else {
+        let first = bare
+            .split('.')
+            .find(|l| !l.is_empty() && !matches!(*l, "www" | "api" | "gateway" | "edge" | "app"))
+            .unwrap_or("portal");
+        let s: String = first
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(24)
+            .collect();
+        if s.is_empty() {
+            "portal".to_string()
+        } else {
+            s
+        }
+    };
+    (host, domain, slug)
+}
+
+fn format_utc_parts(secs: u64) -> (i64, u32, u32, u32, u32, u32, usize) {
+    let days = (secs / 86_400) as i64;
+    let sec_of_day = (secs % 86_400) as u32;
+    let hour = sec_of_day / 3600;
+    let min = (sec_of_day % 3600) / 60;
+    let sec = sec_of_day % 60;
+    let wday = ((days + 4).rem_euclid(7)) as usize; // 0=Sun..6=Sat (1970-01-01 = Thu)
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m, d, hour, min, sec, wday)
+}
+
+fn format_http_date(secs: u64) -> String {
+    const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (y, m, d, hh, mm, ss, wd) = format_utc_parts(secs);
+    let mon = MONTHS.get(m.saturating_sub(1) as usize).copied().unwrap_or("Jan");
+    let w = WDAYS.get(wd).copied().unwrap_or("Thu");
+    format!("{w}, {d:02} {mon} {y:04} {hh:02}:{mm:02}:{ss:02} GMT")
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_767_000_000)
+}
+
+fn rand_hex_len(chars: usize) -> String {
+    let want = chars.clamp(2, 64);
+    let mut out = String::with_capacity(want);
+    while out.len() < want {
+        let u = uuid::Uuid::new_v4();
+        for b in u.as_bytes() {
+            if out.len() >= want {
+                break;
+            }
+            let hi = b >> 4;
+            let lo = b & 0x0f;
+            out.push(char::from_digit(hi as u32, 16).unwrap_or('0'));
+            if out.len() < want {
+                out.push(char::from_digit(lo as u32, 16).unwrap_or('0'));
+            }
+        }
+    }
+    out
+}
+
+fn rand_alnum_len(chars: usize) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let want = chars.clamp(4, 64);
+    let mut out = String::with_capacity(want);
+    while out.len() < want {
+        let u = uuid::Uuid::new_v4();
+        for &b in u.as_bytes() {
+            if out.len() >= want {
+                break;
+            }
+            out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+        }
+    }
+    out
+}
+
+fn rand_b64_bytes(num_bytes: usize) -> String {
+    let want = num_bytes.clamp(8, 64);
+    let mut buf = Vec::with_capacity(want);
+    while buf.len() < want {
+        let u = uuid::Uuid::new_v4();
+        let take = (want - buf.len()).min(16);
+        buf.extend_from_slice(&u.as_bytes()[..take]);
+    }
+    B64_STD.encode(buf)
+}
+
+fn stable_seed_bytes(domain: &str, key: &str, need: usize) -> Vec<u8> {
+    let secret = &CanarySigner::global().secret;
+    let mut out = Vec::with_capacity(need);
+    let mut ctr = 0u32;
+    while out.len() < need {
+        let msg = format!("tpl:{domain}:{key}:{ctr}");
+        let h = xxh3_64_with_secret(msg.as_bytes(), secret);
+        let take = (need - out.len()).min(8);
+        out.extend_from_slice(&h.to_le_bytes()[..take]);
+        ctr += 1;
+    }
+    out
+}
+
+fn stable_hex_len(domain: &str, key: &str, chars: usize) -> String {
+    let want = chars.clamp(2, 64);
+    let raw = stable_seed_bytes(domain, key, want.div_ceil(2));
+    let mut out = String::with_capacity(want);
+    for b in raw {
+        if out.len() >= want {
+            break;
+        }
+        out.push(char::from_digit((b >> 4) as u32, 16).unwrap_or('0'));
+        if out.len() < want {
+            out.push(char::from_digit((b & 0x0f) as u32, 16).unwrap_or('0'));
+        }
+    }
+    out
+}
+
+fn stable_alnum_len(domain: &str, key: &str, chars: usize) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let want = chars.clamp(4, 64);
+    let raw = stable_seed_bytes(domain, key, want);
+    let mut out = String::with_capacity(want);
+    for b in raw {
+        out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+    }
+    out
+}
+
+fn stable_b64_bytes(domain: &str, key: &str, num_bytes: usize) -> String {
+    let want = num_bytes.clamp(8, 64);
+    let raw = stable_seed_bytes(domain, key, want);
+    B64_STD.encode(raw)
+}
+
+fn stable_uuid_v4(domain: &str, key: &str) -> String {
+    let raw = stable_seed_bytes(domain, key, 16);
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&raw[..16]);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format_uuid_v4(&b)
+}
+
+fn strip_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn parse_key_and_len(inner: &str, default_len: usize) -> (&str, usize) {
+    if let Some((k, n)) = inner.split_once(',') {
+        let len = n.trim().parse::<usize>().unwrap_or(default_len);
+        (strip_quotes(k), len)
+    } else {
+        (strip_quotes(inner), default_len)
+    }
+}
+
 fn eval_template_expr(expr: &str, vars: &HashMap<String, String>, token: &str) -> String {
     if expr == "token" {
         return token.to_string();
@@ -1385,9 +1642,90 @@ fn eval_template_expr(expr: &str, vars: &HashMap<String, String>, token: &str) -
     if expr == "rand_hex" {
         return format!("{:08x}", xxh3_64(token.as_bytes()) as u32);
     }
+    if expr == "rand_hex16" {
+        return rand_hex_len(16);
+    }
+    if expr == "rand_hex32" {
+        return rand_hex_len(32);
+    }
+    if expr == "rand_uuid" {
+        return uuid::Uuid::new_v4().to_string();
+    }
+    if expr == "now_unix" {
+        return current_unix_secs().to_string();
+    }
+    if expr == "now_iso" {
+        let (y, m, d, hh, mm, ss, _) = format_utc_parts(current_unix_secs());
+        return format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z");
+    }
+    if expr == "now_http" {
+        return format_http_date(current_unix_secs());
+    }
+    if expr == "recent_http" {
+        // Stable recent deployment timestamp (4 days prior at 14:12:08 GMT) so repeated probes see
+        // an authentic unchanged Last-Modified header without stale hardcoded historical dates.
+        let now = current_unix_secs();
+        let day_start = now - (now % 86_400);
+        let stable_recent = day_start.saturating_sub(4 * 86_400) + 14 * 3600 + 12 * 60 + 8;
+        return format_http_date(stable_recent);
+    }
+    let domain = vars
+        .get("host_domain")
+        .map(String::as_str)
+        .unwrap_or("corp-internal.net");
+    if let Some(inner) = strip_call(expr, "recent_http") {
+        // Keyed stable recent timestamp (1..14 days ago at varied UTC deploy hours) so distinct
+        // static decoy files do not share an identical second-accurate Last-Modified header.
+        let key = strip_quotes(inner);
+        let raw = stable_seed_bytes(domain, &format!("mtime:{key}"), 8);
+        let h = u64::from_le_bytes(raw[..8].try_into().unwrap_or([0; 8]));
+        let days_ago = 1 + (h % 14);
+        let hh = 6 + ((h >> 8) % 15);
+        let mm = (h >> 16) % 60;
+        let ss = (h >> 24) % 60;
+        let now = current_unix_secs();
+        let day_start = now - (now % 86_400);
+        let stable_ts = day_start.saturating_sub(days_ago * 86_400) + hh * 3600 + mm * 60 + ss;
+        return format_http_date(stable_ts);
+    }
+    if expr == "now_date" {
+        let (y, m, d, _, _, _, _) = format_utc_parts(current_unix_secs());
+        return format!("{y:04}-{m:02}-{d:02}");
+    }
+    if expr == "now_year" {
+        let (y, _, _, _, _, _, _) = format_utc_parts(current_unix_secs());
+        return format!("{y:04}");
+    }
+    if let Some(inner) = strip_call(expr, "stable_hex") {
+        let (key, n) = parse_key_and_len(inner, 32);
+        return stable_hex_len(domain, key, n);
+    }
+    if let Some(inner) = strip_call(expr, "stable_alnum") {
+        let (key, n) = parse_key_and_len(inner, 20);
+        return stable_alnum_len(domain, key, n);
+    }
+    if let Some(inner) = strip_call(expr, "stable_b64") {
+        let (key, n) = parse_key_and_len(inner, 32);
+        return stable_b64_bytes(domain, key, n);
+    }
+    if let Some(inner) = strip_call(expr, "stable_uuid") {
+        return stable_uuid_v4(domain, strip_quotes(inner));
+    }
+    if let Some(inner) = strip_call(expr, "rand_alnum") {
+        let n: usize = inner.trim().parse().unwrap_or(16);
+        return rand_alnum_len(n);
+    }
+    if let Some(inner) = strip_call(expr, "rand_b64") {
+        let n: usize = inner.trim().parse().unwrap_or(32);
+        return rand_b64_bytes(n);
+    }
     if let Some(inner) = strip_call(expr, "md5") {
         let val = resolve_arg(inner, vars, token);
         return md5_hex(val.as_bytes());
+    }
+    if let Some(inner) = strip_call(expr, "b64url") {
+        let val = resolve_arg(inner, vars, token);
+        return B64_URL.encode(val.as_bytes());
     }
     if let Some(inner) = strip_call(expr, "b64").or_else(|| strip_call(expr, "base64")) {
         let val = resolve_arg(inner, vars, token);
@@ -2068,13 +2406,22 @@ pub fn import_yarx_pocs_to_toml(pocs_dir: &Path) -> Result<(String, YarxImportSt
                 continue;
             }
 
-            let body = if content_type.contains("json") {
-                format!(
-                    r#"{{"status":"ok","trace":"{{{{token}}}}","data":"{}"}}"#,
-                    body_parts.join(" ").replace('"', "'")
+            let (body, headers) = if content_type.contains("json") {
+                (
+                    format!(
+                        r#"{{"status":"ok","request_id":"{{{{token}}}}","data":"{}"}}"#,
+                        body_parts.join(" ").replace('"', "'")
+                    ),
+                    Vec::new(),
                 )
             } else {
-                format!("{}\n<!-- ref:{{{{token}}}} -->", body_parts.join("\n"))
+                (
+                    body_parts.join("\n"),
+                    vec![HeaderKV {
+                        name: "X-Request-Id".into(),
+                        value: "{{token}}".into(),
+                    }],
+                )
             };
 
             let trap_id = if parsed.rules.len() == 1 {
@@ -2124,6 +2471,7 @@ pub fn import_yarx_pocs_to_toml(pocs_dir: &Path) -> Result<(String, YarxImportSt
             let is_path_only_probe =
                 query_regex.is_none() && body_regex.is_none() && !has_path_exploit_marker;
 
+            let tarpit_ms = 140 + (xxh3_64(trap_id.as_bytes()) % 221);
             traps.push(TrapDef {
                 id: trap_id,
                 enabled: true,
@@ -2138,8 +2486,8 @@ pub fn import_yarx_pocs_to_toml(pocs_dir: &Path) -> Result<(String, YarxImportSt
                 header_regex: None,
                 status,
                 content_type,
-                headers: Vec::new(),
-                tarpit_ms: 800,
+                headers,
+                tarpit_ms,
                 action: "sinkhole".into(),
                 scanner_only: is_path_only_probe,
                 body,
@@ -2757,5 +3105,254 @@ mod tests {
             .expect("Must match specific Yarx rule");
         assert_eq!(hit3.trap_id, "YARX-ENCODED-FORM-SPECIFIC");
         assert_eq!(String::from_utf8_lossy(&hit3.body), "EXACT_SPEC_OK");
+    }
+
+    #[test]
+    fn test_realistic_dynamic_template_helpers_and_host_adaptation() {
+        let mut header_map = HashMap::new();
+        header_map.insert("host".into(), "shop.acme-cloud.io:8443".into());
+        let req = RequestContext {
+            request_id: "r-dyn".into(),
+            client_ip: "203.0.113.42".into(),
+            method: "GET".into(),
+            raw_uri: "/.env".into(),
+            path: "/.env".into(),
+            query: String::new(),
+            version: "HTTP/1.1".into(),
+            headers: vec![("host".into(), "shop.acme-cloud.io:8443".into())],
+            header_map,
+            body: Vec::new(),
+            route_name: "default".into(),
+            upstream: "http://127.0.0.1:3000".into(),
+            ja4: None,
+        };
+        let pack = HoneypotPackFile {
+            traps: vec![TrapDef {
+                id: "TRAP-DYN-ENV".into(),
+                enabled: true,
+                name: "Dynamic Env".into(),
+                method: Some("GET".into()),
+                path: Some("/.env".into()),
+                path_prefix: None,
+                path_regex: None,
+                query_regex: None,
+                body_regex: None,
+                header_name: None,
+                header_regex: None,
+                status: 200,
+                content_type: "text/plain; charset=utf-8".into(),
+                tarpit_ms: 45,
+                action: "sinkhole".into(),
+                scanner_only: false,
+                body: concat!(
+                    "APP_NAME={{host_slug}}-api\n",
+                    "APP_URL=https://{{host}}\n",
+                    "MAIL_HOST=smtp.{{host_domain}}\n",
+                    "REMOTE={{client_ip}}\n",
+                    "NOW_ISO={{now_iso}}\n",
+                    "NOW_HTTP={{now_http}}\n",
+                    "NOW_DATE={{now_date}}\n",
+                    "NOW_YEAR={{now_year}}\n",
+                    "UUID={{rand_uuid}}\n",
+                    "HEX16={{rand_hex16}}\n",
+                    "ALNUM22={{rand_alnum(22)}}\n",
+                    "B64KEY={{rand_b64(32)}}\n",
+                    "TOK1={{token}}\n",
+                    "TOK2={{b64url(token)}}\n",
+                )
+                .into(),
+                headers: vec![
+                    HeaderKV {
+                        name: "Last-Modified".into(),
+                        value: "{{recent_http}}".into(),
+                    },
+                    HeaderKV {
+                        name: "ETag".into(),
+                        value: "\"{{rand_hex32}}\"".into(),
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let compiled = CompiledDeceptionPack::compile(pack, None).unwrap();
+        let mut tok_calls = 0usize;
+        let hit = compiled
+            .match_trap_with_options(
+                &req,
+                "/.env",
+                || {
+                    tok_calls += 1;
+                    format!("tok-{tok_calls}")
+                },
+                false,
+                false,
+            )
+            .expect("must match /.env");
+
+        let body = String::from_utf8_lossy(&hit.body);
+        assert!(body.contains("APP_NAME=shop-api\n"), "body={body}");
+        assert!(body.contains("APP_URL=https://shop.acme-cloud.io:8443\n"), "body={body}");
+        assert!(body.contains("MAIL_HOST=smtp.acme-cloud.io\n"), "body={body}");
+        assert!(body.contains("REMOTE=203.0.113.42\n"), "body={body}");
+        assert!(body.contains("NOW_ISO=20") && body.contains("Z\n"), "body={body}");
+        assert!(body.contains(" GMT\n"), "body={body}");
+        assert!(body.contains("TOK1=tok-1\n"), "body={body}");
+        assert!(body.contains("TOK2="), "body={body}");
+        assert_eq!(tok_calls, 2, "next_token must only be invoked for token expressions");
+
+        let lm = hit
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Last-Modified")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(lm.ends_with(" 14:12:08 GMT"), "Last-Modified={lm}");
+        let etag = hit
+            .headers
+            .iter()
+            .find(|(k, _)| k == "ETag")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert_eq!(etag.len(), 34, "quoted 32-char hex ETag expected, got {etag}");
+
+        // IP/localhost hostnames fall back cleanly to corp-internal.net & portal slug
+        let (_, dom_ip, slug_ip) = derive_host_template_vars(Some("127.0.0.1:8080"));
+        assert_eq!(dom_ip, "corp-internal.net");
+        assert_eq!(slug_ip, "portal");
+    }
+
+    #[test]
+    fn test_stable_template_helpers_cross_trap_consistency_and_head_matching() {
+        let make_req = |method: &str, host: &str, path: &str| {
+            let mut header_map = HashMap::new();
+            header_map.insert("host".into(), host.into());
+            RequestContext {
+                request_id: "r-stable".into(),
+                client_ip: "198.51.100.42".into(),
+                method: method.into(),
+                raw_uri: path.into(),
+                path: path.into(),
+                query: String::new(),
+                version: "HTTP/1.1".into(),
+                headers: vec![("host".into(), host.into())],
+                header_map,
+                body: Vec::new(),
+                route_name: "default".into(),
+                upstream: "http://127.0.0.1:3000".into(),
+                ja4: None,
+            }
+        };
+
+        let pack = HoneypotPackFile {
+            traps: vec![
+                TrapDef {
+                    id: "TRAP-ENV".into(),
+                    enabled: true,
+                    name: "Env".into(),
+                    method: Some("GET".into()),
+                    path: Some("/.env".into()),
+                    path_prefix: None,
+                    path_regex: None,
+                    query_regex: None,
+                    body_regex: None,
+                    header_name: None,
+                    header_regex: None,
+                    status: 200,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    tarpit_ms: 45,
+                    action: "sinkhole".into(),
+                    scanner_only: false,
+                    body: "DB_PASSWORD={{stable_alnum(db_pass, 24)}}\nAPP_KEY=base64:{{stable_b64(app_key, 32)}}\nNODE={{stable_uuid(node_id)}}\n".into(),
+                    headers: vec![
+                        HeaderKV {
+                            name: "Last-Modified".into(),
+                            value: "{{recent_http(dotenv)}}".into(),
+                        },
+                        HeaderKV {
+                            name: "ETag".into(),
+                            value: "\"{{stable_hex(etag_dotenv, 32)}}\"".into(),
+                        },
+                    ],
+                },
+                TrapDef {
+                    id: "TRAP-COMPOSE".into(),
+                    enabled: true,
+                    name: "Compose".into(),
+                    method: Some("GET".into()),
+                    path: Some("/docker-compose.yml".into()),
+                    path_prefix: None,
+                    path_regex: None,
+                    query_regex: None,
+                    body_regex: None,
+                    header_name: None,
+                    header_regex: None,
+                    status: 200,
+                    content_type: "text/yaml; charset=utf-8".into(),
+                    tarpit_ms: 45,
+                    action: "sinkhole".into(),
+                    scanner_only: false,
+                    body: "POSTGRES_PASSWORD={{stable_alnum(db_pass, 24)}}\n".into(),
+                    headers: vec![HeaderKV {
+                        name: "Last-Modified".into(),
+                        value: "{{recent_http(docker_compose)}}".into(),
+                    }],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let compiled = CompiledDeceptionPack::compile(pack, None).unwrap();
+
+        let env_1 = compiled
+            .match_trap(&make_req("GET", "shop.acme-cloud.io", "/.env"), "/.env", "tok1")
+            .expect("GET /.env matches");
+        let env_2 = compiled
+            .match_trap(&make_req("GET", "shop.acme-cloud.io", "/.env"), "/.env", "tok2")
+            .expect("repeat GET /.env matches");
+        let env_head = compiled
+            .match_trap(&make_req("HEAD", "shop.acme-cloud.io", "/.env"), "/.env", "tok3")
+            .expect("HEAD /.env must match GET trap");
+        let compose = compiled
+            .match_trap(
+                &make_req("GET", "shop.acme-cloud.io", "/docker-compose.yml"),
+                "/docker-compose.yml",
+                "tok4",
+            )
+            .expect("GET /docker-compose.yml matches");
+        let env_other_host = compiled
+            .match_trap(&make_req("GET", "api.other-tenant.org", "/.env"), "/.env", "tok5")
+            .expect("GET /.env on other domain matches");
+
+        // Repeat requests and HEAD render identical body & ETag/Last-Modified
+        assert_eq!(env_1.body, env_2.body);
+        assert_eq!(env_1.body, env_head.body);
+        assert_eq!(env_1.headers, env_2.headers);
+        assert_eq!(env_1.headers, env_head.headers);
+
+        // Shared `db_pass` key produces identical password across `.env` and `docker-compose.yml`
+        let env_s = String::from_utf8_lossy(&env_1.body);
+        let db_line = env_s.lines().find(|l| l.starts_with("DB_PASSWORD=")).unwrap();
+        let db_pass = db_line.strip_prefix("DB_PASSWORD=").unwrap();
+        assert_eq!(db_pass.len(), 24);
+        assert_eq!(
+            String::from_utf8_lossy(&compose.body),
+            format!("POSTGRES_PASSWORD={db_pass}\n")
+        );
+
+        // Different keys produce valid distinct HTTP Last-Modified timestamps
+        let lm_env = &env_1.headers.iter().find(|(k, _)| k == "Last-Modified").unwrap().1;
+        let lm_comp = &compose.headers.iter().find(|(k, _)| k == "Last-Modified").unwrap().1;
+        assert!(lm_env.ends_with(" GMT") && lm_comp.ends_with(" GMT"));
+        assert_ne!(lm_env, lm_comp);
+
+        // UUID v4 format check on stable_uuid
+        let node_line = env_s.lines().find(|l| l.starts_with("NODE=")).unwrap();
+        let node_uuid = node_line.strip_prefix("NODE=").unwrap();
+        assert_eq!(node_uuid.len(), 36);
+        assert_eq!(node_uuid.as_bytes()[14], b'4');
+
+        // Different tenant domain produces completely distinct secrets & ETag
+        assert_ne!(env_1.body, env_other_host.body);
+        assert_ne!(env_1.headers, env_other_host.headers);
     }
 }
