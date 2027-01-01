@@ -357,7 +357,7 @@ function UpgradeModal({
   } = flow
 
   const pct = progressPercent(progress, reconnecting)
-  const currentVersion = info?.current_version ?? auth?.version ?? '0.2.6'
+  const currentVersion = info?.current_version ?? auth?.version ?? '0.2.7'
   const dockerCmd = 'docker compose pull && docker compose up -d'
 
   return (
@@ -649,7 +649,7 @@ export function SoftwareUpdateCard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const currentVersion = flow.info?.current_version ?? flow.auth?.version ?? '0.2.6'
+  const currentVersion = flow.info?.current_version ?? flow.auth?.version ?? '0.2.7'
   const cliCmd = 'nanowaf upgrade'
 
   return (
