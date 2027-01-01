@@ -1,5 +1,73 @@
 use crate::normalize::truncate;
 use crate::types::{Finding, Layer, Severity};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
+use std::sync::OnceLock;
+
+const RCE_IDIOMS: &[(&str, &str, &str)] = &[
+    ("/dev/tcp/", "L1-RCE-DEVTCP", "Bash /dev/tcp reverse shell idiom"),
+    ("/dev/udp/", "L1-RCE-DEVUDP", "Bash /dev/udp reverse shell idiom"),
+    ("${ifs}", "L1-RCE-IFS", "Shell ${IFS} whitespace bypass token"),
+    ("$ifs", "L1-RCE-IFS", "Shell $IFS whitespace bypass token"),
+    ("bash -i", "L1-RCE-REVSHELL", "Interactive bash reverse shell"),
+    ("sh -i", "L1-RCE-REVSHELL", "Interactive sh reverse shell"),
+    ("nc -e ", "L1-RCE-NETCAT", "Netcat -e reverse shell execution"),
+    ("ncat -e ", "L1-RCE-NETCAT", "Ncat -e reverse shell execution"),
+    ("mkfifo /tmp/", "L1-RCE-MKFIFO", "Named pipe reverse shell idiom"),
+    ("base64 -d", "L1-RCE-B64PIPE", "Shell base64 decode execution chain"),
+    ("base64 --decode", "L1-RCE-B64PIPE", "Shell base64 decode execution chain"),
+    ("python -c ", "L1-RCE-PY", "Inline Python one-liner execution"),
+    ("python3 -c ", "L1-RCE-PY", "Inline Python3 one-liner execution"),
+    ("perl -e ", "L1-RCE-PERL", "Inline Perl one-liner execution"),
+    ("php -r ", "L1-RCE-PHP", "Inline PHP CLI execution"),
+    ("powershell -enc", "L1-RCE-PS", "Encoded PowerShell execution"),
+    ("powershell -e ", "L1-RCE-PS", "Encoded PowerShell execution"),
+    ("powershell -w hidden", "L1-RCE-PS", "Hidden PowerShell execution"),
+    ("cmd.exe /c", "L1-RCE-CMD", "Windows cmd.exe /c execution"),
+    ("cmd /c ", "L1-RCE-CMD", "Windows cmd /c execution"),
+    ("| set /a ", "L1-RCE-CMD", "Windows cmd arithmetic `set /a` injection"),
+    ("|set /a ", "L1-RCE-CMD", "Windows cmd arithmetic `set /a` injection"),
+    ("& set /a ", "L1-RCE-CMD", "Windows cmd arithmetic `set /a` injection"),
+    ("; set /a ", "L1-RCE-CMD", "Windows cmd arithmetic `set /a` injection"),
+    ("certutil -urlcache", "L1-RCE-LOLBIN", "Windows certutil download LOLBin"),
+    ("mshta http", "L1-RCE-LOLBIN", "Windows mshta remote execution"),
+    ("/???/", "L1-RCE-WILDCARD", "POSIX wildcard command obfuscation (`/???/...`)"),
+    (
+        "--open-files-in-pager=",
+        "L1-RCE-ARG-INJ",
+        "Git/CLI `--open-files-in-pager=` command argument injection",
+    ),
+    (
+        "--upload-pack=",
+        "L1-RCE-ARG-INJ",
+        "Git `--upload-pack=` command argument injection",
+    ),
+    (
+        "--checkpoint-action=exec=",
+        "L1-RCE-ARG-INJ",
+        "Tar `--checkpoint-action=exec=` command argument injection",
+    ),
+    (
+        "-oproxycommand=",
+        "L1-RCE-ARG-INJ",
+        "SSH `-oProxyCommand=` command argument injection",
+    ),
+    (
+        "-tvtt=",
+        "L1-RCE-ARG-INJ",
+        "Archive/Zip `-TvTT=` test-command argument injection",
+    ),
+];
+
+fn rce_idioms_ac() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| {
+        let pats: Vec<&str> = RCE_IDIOMS.iter().map(|(p, _, _)| *p).collect();
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(pats)
+            .expect("RCE idioms AhoCorasick valid")
+    })
+}
 
 /// Industrial-grade OS Command Injection / RCE & CLI Argument Injection semantic analyzer (V3).
 ///
@@ -16,10 +84,32 @@ pub fn inspect_rce(location: &str, input: &str) -> Option<Finding> {
         return None;
     }
 
+    // Zero-allocation fast precheck before any shell normalization or lowercasing
+    if !input.bytes().any(|b| {
+        matches!(
+            b,
+            b';' | b'|'
+                | b'&'
+                | b'$'
+                | b'`'
+                | b'/'
+                | b'\\'
+                | b'\n'
+                | b'\r'
+                | b'{'
+                | b'('
+                | b'-'
+                | b' '
+                | b'\t'
+        )
+    }) {
+        return None;
+    }
+
     // 0. Bash lexical normalization (`$'...'` ANSI-C quoting & `${VAR:offset:len}` / `${IFS}` expansions)
     let (norm_cow, obf) = normalize_shell_obfuscation(input);
+    let was_transformed = matches!(norm_cow, std::borrow::Cow::Owned(_));
     let effective = norm_cow.as_ref();
-    let lower = effective.to_ascii_lowercase();
     let is_binary_extract = location.contains(".strings[");
 
     // 0.1 Structural Bash parameter substring slicing (`${PATH:0:1}`, `${HOME:0:1}`, `${SHELL: -2}`)
@@ -53,6 +143,42 @@ pub fn inspect_rce(location: &str, input: &str) -> Option<Finding> {
         });
     }
 
+    // 1. Single-pass Aho-Corasick scan for high-confidence reverse shells, one-liners & CLI arg injection
+    let ac = rce_idioms_ac();
+    if let Some(m) = ac.find(input).or_else(|| {
+        if was_transformed {
+            ac.find(effective)
+        } else {
+            None
+        }
+    }) {
+        let (needle, rule_id, desc) = RCE_IDIOMS[m.pattern().as_usize()];
+        return Some(Finding {
+            layer: Layer::L1WebSemantic,
+            category: "rce".into(),
+            rule_id: rule_id.into(),
+            severity: Severity::Critical,
+            score: 95,
+            location: location.into(),
+            matched_sample: truncate(input, 120),
+            explanation: desc.into(),
+            token_trace: Some(format!("idiom={needle}")),
+        });
+    }
+
+    // Fast exit for plain space/dash/slash text that has no shell separators, braces, subshells, vars, or `system(`
+    let has_complex_shell_trigger = effective.bytes().any(|b| {
+        matches!(
+            b,
+            b';' | b'|' | b'&' | b'$' | b'`' | b'\n' | b'\r' | b'{' | b'(' | b'>' | b'<'
+        )
+    });
+    if !has_complex_shell_trigger {
+        return None;
+    }
+
+    let lower = effective.to_ascii_lowercase();
+
     // 0.3 Shell variable assignment + variable command execution (`a=id;$a`, `a=i;b=d;$a$b`)
     if let Some(trace) = detect_shell_var_exec(&lower) {
         return Some(Finding {
@@ -67,77 +193,6 @@ pub fn inspect_rce(location: &str, input: &str) -> Option<Finding> {
                 .into(),
             token_trace: Some(trace),
         });
-    }
-
-    // 1. High-confidence reverse shell, script one-liner, and CLI argument injection idioms
-    let raw_lower = input.to_ascii_lowercase();
-    for (needle, rule_id, desc) in [
-        ("/dev/tcp/", "L1-RCE-DEVTCP", "Bash /dev/tcp reverse shell idiom"),
-        ("/dev/udp/", "L1-RCE-DEVUDP", "Bash /dev/udp reverse shell idiom"),
-        ("${ifs}", "L1-RCE-IFS", "Shell ${IFS} whitespace bypass token"),
-        ("$ifs", "L1-RCE-IFS", "Shell $IFS whitespace bypass token"),
-        ("bash -i", "L1-RCE-REVSHELL", "Interactive bash reverse shell"),
-        ("sh -i", "L1-RCE-REVSHELL", "Interactive sh reverse shell"),
-        ("nc -e ", "L1-RCE-NETCAT", "Netcat -e reverse shell execution"),
-        ("ncat -e ", "L1-RCE-NETCAT", "Ncat -e reverse shell execution"),
-        ("mkfifo /tmp/", "L1-RCE-MKFIFO", "Named pipe reverse shell idiom"),
-        ("base64 -d", "L1-RCE-B64PIPE", "Shell base64 decode execution chain"),
-        ("base64 --decode", "L1-RCE-B64PIPE", "Shell base64 decode execution chain"),
-        ("python -c ", "L1-RCE-PY", "Inline Python one-liner execution"),
-        ("python3 -c ", "L1-RCE-PY", "Inline Python3 one-liner execution"),
-        ("perl -e ", "L1-RCE-PERL", "Inline Perl one-liner execution"),
-        ("php -r ", "L1-RCE-PHP", "Inline PHP CLI execution"),
-        ("powershell -enc", "L1-RCE-PS", "Encoded PowerShell execution"),
-        ("powershell -e ", "L1-RCE-PS", "Encoded PowerShell execution"),
-        ("powershell -w hidden", "L1-RCE-PS", "Hidden PowerShell execution"),
-        ("cmd.exe /c", "L1-RCE-CMD", "Windows cmd.exe /c execution"),
-        ("cmd /c ", "L1-RCE-CMD", "Windows cmd /c execution"),
-        ("| set /a ", "L1-RCE-CMD", "Windows cmd arithmetic `set /a` injection"),
-        ("|set /a ", "L1-RCE-CMD", "Windows cmd arithmetic `set /a` injection"),
-        ("& set /a ", "L1-RCE-CMD", "Windows cmd arithmetic `set /a` injection"),
-        ("; set /a ", "L1-RCE-CMD", "Windows cmd arithmetic `set /a` injection"),
-        ("certutil -urlcache", "L1-RCE-LOLBIN", "Windows certutil download LOLBin"),
-        ("mshta http", "L1-RCE-LOLBIN", "Windows mshta remote execution"),
-        ("/???/", "L1-RCE-WILDCARD", "POSIX wildcard command obfuscation (`/???/...`)"),
-        (
-            "--open-files-in-pager=",
-            "L1-RCE-ARG-INJ",
-            "Git/CLI `--open-files-in-pager=` command argument injection",
-        ),
-        (
-            "--upload-pack=",
-            "L1-RCE-ARG-INJ",
-            "Git `--upload-pack=` command argument injection",
-        ),
-        (
-            "--checkpoint-action=exec=",
-            "L1-RCE-ARG-INJ",
-            "Tar `--checkpoint-action=exec=` command argument injection",
-        ),
-        (
-            "-oproxycommand=",
-            "L1-RCE-ARG-INJ",
-            "SSH `-oProxyCommand=` command argument injection",
-        ),
-        (
-            "-tvtt=",
-            "L1-RCE-ARG-INJ",
-            "Archive/Zip `-TvTT=` test-command argument injection",
-        ),
-    ] {
-        if raw_lower.contains(needle) || lower.contains(needle) {
-            return Some(Finding {
-                layer: Layer::L1WebSemantic,
-                category: "rce".into(),
-                rule_id: rule_id.into(),
-                severity: Severity::Critical,
-                score: 95,
-                location: location.into(),
-                matched_sample: truncate(input, 120),
-                explanation: desc.into(),
-                token_trace: Some(format!("idiom={needle}")),
-            });
-        }
     }
 
     // 1.5 Brace expansion shell bypass: `{cat,/etc/passwd}`, `{curl,http://...}`, `{bash,-i}`
@@ -350,13 +405,20 @@ fn normalize_shell_obfuscation<'a>(input: &'a str) -> (std::borrow::Cow<'a, str>
 fn decode_ansi_c_quote(input: &str, dollar_pos: usize) -> Option<(String, usize, bool)> {
     let bytes = input.as_bytes();
     let len = bytes.len();
+    let max_end = (dollar_pos + 2 + 256).min(len);
     let mut i = dollar_pos + 2;
     let mut out = String::new();
     let mut had_esc = false;
 
-    while i < len {
+    while i < max_end {
         if bytes[i] == b'\'' {
+            if out.is_empty() || !is_clean_shell_snippet(&out) {
+                return None;
+            }
             return Some((out, i + 1, had_esc));
+        }
+        if bytes[i] < 0x09 || (bytes[i] > 0x0D && bytes[i] < 0x20) || bytes[i] == 0x7F {
+            return None;
         }
         if bytes[i] == b'\\' && i + 1 < len {
             match bytes[i + 1] {
@@ -367,6 +429,9 @@ fn decode_ansi_c_quote(input: &str, dollar_pos: usize) -> Option<(String, usize,
                     }
                     if j > i + 2 {
                         if let Ok(val) = u8::from_str_radix(&input[i + 2..j], 16) {
+                            if val < 0x09 || (val > 0x0D && val < 0x20) || val == 0x7F {
+                                return None;
+                            }
                             had_esc = true;
                             out.push(val as char);
                             i = j;
@@ -380,6 +445,9 @@ fn decode_ansi_c_quote(input: &str, dollar_pos: usize) -> Option<(String, usize,
                         j += 1;
                     }
                     if let Ok(val) = u8::from_str_radix(&input[i + 1..j], 8) {
+                        if val < 0x09 || (val > 0x0D && val < 0x20) || val == 0x7F {
+                            return None;
+                        }
                         had_esc = true;
                         out.push(val as char);
                         i = j;
@@ -420,6 +488,9 @@ fn decode_ansi_c_quote(input: &str, dollar_pos: usize) -> Option<(String, usize,
                         i += 2;
                     } else {
                         let ch = input[i + 1..].chars().next()?;
+                        if ch == '\u{FFFD}' {
+                            return None;
+                        }
                         out.push(ch);
                         i += 1 + ch.len_utf8();
                     }
@@ -428,6 +499,9 @@ fn decode_ansi_c_quote(input: &str, dollar_pos: usize) -> Option<(String, usize,
             }
         }
         let ch = input[i..].chars().next()?;
+        if ch == '\u{FFFD}' {
+            return None;
+        }
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -473,16 +547,29 @@ fn detect_shell_var_exec(lower: &str) -> Option<String> {
     let mut assigned_vars: Vec<&str> = Vec::new();
     for raw_seg in lower.split(|c| matches!(c, ';' | '|' | '&' | '\n' | '\r')) {
         let seg = raw_seg.trim();
-        if seg.is_empty() {
+        if seg.is_empty() || !is_clean_shell_snippet(seg) {
             continue;
         }
         // Check command-position `$var` / `${var}` invocation matching a previously assigned variable
         let first_tok = seg.split_ascii_whitespace().next().unwrap_or("");
-        if first_tok.starts_with('$') && !assigned_vars.is_empty() {
+        if first_tok.starts_with('$')
+            && !assigned_vars.is_empty()
+            && first_tok.len() <= 128
+            && first_tok.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'$' | b'{' | b'}' | b'_' | b'/' | b'.' | b'-' | b'\'' | b'"')
+            })
+        {
             for &var in &assigned_vars {
                 let p1 = format!("${var}");
                 let p2 = format!("${{{var}}}");
-                if first_tok.contains(&p1) || first_tok.contains(&p2) {
+                let has_bounded_p1 = first_tok.match_indices(&p1).any(|(pos, _)| {
+                    let after = pos + p1.len();
+                    after == first_tok.len()
+                        || !first_tok.as_bytes()[after].is_ascii_alphanumeric()
+                            && first_tok.as_bytes()[after] != b'_'
+                });
+                if has_bounded_p1 || first_tok.contains(&p2) {
                     return Some(format!("var_exec={var} tok={}", truncate(first_tok, 32)));
                 }
             }
@@ -495,7 +582,11 @@ fn detect_shell_var_exec(lower: &str) -> Option<String> {
                 && lhs
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_');
-            if valid_var && !rhs.is_empty() && !rhs.starts_with('=') && assigned_vars.len() < 16 {
+            let clean_rhs = !rhs.is_empty()
+                && !rhs.starts_with('=')
+                && rhs.len() <= 256
+                && is_clean_shell_snippet(rhs);
+            if valid_var && clean_rhs && assigned_vars.len() < 16 {
                 assigned_vars.push(lhs);
             }
         }
@@ -659,7 +750,13 @@ fn looks_like_backtick_shell_command(inner: &str) -> bool {
         .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&' | '>' | '<'))
         .next()
         .unwrap_or("");
-    if first_tok.is_empty() || first_tok.len() > 64 {
+    if first_tok.is_empty()
+        || first_tok.len() > 64
+        || !first_tok.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'.' | b'-' | b'_' | b'$' | b'\'' | b'"' | b'\\' | b'?' | b'*' | b'{' | b'}' | b'=')
+        })
+    {
         return false;
     }
     let cleaned: String = first_tok
@@ -688,11 +785,11 @@ fn looks_like_backtick_shell_command(inner: &str) -> bool {
         return true;
     }
     // Shell variable execution / expansion / pipelines inside backticks (e.g. `$a`, `a=id;$a`, `cmd|sh`)
-    if inner.contains("$(")
-        || inner.contains("${")
-        || (inner.contains(';') && inner.contains('$'))
+    // Strictly require genuine shell syntax so packed telemetry blobs never FP!
+    if inner.contains("${")
         || inner.contains("/etc/")
         || inner.contains("/dev/tcp/")
+        || detect_shell_var_exec(&inner.to_ascii_lowercase()).is_some()
     {
         return true;
     }
@@ -724,10 +821,34 @@ fn extract_command_substitution(
         }
         if let Some(end) = matched_end {
             let inner = s[start + 2..end].trim();
+            let first_word = inner
+                .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&' | '>' | '<'))
+                .next()
+                .unwrap_or("");
+            // Reject high-entropy packed bot telemetry gibberish inside `$(...)` like `$(B&u%v:Aeh)`
+            let first_word_valid = !first_word.is_empty()
+                && first_word.len() <= 96
+                && first_word.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'/' | b'.' | b'-' | b'_' | b'$' | b'\'' | b'"' | b'\\' | b'?' | b'*' | b'{')
+                })
+                && (inner.contains(' ')
+                    || inner.contains('\t')
+                    || inner.starts_with('/')
+                    || inner.contains('$')
+                    || inner.contains('\'')
+                    || inner.contains('"')
+                    || inner.contains('\\')
+                    || inner.contains('?')
+                    || match_known_cmd_name(&first_word.to_ascii_lowercase()).is_some()
+                    || inner.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/')
+                    }));
             let valid = !inner.is_empty()
                 && inner.len() <= 512
                 && inner.bytes().filter(|&b| b == b'\n').count() < 3
                 && is_clean_shell_snippet(inner)
+                && first_word_valid
                 && inner
                     .bytes()
                     .next()
@@ -1215,6 +1336,7 @@ mod tests {
             "Run `npm install` before starting",
             "query PostComments($postId: ID!) {\n  postComments(postId: $postId) {\n    id\n    name\n  }\n}",
             "telemetry $'\\¦non-ascii\\Û' and $\"\\¦utf8\" safe",
+            "`cuK}4ZtWa*xnr%MKy] iNX#;36[*aK[u26Wpb0(K=<$(B&u%v:Aeh)2%aW!O@BV^`",
         ] {
             assert!(
                 inspect_rce("json.field", benign).is_none(),

@@ -9,15 +9,18 @@
 //! - Silent deterministic Sinkhole responses with optional context-drain payload for confirmed AI agents
 //! - Offline `import_yarx_pocs()` converter turning Xray YAML POCs into hot-reloadable TOML traps
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
+use crate::normalize::contains_ascii_ignore_case;
 use crate::types::RequestContext;
 use anyhow::Result;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use base64::Engine;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_secret};
@@ -317,6 +320,10 @@ pub struct CompiledDeceptionPack {
     pub sinkhole: SinkholeConfig,
     pub lures: Vec<LureDef>,
     pub traps: Vec<CompiledTrap>,
+    /// O(1) index of traps constrained by exact `path_lower` -> sorted indices into `traps`
+    exact_path_traps: HashMap<String, Vec<usize>>,
+    /// Traps without an exact `path_lower` (prefix/regex/body/header-only), in specificity order
+    general_trap_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,6 +430,16 @@ impl CompiledDeceptionPack {
             (rank, std::cmp::Reverse(matcher_len))
         });
 
+        let mut exact_path_traps: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut general_trap_indices: Vec<usize> = Vec::new();
+        for (idx, t) in traps.iter().enumerate() {
+            if let Some(ref exact) = t.path_lower {
+                exact_path_traps.entry(exact.clone()).or_default().push(idx);
+            } else {
+                general_trap_indices.push(idx);
+            }
+        }
+
         Ok(Self {
             fingerprint: cfg.fingerprint,
             strip_headers_lower,
@@ -430,6 +447,8 @@ impl CompiledDeceptionPack {
             sinkhole: cfg.sinkhole,
             lures,
             traps,
+            exact_path_traps,
+            general_trap_indices,
         })
     }
 
@@ -453,14 +472,27 @@ impl CompiledDeceptionPack {
         stealth_scanners_only: bool,
         is_classic_scanner: bool,
     ) -> Option<DeceptionResponse> {
-        let path_lower = canonical_path.to_ascii_lowercase();
+        if self.traps.is_empty() {
+            return None;
+        }
+        let path_lower: Cow<'_, str> = if canonical_path.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(canonical_path.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(canonical_path)
+        };
         let raw_path = req
             .raw_uri
             .split_once('?')
             .map(|(p, _)| p)
             .filter(|p| !p.is_empty())
             .unwrap_or(&req.path);
-        let raw_path_lower = raw_path.to_ascii_lowercase();
+        let raw_path_lower: Cow<'_, str> = if raw_path == canonical_path {
+            Cow::Borrowed(path_lower.as_ref())
+        } else if raw_path.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(raw_path.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(raw_path)
+        };
         let decoded_raw_path = if raw_path.contains('%') {
             Some(percent_decode_loose(raw_path, false))
         } else {
@@ -468,29 +500,48 @@ impl CompiledDeceptionPack {
         };
         let decoded_raw_path_lower = decoded_raw_path.as_deref().map(str::to_ascii_lowercase);
 
-        let body_cow = req.body_str();
-        let decoded_query_pct = if req.query.contains('%') {
-            Some(percent_decode_loose(&req.query, false))
+        // Collect only candidate trap indices via O(1) exact-path lookup + non-exact traps,
+        // preserving the exact specificity sort order of `self.traps`.
+        let mut candidate_indices: Vec<usize> = Vec::new();
+        if let Some(list) = self.exact_path_traps.get(path_lower.as_ref()) {
+            candidate_indices.extend_from_slice(list);
+        }
+        if raw_path_lower.as_ref() != path_lower.as_ref() {
+            if let Some(list) = self.exact_path_traps.get(raw_path_lower.as_ref()) {
+                candidate_indices.extend_from_slice(list);
+            }
+        }
+        if let Some(ref dp) = decoded_raw_path_lower {
+            if dp.as_str() != path_lower.as_ref() && dp.as_str() != raw_path_lower.as_ref() {
+                if let Some(list) = self.exact_path_traps.get(dp.as_str()) {
+                    candidate_indices.extend_from_slice(list);
+                }
+            }
+        }
+        let use_merged = !candidate_indices.is_empty();
+        if use_merged {
+            candidate_indices.extend_from_slice(&self.general_trap_indices);
+            candidate_indices.sort_unstable();
+            candidate_indices.dedup();
+        }
+        let trap_slice: &[usize] = if use_merged {
+            &candidate_indices
         } else {
-            None
+            &self.general_trap_indices
         };
-        let decoded_query_form = if req.query.contains('%') || req.query.contains('+') {
-            Some(percent_decode_loose(&req.query, true))
-        } else {
-            None
-        };
-        let decoded_body_pct = if body_cow.contains('%') {
-            Some(percent_decode_loose(body_cow.as_ref(), false))
-        } else {
-            None
-        };
-        let decoded_body_form = if body_cow.contains('%') || body_cow.contains('+') {
-            Some(percent_decode_loose(body_cow.as_ref(), true))
-        } else {
-            None
-        };
+        if trap_slice.is_empty() {
+            return None;
+        }
 
-        'trap_loop: for trap in &self.traps {
+        // Lazily compute body/query decodes ONLY if a trap actually passes method & path filters
+        let mut body_cow: Option<Cow<'_, str>> = None;
+        let mut decoded_query_pct: Option<Option<String>> = None;
+        let mut decoded_query_form: Option<Option<String>> = None;
+        let mut decoded_body_pct: Option<Option<String>> = None;
+        let mut decoded_body_form: Option<Option<String>> = None;
+
+        'trap_loop: for &trap_idx in trap_slice {
+            let trap = &self.traps[trap_idx];
             if stealth_scanners_only && !is_classic_scanner && trap.raw.scanner_only {
                 continue;
             }
@@ -502,27 +553,27 @@ impl CompiledDeceptionPack {
                     continue;
                 }
             }
-            let mut vars: HashMap<String, String> = HashMap::new();
 
             if let Some(ref exact) = trap.path_lower {
-                let matched = &path_lower == exact
-                    || &raw_path_lower == exact
+                let matched = path_lower.as_ref() == exact.as_str()
+                    || raw_path_lower.as_ref() == exact.as_str()
                     || decoded_raw_path_lower.as_deref() == Some(exact.as_str());
                 if !matched {
                     continue;
                 }
             }
             if let Some(ref pref) = trap.path_prefix_lower {
-                let matched = path_lower.starts_with(pref)
-                    || raw_path_lower.starts_with(pref)
+                let matched = path_lower.starts_with(pref.as_str())
+                    || raw_path_lower.starts_with(pref.as_str())
                     || decoded_raw_path_lower
                         .as_deref()
-                        .map(|p| p.starts_with(pref))
+                        .map(|p| p.starts_with(pref.as_str()))
                         .unwrap_or(false);
                 if !matched {
                     continue;
                 }
             }
+            let mut vars: HashMap<String, String> = HashMap::new();
             if let Some(ref re) = trap.path_regex {
                 let caps = re
                     .captures(canonical_path)
@@ -534,20 +585,49 @@ impl CompiledDeceptionPack {
                 }
             }
             if let Some(ref re) = trap.query_regex {
+                let dqp = decoded_query_pct.get_or_insert_with(|| {
+                    if req.query.contains('%') {
+                        Some(percent_decode_loose(&req.query, false))
+                    } else {
+                        None
+                    }
+                });
+                let dqf = decoded_query_form.get_or_insert_with(|| {
+                    if req.query.contains('%') || req.query.contains('+') {
+                        Some(percent_decode_loose(&req.query, true))
+                    } else {
+                        None
+                    }
+                });
                 let caps = re
                     .captures(&req.query)
-                    .or_else(|| decoded_query_pct.as_deref().and_then(|q| re.captures(q)))
-                    .or_else(|| decoded_query_form.as_deref().and_then(|q| re.captures(q)));
+                    .or_else(|| dqp.as_deref().and_then(|q| re.captures(q)))
+                    .or_else(|| dqf.as_deref().and_then(|q| re.captures(q)));
                 match caps {
                     Some(c) => collect_named_captures(re, &c, &mut vars),
                     None => continue,
                 }
             }
             if let Some(ref re) = trap.body_regex {
+                let b_str = body_cow.get_or_insert_with(|| req.body_str());
+                let dbp = decoded_body_pct.get_or_insert_with(|| {
+                    if b_str.contains('%') {
+                        Some(percent_decode_loose(b_str.as_ref(), false))
+                    } else {
+                        None
+                    }
+                });
+                let dbf = decoded_body_form.get_or_insert_with(|| {
+                    if b_str.contains('%') || b_str.contains('+') {
+                        Some(percent_decode_loose(b_str.as_ref(), true))
+                    } else {
+                        None
+                    }
+                });
                 let caps = re
-                    .captures(body_cow.as_ref())
-                    .or_else(|| decoded_body_pct.as_deref().and_then(|b| re.captures(b)))
-                    .or_else(|| decoded_body_form.as_deref().and_then(|b| re.captures(b)));
+                    .captures(b_str.as_ref())
+                    .or_else(|| dbp.as_deref().and_then(|b| re.captures(b)))
+                    .or_else(|| dbf.as_deref().and_then(|b| re.captures(b)));
                 match caps {
                     Some(c) => collect_named_captures(re, &c, &mut vars),
                     None => continue,
@@ -877,28 +957,44 @@ impl CanarySigner {
     /// Every call returns a cryptographically distinct UUID v4 with zero recognizable prefix (`nw_`),
     /// yet verifies back to the exact same entity in O(1) with < 1e-10 false positive rate.
     pub fn issue_stealth_uuid(&self, entity_hash: u64) -> String {
-        let bytes = self.encrypt_stealth_16(entity_hash);
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bytes = self.encrypt_stealth_16_at(entity_hash, now_secs);
         format_uuid_v4(&bytes)
     }
 
     /// Issue a zero-tell, per-emit salted encrypted 32-char lowercase hex token (ideal for `ETag: "<hex>"`).
     pub fn issue_stealth_hex(&self, entity_hash: u64) -> String {
-        let bytes = self.encrypt_stealth_16(entity_hash);
-        format_hex_16(&bytes)
-    }
-
-    fn encrypt_stealth_16(&self, entity_hash: u64) -> [u8; 16] {
-        static SALT_COUNTER: AtomicUsize = AtomicUsize::new(1);
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let bytes = self.encrypt_stealth_16_at(entity_hash, now_secs);
+        format_hex_16(&bytes)
+    }
+
+    /// Issue a freshly salted `(stealth_uuid, stealth_etag_hex)` pair with a single timestamp read.
+    pub fn issue_stealth_pair(&self, entity_hash: u64) -> (String, String) {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let uuid_bytes = self.encrypt_stealth_16_at(entity_hash, now_secs);
+        let hex_bytes = self.encrypt_stealth_16_at(entity_hash, now_secs);
+        (format_uuid_v4(&uuid_bytes), format_hex_16(&hex_bytes))
+    }
+
+    fn encrypt_stealth_16_at(&self, entity_hash: u64, now_secs: u64) -> [u8; 16] {
+        static SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
         let entity_48 = entity_hash & CANARY_ENTITY_MASK_48;
         let ts_24 = now_secs & 0x00ff_ffff;
-        let u = uuid::Uuid::new_v4();
-        let ub = u.as_bytes();
-        let c = SALT_COUNTER.fetch_add(1, Ordering::Relaxed) as u16;
-        let salt_16 = (u16::from_be_bytes([ub[0], ub[1]]) ^ c) as u64;
+        let c = SALT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut salt_in = [0u8; 16];
+        salt_in[0..8].copy_from_slice(&c.to_be_bytes());
+        salt_in[8..16].copy_from_slice(&entity_hash.to_be_bytes());
+        let salt_16 = (xxh3_64_with_secret(&salt_in, &self.secret) ^ c) & 0xffff;
 
         let mac_34 = self.stealth_mac_34(entity_48, ts_24, salt_16);
         let mut l = (entity_48 << 13) | ((ts_24 >> 11) & 0x1fff);
@@ -1963,76 +2059,95 @@ fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
 /// Detect strictly classic fingerprint / vulnerability scanners (EHole, ObserverWard, WhatWeb,
 /// Wappalyzer, Nuclei, Xray, Fscan, Nikto, FFUF, Gobuster, etc.) — distinct from headless/AI browsers
 /// and LLM pentest agents using normal UAs or `curl`/`python`.
+fn classic_scanners_ac() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build([
+                "ehole",
+                "observer_ward",
+                "observerward",
+                "whatweb",
+                "wappalyzer",
+                "tidefinger",
+                "nuclei",
+                "xray",
+                "afrog",
+                "fscan",
+                "goby",
+                "sqlmap",
+                "nikto",
+                "dirsearch",
+                "ffuf",
+                "gobuster",
+                "feroxbuster",
+                "acunetix",
+                "nessus",
+                "masscan",
+                "zgrab",
+                "nmap",
+                "wpscan",
+            ])
+            .expect("valid classic scanners AC")
+    })
+}
+
+fn headless_uas_ac() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build([
+                "headlesschrome",
+                "playwright",
+                "puppeteer",
+                "browser-use",
+                "stagehand",
+            ])
+            .expect("valid headless UAs AC")
+    })
+}
+
 pub fn is_classic_fingerprint_scanner_ua(req: &RequestContext) -> bool {
     let ua = req.header("user-agent").unwrap_or("");
     if ua.is_empty() {
         return false;
     }
-    let l = ua.to_ascii_lowercase();
     // Distinguish ProjectDiscovery `httpx` scanner from Python's `python-httpx` HTTP library
-    if (l.starts_with("httpx") || l.contains("httpx -") || l.contains("projectdiscovery"))
-        && !l.contains("python-httpx")
+    if (crate::normalize::starts_with_ascii_ignore_case(ua, "httpx")
+        || contains_ascii_ignore_case(ua, "httpx -")
+        || contains_ascii_ignore_case(ua, "projectdiscovery"))
+        && !contains_ascii_ignore_case(ua, "python-httpx")
     {
         return true;
     }
-    const CLASSIC_SCANNERS: &[&str] = &[
-        "ehole",
-        "observer_ward",
-        "observerward",
-        "whatweb",
-        "wappalyzer",
-        "tidefinger",
-        "nuclei",
-        "xray",
-        "afrog",
-        "fscan",
-        "goby",
-        "sqlmap",
-        "nikto",
-        "dirsearch",
-        "ffuf",
-        "gobuster",
-        "feroxbuster",
-        "acunetix",
-        "nessus",
-        "masscan",
-        "zgrab",
-        "nmap",
-        "wpscan",
-    ];
-    CLASSIC_SCANNERS.iter().any(|sig| l.contains(sig))
+    classic_scanners_ac().is_match(ua)
+}
+
+/// Headless/spoofed browser UA check (without repeating `is_classic_fingerprint_scanner_ua`).
+pub fn is_headless_or_spoofed_ua(req: &RequestContext) -> bool {
+    let ua = req.header("user-agent").unwrap_or("");
+    if ua.is_empty() {
+        return false;
+    }
+    if headless_uas_ac().is_match(ua) {
+        return true;
+    }
+    // Spoofed modern Chrome lacking all browser coherence headers (check header absence first: zero alloc)
+    req.header("accept-language").is_none()
+        && req.header("sec-fetch-mode").is_none()
+        && req.header("sec-ch-ua").is_none()
+        && contains_ascii_ignore_case(ua, "mozilla/5.0")
+        && (contains_ascii_ignore_case(ua, "chrome/12")
+            || contains_ascii_ignore_case(ua, "chrome/13")
+            || contains_ascii_ignore_case(ua, "chrome/14"))
 }
 
 /// Detect whether a request comes from a fingerprint / vulnerability scanner or automation tool
 /// (distinct from normal browsers & clean business API clients).
 pub fn is_recon_or_scanner_ua(req: &RequestContext) -> bool {
-    if is_classic_fingerprint_scanner_ua(req) {
-        return true;
-    }
-    let ua = req.header("user-agent").unwrap_or("");
-    if !ua.is_empty() {
-        let l = ua.to_ascii_lowercase();
-        const HEADLESS_UAS: &[&str] = &[
-            "headlesschrome",
-            "playwright",
-            "puppeteer",
-            "browser-use",
-            "stagehand",
-        ];
-        if HEADLESS_UAS.iter().any(|sig| l.contains(sig)) {
-            return true;
-        }
-        // Spoofed modern Chrome lacking all browser coherence headers
-        if l.contains("mozilla/5.0")
-            && (l.contains("chrome/12") || l.contains("chrome/13") || l.contains("chrome/14"))
-            && req.header("accept-language").is_none()
-            && req.header("sec-fetch-mode").is_none()
-            && req.header("sec-ch-ua").is_none()
-        {
-            return true;
-        }
-    }
-    false
+    is_classic_fingerprint_scanner_ua(req) || is_headless_or_spoofed_ua(req)
 }
 
 fn pack_122_into_uuid_v4(bits: u128) -> [u8; 16] {

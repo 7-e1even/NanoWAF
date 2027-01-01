@@ -1,5 +1,7 @@
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use crate::normalize::truncate;
 use crate::types::{Finding, Layer, Severity};
+use std::sync::OnceLock;
 
 /// Industrial-grade SQL lexical token types covering MySQL, PostgreSQL, MSSQL, Oracle, and SQLite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,27 +156,108 @@ const SQL_ANCHORS: &[&str] = &[
     "copy ",
 ];
 
+/// Mathematically sound necessary-condition prefilter for `evaluate_tokens`:
+/// Every SQLi detection rule in `evaluate_tokens` (UNION, stacked DDL/DML, high-risk SQL functions,
+/// WAITFOR, COPY PROGRAM, MSSQL XP, schema/OUTFILE, CASE/HAVING, boolean AND/OR/XOR/&&/||, subquery SELECT)
+/// requires at least one of these ASCII case-insensitive substrings — except Rule 6 (quote breakout + comment),
+/// which is checked explicitly right alongside it.
+fn sqli_prefilter_ac() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build([
+                "union",
+                "select",
+                "and",
+                "or",
+                "&&",
+                "||",
+                "sleep",
+                "benchmark",
+                "pg_",
+                "extractvalue",
+                "updatexml",
+                "load_file",
+                "dbms_",
+                "utl_",
+                "xp_",
+                "sp_oacreate",
+                "openrowset",
+                "lo_import",
+                "lo_export",
+                "gtid_subset",
+                "waitfor",
+                "copy",
+                "into",
+                "information_schema",
+                "sqlite_",
+                "all_tab",
+                "user_tab",
+                "dba_tab",
+                "case",
+                "having",
+                "insert",
+                "update",
+                "delete",
+                "drop",
+                "alter",
+                "create",
+                "truncate",
+                "exec",
+                "declare",
+                "shutdown",
+            ])
+            .expect("valid SQLi prefilter AC")
+    })
+}
+
 /// Deterministic multi-context semantic SQLi analyzer (anchor-sliced for large payloads).
 pub fn inspect_sqli(location: &str, input: &str) -> Option<Finding> {
     if input.len() < 3 {
         return None;
     }
 
-    let has_sql_trigger = input.bytes().any(|b| {
-        matches!(
-            b,
-            b'\'' | b'"' | b'=' | b';' | b'(' | b'-' | b'#' | b'/' | b' ' | b'\t' | b'\n' | b'$'
-        )
-    });
+    let mut has_sql_trigger = false;
+    let mut has_quote = false;
+    let mut has_comment_char = false;
+    for &b in input.as_bytes() {
+        match b {
+            b'\'' | b'"' => {
+                has_sql_trigger = true;
+                has_quote = true;
+            }
+            b'-' | b'#' | b'/' => {
+                has_sql_trigger = true;
+                has_comment_char = true;
+            }
+            b'=' | b';' | b'(' | b' ' | b'\t' | b'\n' | b'$' => {
+                has_sql_trigger = true;
+            }
+            _ => {}
+        }
+    }
     if !has_sql_trigger {
         return None;
     }
 
-    // Compute external search-URL context on the FULL input before anchor slicing!
+    // Zero-allocation mathematically sound prefilter: skip tokenization unless a required keyword
+    // or a quote-breakout + comment starter (`--`, `#`, `/*`) is present.
+    let maybe_quote_comment = has_quote
+        && has_comment_char
+        && (input.contains("--") || input.contains('#') || input.contains("/*"));
+    if !maybe_quote_comment && !sqli_prefilter_ac().is_match(input) {
+        return None;
+    }
+
+    // Compute external search-URL & binary-string-extract context on the FULL input before anchor slicing!
     let is_external_search_url = looks_like_external_search_url(input);
+    let is_binary_extract = location.contains(".strings[");
     let windows = extract_anchor_windows(input, 4096, 512, SQL_ANCHORS);
     for slice in windows {
-        if let Some(f) = inspect_sqli_slice(location, slice, is_external_search_url) {
+        if let Some(f) =
+            inspect_sqli_slice(location, slice, is_external_search_url, is_binary_extract)
+        {
             return Some(f);
         }
     }
@@ -185,7 +268,12 @@ fn inspect_sqli_slice(
     location: &str,
     input: &str,
     is_external_search_url: bool,
+    is_binary_extract: bool,
 ) -> Option<Finding> {
+    // Reject compressed binary blobs accidentally stored inside JSON/raw bodies (e.g. zlib telemetry)
+    if crate::normalize::looks_actually_binary_str(input) {
+        return None;
+    }
     let contexts = [
         QuoteContext::None,
         QuoteContext::SingleQuote,
@@ -217,9 +305,13 @@ fn inspect_sqli_slice(
             continue;
         }
 
-        if let Some((rule_id, score, severity, explanation, fp)) =
-            evaluate_tokens(&tokens, ctx, is_external_search_url, input.contains("/*!"))
-        {
+        if let Some((rule_id, score, severity, explanation, fp)) = evaluate_tokens(
+            &tokens,
+            ctx,
+            is_external_search_url,
+            is_binary_extract,
+            input.contains("/*!"),
+        ) {
             let trace = format!(
                 "ctx={} fp={} tokens=[{}]",
                 ctx.label(),
@@ -285,13 +377,23 @@ fn is_quoted_non_ascii_prose_example(tokens: &[Token]) -> bool {
 }
 
 /// Detect benign external search-engine / documentation search URLs (`https://.../search?...`)
-/// that carry SQL documentation/query strings without SQL breakout comments or dangerous SQLi payloads.
+/// — including when wrapped inside binary/protobuf telemetry frames — that carry search queries
+/// without SQL breakout comments or dangerous SQLi payloads.
 fn looks_like_external_search_url(input: &str) -> bool {
     let trimmed = input.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+    let has_http_prefix = crate::normalize::starts_with_ascii_ignore_case(trimmed, "http://")
+        || crate::normalize::starts_with_ascii_ignore_case(trimmed, "https://");
+    let has_embedded_search_url = !has_http_prefix
+        && (crate::normalize::contains_ascii_ignore_case(trimmed, "https://")
+            || crate::normalize::contains_ascii_ignore_case(trimmed, "http://"))
+        && (crate::normalize::contains_ascii_ignore_case(trimmed, "/search?")
+            || crate::normalize::contains_ascii_ignore_case(trimmed, "/s?q=")
+            || crate::normalize::contains_ascii_ignore_case(trimmed, "/s?wd=")
+            || crate::normalize::contains_ascii_ignore_case(trimmed, "/query?q="));
+    if !has_http_prefix && !has_embedded_search_url {
         return false;
     }
+    let lower = trimmed.to_ascii_lowercase();
     if lower.contains("/**/")
         || lower.contains("/*!")
         || lower.contains("'--")
@@ -303,7 +405,8 @@ fn looks_like_external_search_url(input: &str) -> bool {
     {
         return false;
     }
-    lower.contains("/search")
+    has_embedded_search_url
+        || lower.contains("/search")
         || lower.contains("/s?")
         || lower.contains("/query?")
         || lower.contains("?q=")
@@ -870,6 +973,7 @@ fn evaluate_tokens(
     tokens: &[Token],
     ctx: QuoteContext,
     is_external_search_url: bool,
+    is_binary_extract: bool,
     has_mysql_version_comment: bool,
 ) -> Option<(&'static str, u32, Severity, String, String)> {
     let mut folded: Vec<&Token> = tokens
@@ -1275,7 +1379,20 @@ fn evaluate_tokens(
                 }
             };
 
-            if strong_boolean {
+            let looks_like_html_markup = matches!(ctx, QuoteContext::None)
+                && !has_trail_comment
+                && !has_subquery
+                && !has_func_call
+                && tokens.iter().filter(|t| t.text == "<" || t.text == ">").count() >= 4
+                && uppers.iter().any(|w| matches!(w.as_str(), "DIV" | "SPAN" | "CLASS" | "STYLE" | "HREF"));
+            if strong_boolean
+                && !looks_like_html_markup
+                && !(is_external_search_url
+                    && !has_trail_comment
+                    && !has_subquery
+                    && !has_func_call
+                    && !has_tautology)
+            {
                 return Some((
                     "L1-SQLI-BOOLEAN",
                     85,
@@ -1301,7 +1418,8 @@ fn evaluate_tokens(
                 fp,
             ));
         }
-        if folded.len() == 1
+        if !is_binary_extract
+            && folded.len() == 1
             && folded[0].kind == TokKind::String
             && tokens.len() >= 2
             && tokens[1].kind == TokKind::Comment
@@ -1318,17 +1436,48 @@ fn evaluate_tokens(
     }
 
     // 7. Embedded SQL Subquery `SELECT ... FROM ...` — require valid SQL injection entry context!
-    // Eliminates benign standalone SQL search queries like `SELECT * FROM users WHERE users.slug = 'user411' LIMIT 1;`
+    // Eliminates benign standalone SQL search queries & pasted SQL documentation paragraphs!
     if let Some(sel_pos) = uppers.iter().position(|w| w == "SELECT") {
         if let Some(from_offset) = uppers[sel_pos + 1..].iter().position(|w| w == "FROM") {
             let from_pos = sel_pos + 1 + from_offset;
             let between = &folded[sel_pos + 1..from_pos];
-            let has_sql_expr = between.iter().any(|t| {
-                matches!(
-                    t.kind,
-                    TokKind::Arith | TokKind::Function | TokKind::Variable | TokKind::Comma
-                ) || t.text == "*"
-            });
+            let between_uppers = &uppers[sel_pos + 1..from_pos];
+            let prose_doc_hits = uppers
+                .iter()
+                .filter(|w| {
+                    matches!(
+                        w.as_str(),
+                        "THE"
+                            | "THIS"
+                            | "THAT"
+                            | "YOUR"
+                            | "YOU"
+                            | "TRYING"
+                            | "FEATURE"
+                            | "CONSIDER"
+                            | "USING"
+                            | "PLEASE"
+                            | "CLUSTER"
+                            | "EXAMPLE"
+                            | "TUTORIAL"
+                    )
+                })
+                .count();
+            let looks_like_prose_projection = between.len() > 24
+                || prose_doc_hits >= 3
+                || between_uppers.iter().any(|w| {
+                    matches!(
+                        w.as_str(),
+                        "THE" | "THIS" | "THAT" | "YOUR" | "TRYING" | "FEATURE" | "CONSIDER"
+                    )
+                });
+            let has_sql_expr = !looks_like_prose_projection
+                && between.iter().any(|t| {
+                    matches!(
+                        t.kind,
+                        TokKind::Arith | TokKind::Function | TokKind::Variable | TokKind::Comma
+                    ) || t.text == "*"
+                });
             let has_trail_comment = has_trailing_comment_after(tokens, folded[sel_pos].line);
             let preceded_by_injection_boundary = sel_pos > 0
                 && matches!(
@@ -1457,7 +1606,10 @@ mod tests {
             "q:site:segmentfault.com union select 关键字怎么用,ig:3BE6C1D6",
             "https://segmentfault.com/search?q=union+select+关键字怎么用",
             "https://segmentfault.com/search?q=select+a,b+from+t+where+x=1",
+            "\x10\x14 https://example.com/search?q=select+a,b+from+users+where+status=1",
             "Inline Mathematics\n------------------\n\nInline mathematics can be written in 1 or 2 ways.",
+            "The feature you are trying to use requires a cluster; consider using SELECT col1, col2 FROM tbl WHERE id = 1 in this example tutorial.",
+            "<div class=\"card\" style=\"color:red\"><span>1 or 2</span></div>",
         ];
         for text in benign {
             assert!(

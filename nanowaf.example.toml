@@ -33,6 +33,14 @@ max_headers = 100
 max_header_bytes = 16384
 max_json_depth = 32
 
+# Optional async Forward-Confirmed Reverse DNS (FCrDNS) verification for search-engine crawlers
+# mode: "off" (default) | "allow" (exempt verified real bots from CAPTCHA/CC) | "strict" (also block fake bots with 403)
+[server.verify_bot]
+mode = "off"
+bots = ["google", "bing", "baidu", "yandex", "sogou"]
+timeout_ms = 1500
+cache_ttl_secs = 3600
+
 # Routes matched by port (if listen_ports is set), domain host, and longest path_prefix
 [[routes]]
 name = "default"

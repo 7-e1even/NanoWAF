@@ -1182,16 +1182,27 @@ pub fn evaluate_web_rules(
     req: &RequestContext,
     extraction: &ExtractionResult,
 ) -> (bool, Vec<Finding>, Option<Action>) {
+    if bundle.web_rules.is_empty() {
+        return (false, Vec::new(), None);
+    }
+
     let mut findings = Vec::new();
     let mut forced_action: Option<Action> = None;
 
     let body_cow = req.body_str();
-    let all_headers_joined: String = req
-        .headers
+    let needs_joined_headers = bundle
+        .web_rules
         .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .any(|r| r.conditions.iter().any(|c| c.raw.target == "headers"));
+    let all_headers_joined: String = if needs_joined_headers {
+        req.headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        String::new()
+    };
 
     for rule in &bundle.web_rules {
         if rule.conditions.is_empty() {
@@ -1306,8 +1317,8 @@ fn match_str(c: &CompiledCondition, text: &str) -> (bool, String) {
     }
     let matched = match c.raw.match_type.as_str() {
         "exact" => text.eq_ignore_ascii_case(&c.raw.pattern),
-        "prefix" => text.to_ascii_lowercase().starts_with(&c.pattern_lower),
-        "contains" => text.to_ascii_lowercase().contains(&c.pattern_lower),
+        "prefix" => crate::normalize::starts_with_ascii_ignore_case(text, &c.pattern_lower),
+        "contains" => crate::normalize::contains_ascii_ignore_case(text, &c.pattern_lower),
         "regex" => c
             .regex
             .as_ref()

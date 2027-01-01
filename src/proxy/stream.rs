@@ -3,7 +3,6 @@
 use crate::config::{
     format_host_port, parse_listen_host_port, LoadBalanceStrategy, StreamRouteConfig,
 };
-use crate::normalize::ip_matches_any_cidr;
 use crate::pipeline::NanoWafCore;
 use crate::proxy::proxy_protocol::parse_proxy_protocol_stream;
 use serde::Serialize;
@@ -218,10 +217,11 @@ fn spawn_stream_task(
                 }
 
                 // Optional PROXY Protocol parsing (ONLY trusted when direct TCP peer is in trusted_proxies!)
+                let ip_index = core.ip_index_for(&cfg);
                 let peer_ip_str = peer_addr.ip().to_string();
                 let trust_proxy_proto = route.proxy_protocol
-                    && !cfg.server.trusted_proxies.is_empty()
-                    && ip_matches_any_cidr(&peer_ip_str, &cfg.server.trusted_proxies);
+                    && !ip_index.trusted_proxies.is_empty()
+                    && ip_index.trusted_proxies.contains_str(&peer_ip_str);
                 let (client_ip, mut client_io) = if trust_proxy_proto {
                     match parse_proxy_protocol_stream(stream, Duration::from_secs(3)).await {
                         Ok((hdr, prefixed)) => {
@@ -237,18 +237,18 @@ fn spawn_stream_task(
                     (peer_ip_str, StreamClient::Plain(stream))
                 };
 
-                // Enforce NanoWAF IP allowlist / denylist at L4 edge
-                let allowlist = cfg.effective_allowlist();
-                let allowed = !allowlist.is_empty() && ip_matches_any_cidr(&client_ip, &allowlist);
-                if !allowed {
-                    let denylist = cfg.effective_denylist();
-                    if !denylist.is_empty() && ip_matches_any_cidr(&client_ip, &denylist) {
-                        warn!(
-                            "L4 stream `{}` dropped connection from denylisted IP {client_ip}",
-                            route.name
-                        );
-                        return;
-                    }
+                // Enforce NanoWAF IP allowlist / denylist at L4 edge (O(32)/O(128) Radix Trie)
+                let allowed = !ip_index.allowlist.is_empty()
+                    && ip_index.allowlist.contains_str(&client_ip);
+                if !allowed
+                    && !ip_index.denylist.is_empty()
+                    && ip_index.denylist.contains_str(&client_ip)
+                {
+                    warn!(
+                        "L4 stream `{}` dropped connection from denylisted IP {client_ip}",
+                        route.name
+                    );
+                    return;
                 }
 
                 let ordered = order_stream_upstreams(&route, &client_ip, &rr);

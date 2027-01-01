@@ -10,12 +10,13 @@ use crate::config::{
     CustomErrorPagesConfig, IpFeedGroup, RouteConfig, SiteAuthConfig, SiteCaptchaConfig,
     SiteDynamicConfig,
 };
-use crate::normalize::ip_matches_any_cidr;
+use crate::normalize::{ip_matches_any_cidr, CompiledIpIndex};
 use crate::proxy::vip::render_custom_html_template;
 use base64::Engine;
 use dashmap::DashMap;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -282,6 +283,17 @@ pub fn consume_challenge_nonce(nonce: &str) -> bool {
     let now = Instant::now();
     if store.len() > 20_000 {
         store.retain(|_, seen| now.duration_since(*seen) < Duration::from_secs(360));
+        if store.len() > 20_000 {
+            let excess = store.len() - 16_000;
+            let to_drop: Vec<String> = store
+                .iter()
+                .take(excess)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in to_drop {
+                store.remove(&k);
+            }
+        }
     }
     store.insert(nonce.to_string(), now).is_none()
 }
@@ -438,6 +450,82 @@ pub fn has_leading_zero_bits(hash: &[u8], bits: u8) -> bool {
 
 const BRAND_LOGO_SVG: &str = include_str!("../../assets/logo.svg");
 
+/// Strictly validate and normalize a post-challenge / post-login redirect target to a safe
+/// same-origin origin-form URI (`/...`, never `//...`, no backslashes, no control chars,
+/// no fragments, no malformed `%XX` escapes, and no percent-encoded CR/LF/NUL/backslash).
+/// Falls back to `"/"` on any ambiguous or dangerous input (inspired by `ngx_waf` redirect hardening).
+pub fn normalize_safe_redirect_uri(raw: &str) -> String {
+    if raw.is_empty() || raw.len() > 4096 {
+        return "/".to_string();
+    }
+    let bytes = raw.as_bytes();
+    if bytes[0] != b'/' || bytes.get(1) == Some(&b'/') {
+        return "/".to_string();
+    }
+    if bytes
+        .iter()
+        .any(|&b| b < 0x20 || b == 0x7f || b == b'\\' || b == b'#')
+    {
+        return "/".to_string();
+    }
+    // Validate every `%XX` escape strictly and reject encoded NUL/CR/LF or backslash.
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return "/".to_string();
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16).unwrap_or(0) as u8;
+            let lo = (bytes[i + 2] as char).to_digit(16).unwrap_or(0) as u8;
+            let decoded = (hi << 4) | lo;
+            if decoded == 0x00 || decoded == 0x0a || decoded == 0x0d || decoded == b'\\' {
+                return "/".to_string();
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    // Reject encoded scheme-relative trickery like `/%2fevil.com` in the leading path segment
+    let path_part = raw.split('?').next().unwrap_or(raw);
+    if path_part.len() >= 4 && path_part[1..4].eq_ignore_ascii_case("%2f") {
+        return "/".to_string();
+    }
+    let Ok(uri) = raw.parse::<http::Uri>() else {
+        return "/".to_string();
+    };
+    if uri.scheme().is_some()
+        || uri.authority().is_some()
+        || !uri.path().starts_with('/')
+        || uri.path().starts_with("//")
+    {
+        return "/".to_string();
+    }
+    raw.to_string()
+}
+
+/// Serialize a string as a safe inline `<script>` JavaScript double-quoted string literal.
+/// Immune to JS string breakout (`"`, `\`, `\r`, `\n`, U+2028/U+2029) and `</script>` breakout.
+pub fn js_string_literal(s: &str) -> String {
+    let json = serde_json::to_string(s).unwrap_or_else(|_| "\"/\"".to_string());
+    let mut out = String::with_capacity(json.len() + 8);
+    for ch in json.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\'' => out.push_str("\\u0027"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn build_captcha_page_with_mode(
     site_id: &str,
     site_name: &str,
@@ -457,7 +545,7 @@ pub fn build_captcha_page_with_mode(
     };
     let (nonce, ticket) = issue_challenge_ticket_with_mode(site_id, norm, client_ip, diff);
     let safe_site = html_escape(site_name);
-    let safe_redirect = html_escape(redirect_uri);
+    let js_redirect = js_string_literal(&normalize_safe_redirect_uri(redirect_uri));
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -492,7 +580,7 @@ pub fn build_captcha_page_with_mode(
 const NONCE = "{nonce}";
 const TICKET = "{ticket}";
 const DIFF = {diff};
-const REDIRECT = "{safe_redirect}";
+const REDIRECT = {js_redirect};
 const LOADED_AT = performance.now();
 function sha256(ascii) {{
   function rr(v, a) {{ return (v >>> a) | (v << (32 - a)); }}
@@ -578,7 +666,7 @@ pub fn build_captcha_page(
     let diff = difficulty.clamp(6, 20);
     let (nonce, ticket) = issue_challenge_ticket(site_id, client_ip, diff);
     let safe_site = html_escape(site_name);
-    let safe_redirect = html_escape(redirect_uri);
+    let js_redirect = js_string_literal(&normalize_safe_redirect_uri(redirect_uri));
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -616,7 +704,7 @@ pub fn build_captcha_page(
 const NONCE = "{nonce}";
 const TICKET = "{ticket}";
 const DIFF = {diff};
-const REDIRECT = "{safe_redirect}";
+const REDIRECT = {js_redirect};
 const LOADED_AT = performance.now();
 let pointerEvents = 0;
 let lastClickMeta = {{ trusted: false, nonzero: false }};
@@ -836,7 +924,7 @@ pub fn build_site_auth_page(site_name: &str, title: &str, redirect_uri: &str) ->
     } else {
         title
     });
-    let safe_redirect = html_escape(redirect_uri);
+    let js_redirect = js_string_literal(&normalize_safe_redirect_uri(redirect_uri));
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -876,6 +964,7 @@ pub fn build_site_auth_page(site_name: &str, title: &str, redirect_uri: &str) ->
   <div class="meta">Protected by NanoWAF • Access Gateway</div>
 </div>
 <script>
+const REDIRECT = {js_redirect};
 async function submitAuth(e) {{
   e.preventDefault();
   const err = document.getElementById('err');
@@ -886,11 +975,11 @@ async function submitAuth(e) {{
     body: JSON.stringify({{
       username: document.getElementById('u').value,
       password: document.getElementById('p').value,
-      redirect: '{safe_redirect}'
+      redirect: REDIRECT
     }})
   }});
   if (r.ok) {{
-    window.location.href = '{safe_redirect}' || '/';
+    window.location.href = REDIRECT || '/';
   }} else {{
     const j = await r.json().catch(() => ({{}}));
     err.textContent = j.error || 'Invalid username or password';
@@ -938,15 +1027,109 @@ pub struct CcBanInfo {
     pub remaining_secs: u64,
 }
 
-#[derive(Default)]
+pub const DEFAULT_CC_MAX_WINDOWS: usize = 100_000;
+pub const DEFAULT_CC_MAX_BANS: usize = 100_000;
+const MAX_CC_WINDOW_RETENTION_SECS: u64 = 1800;
+
 pub struct CcLimiter {
     windows: DashMap<String, VecDeque<Instant>>,
     bans: DashMap<String, (Instant, CcAction, String)>,
+    max_windows: usize,
+    max_bans: usize,
+    ops_counter: AtomicU64,
+}
+
+impl Default for CcLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CcLimiter {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(DEFAULT_CC_MAX_WINDOWS, DEFAULT_CC_MAX_BANS)
+    }
+
+    pub fn with_capacity(max_windows: usize, max_bans: usize) -> Self {
+        Self {
+            windows: DashMap::new(),
+            bans: DashMap::new(),
+            max_windows: max_windows.max(64),
+            max_bans: max_bans.max(64),
+            ops_counter: AtomicU64::new(0),
+        }
+    }
+
+    pub fn tracked_windows_count(&self) -> usize {
+        self.windows.len()
+    }
+
+    pub fn tracked_bans_count(&self) -> usize {
+        self.bans.len()
+    }
+
+    /// Sweep expired sliding windows and expired bans (called periodically by background scheduler
+    /// and lazily when maps approach capacity bounds).
+    pub fn prune_expired(&self) {
+        let now = Instant::now();
+        let max_retention = Duration::from_secs(MAX_CC_WINDOW_RETENTION_SECS);
+        self.windows.retain(|_, q| {
+            q.back()
+                .is_some_and(|&last_ts| now.duration_since(last_ts) <= max_retention)
+        });
+        self.bans.retain(|_, (until, _, _)| now < *until);
+    }
+
+    fn ensure_window_capacity(&self, key: &str, now: Instant) {
+        if self.windows.len() < self.max_windows || self.windows.contains_key(key) {
+            return;
+        }
+        let max_retention = Duration::from_secs(MAX_CC_WINDOW_RETENTION_SECS);
+        self.windows.retain(|_, q| {
+            q.back()
+                .is_some_and(|&last_ts| now.duration_since(last_ts) <= max_retention)
+        });
+        if self.windows.len() >= self.max_windows {
+            // Under live random-IP / random-cookie flood, evict oldest ~20% entries so memory stays strictly bounded.
+            let target = (self.max_windows * 4) / 5;
+            let to_evict = self.windows.len().saturating_sub(target).max(1);
+            let mut candidates: Vec<(Instant, String)> = self
+                .windows
+                .iter()
+                .take(to_evict.saturating_mul(3).min(self.windows.len()))
+                .map(|e| (e.value().back().copied().unwrap_or(now), e.key().clone()))
+                .collect();
+            candidates.sort_unstable_by_key(|(ts, _)| *ts);
+            for (_, k) in candidates.into_iter().take(to_evict) {
+                self.windows.remove(&k);
+            }
+        }
+    }
+
+    fn ensure_ban_capacity(&self, key: &str, now: Instant) {
+        if self.bans.len() < self.max_bans || self.bans.contains_key(key) {
+            return;
+        }
+        self.bans.retain(|_, (until, _, _)| now < *until);
+        if self.bans.len() >= self.max_bans {
+            let target = (self.max_bans * 4) / 5;
+            let to_evict = self.bans.len().saturating_sub(target).max(1);
+            let mut candidates: Vec<(Instant, String)> = self
+                .bans
+                .iter()
+                .take(to_evict.saturating_mul(3).min(self.bans.len()))
+                .map(|e| (e.value().0, e.key().clone()))
+                .collect();
+            candidates.sort_unstable_by_key(|(until, _)| *until);
+            for (_, k) in candidates.into_iter().take(to_evict) {
+                self.bans.remove(&k);
+            }
+        }
+    }
+
+    fn insert_ban(&self, key: String, until: Instant, action: CcAction, rule_name: String, now: Instant) {
+        self.ensure_ban_capacity(&key, now);
+        self.bans.insert(key, (until, action, rule_name));
     }
 
     pub fn list_active_bans(&self) -> Vec<CcBanInfo> {
@@ -1059,7 +1242,42 @@ impl CcLimiter {
         extra_rules: &[CcRule],
         ip_groups: &[IpFeedGroup],
     ) -> Option<CcDecision> {
+        self.evaluate_rich_with_index(
+            route,
+            path,
+            client_ip,
+            ua,
+            cookie_header,
+            header_map,
+            query,
+            extra_rules,
+            ip_groups,
+            None,
+        )
+    }
+
+    /// Hot-path variant using precompiled `CompiledIpIndex` Radix Tries for O(32)/O(128) IP group lookups.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_rich_with_index(
+        &self,
+        route: &RouteConfig,
+        path: &str,
+        client_ip: &str,
+        ua: &str,
+        cookie_header: Option<&str>,
+        header_map: &HashMap<String, String>,
+        query: &str,
+        extra_rules: &[CcRule],
+        ip_groups: &[IpFeedGroup],
+        ip_index: Option<&CompiledIpIndex>,
+    ) -> Option<CcDecision> {
         let now = Instant::now();
+        // Low-overhead amortized periodic sweep every 8192 evaluations
+        if self.ops_counter.fetch_add(1, Ordering::Relaxed) & 0x1fff == 0x1fff {
+            if self.windows.len() > self.max_windows / 2 || self.bans.len() > self.max_bans / 2 {
+                self.prune_expired();
+            }
+        }
 
         // Check active per-site CC rule first
         if route.cc.enabled && route.cc.max_requests > 0 {
@@ -1086,10 +1304,19 @@ impl CcLimiter {
             if !cc_rule_matches_site(rule, route) {
                 continue;
             }
-            if cc_ip_is_exempt(client_ip, &rule.exempt_ip_groups, ip_groups) {
+            let exempt = match ip_index {
+                Some(idx) => idx.matches_any_group(client_ip, &rule.exempt_ip_groups),
+                None => cc_ip_is_exempt(client_ip, &rule.exempt_ip_groups, ip_groups),
+            };
+            if exempt {
                 continue;
             }
-            if !cc_ip_matches_group(client_ip, rule.ip_group_id.as_deref(), ip_groups) {
+            let group_hit = match (ip_index, rule.ip_group_id.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+                (_, None) => true,
+                (Some(idx), Some(gid)) => idx.matches_group(client_ip, gid),
+                (None, Some(gid)) => cc_ip_matches_group(client_ip, Some(gid), ip_groups),
+            };
+            if !group_hit {
                 continue;
             }
             if !rule.user_agent_contains.trim().is_empty()
@@ -1160,6 +1387,36 @@ impl CcLimiter {
         extra_rules: &[CcRule],
         ip_groups: &[IpFeedGroup],
     ) -> Option<CcDecision> {
+        self.record_upstream_status_for_error_cc_with_index(
+            route,
+            path,
+            status_code,
+            client_ip,
+            ua,
+            cookie_header,
+            header_map,
+            query,
+            extra_rules,
+            ip_groups,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_upstream_status_for_error_cc_with_index(
+        &self,
+        route: &RouteConfig,
+        path: &str,
+        status_code: u16,
+        client_ip: &str,
+        ua: &str,
+        cookie_header: Option<&str>,
+        header_map: &HashMap<String, String>,
+        query: &str,
+        extra_rules: &[CcRule],
+        ip_groups: &[IpFeedGroup],
+        ip_index: Option<&CompiledIpIndex>,
+    ) -> Option<CcDecision> {
         let now = Instant::now();
         for rule in extra_rules {
             if !rule.enabled
@@ -1179,10 +1436,19 @@ impl CcLimiter {
             if !cc_rule_matches_site(rule, route) || !path_matches_prefix(path, &rule.path_prefix) {
                 continue;
             }
-            if cc_ip_is_exempt(client_ip, &rule.exempt_ip_groups, ip_groups) {
+            let exempt = match ip_index {
+                Some(idx) => idx.matches_any_group(client_ip, &rule.exempt_ip_groups),
+                None => cc_ip_is_exempt(client_ip, &rule.exempt_ip_groups, ip_groups),
+            };
+            if exempt {
                 continue;
             }
-            if !cc_ip_matches_group(client_ip, rule.ip_group_id.as_deref(), ip_groups) {
+            let group_hit = match (ip_index, rule.ip_group_id.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+                (_, None) => true,
+                (Some(idx), Some(gid)) => idx.matches_group(client_ip, gid),
+                (None, Some(gid)) => cc_ip_matches_group(client_ip, Some(gid), ip_groups),
+            };
+            if !group_hit {
                 continue;
             }
             if !rule.user_agent_contains.trim().is_empty()
@@ -1214,9 +1480,9 @@ impl CcLimiter {
                 // Ensure error-rate rules also persist Challenge bans for `ban_secs` so subsequent requests are challenged
                 if rule.action == CcAction::Challenge {
                     let ban_until = now + Duration::from_secs(ban_secs);
-                    self.bans.insert(rule_key, (ban_until, rule.action, rule.name.clone()));
+                    self.insert_ban(rule_key, ban_until, rule.action, rule.name.clone(), now);
                     if let Some(sbk) = site_ban_key {
-                        self.bans.insert(sbk, (ban_until, rule.action, rule.name.clone()));
+                        self.insert_ban(sbk, ban_until, rule.action, rule.name.clone(), now);
                     }
                 }
                 return Some(hit);
@@ -1240,7 +1506,7 @@ impl CcLimiter {
                     count: max_requests + 1,
                     limit: max_requests,
                     window_secs,
-                    ban_secs: ban.0.duration_since(now).as_secs(),
+                    ban_secs: ban.0.duration_since(now).as_secs().max(1),
                 });
             }
         }
@@ -1264,6 +1530,7 @@ impl CcLimiter {
             return Some(hit);
         }
 
+        self.ensure_window_capacity(key, now);
         let window = Duration::from_secs(window_secs);
         let cutoff = now.checked_sub(window).unwrap_or(now);
         let mut entry = self.windows.entry(key.to_string()).or_default();
@@ -1277,13 +1544,12 @@ impl CcLimiter {
         entry.push_back(now);
         let count = entry.len() as u32;
         if count > max_requests {
+            drop(entry);
             if ban_secs > 0 && action != CcAction::Challenge {
                 let until = now + Duration::from_secs(ban_secs);
-                self.bans
-                    .insert(key.to_string(), (until, action, rule_name.clone()));
+                self.insert_ban(key.to_string(), until, action, rule_name.clone(), now);
                 if let Some(sbk) = site_ban_key {
-                    self.bans
-                        .insert(sbk.to_string(), (until, action, rule_name.clone()));
+                    self.insert_ban(sbk.to_string(), until, action, rule_name.clone(), now);
                 }
             }
             return Some(CcDecision {
@@ -1729,5 +1995,134 @@ mod tests {
         assert!(!crate::config::verify_password("", ""));
         assert!(!crate::config::verify_password("anything", ""));
         assert!(!crate::config::verify_password("", "sha256$salt$deadbeef"));
+    }
+
+    #[test]
+    fn test_redirect_normalization_and_js_context_escaping() {
+        // Safe origin-form targets preserved
+        assert_eq!(normalize_safe_redirect_uri("/"), "/");
+        assert_eq!(
+            normalize_safe_redirect_uri("/dashboard?tab=1&next=%2Fhome"),
+            "/dashboard?tab=1&next=%2Fhome"
+        );
+
+        // Open redirects, backslashes, malformed escapes, CRLF, fragments, and schemes neutralized to "/"
+        for dangerous in [
+            "",
+            "//evil.example/phish",
+            "/\\evil.example/phish",
+            "/%2fevil.example",
+            "/%2Fevil.example",
+            "/%5cevil.example",
+            "https://evil.example/admin",
+            "javascript:alert(1)",
+            "/foo%0D%0AX-Bad:1",
+            "/foo%0aSet-Cookie:a=b",
+            "/foo%00bar",
+            "/foo%ZZ",
+            "/foo%2",
+            "/foo\r\nbar",
+            "/foo#frag",
+            " /leading-space",
+        ] {
+            assert_eq!(
+                normalize_safe_redirect_uri(dangerous),
+                "/",
+                "Dangerous redirect `{dangerous}` must be rejected"
+            );
+        }
+
+        // JS string literal escaping prevents </script> and quote/backslash breakout
+        let payload = r#""</script><script>alert(1)</script>\'"#;
+        let lit = js_string_literal(payload);
+        assert!(lit.starts_with('"') && lit.ends_with('"'));
+        assert!(!lit.contains("</script>"));
+        assert!(!lit.contains('<') && !lit.contains('>'));
+        assert!(!lit.contains('\''));
+
+        // Rendered edge pages neutralize open-redirect and script breakout payloads
+        let cap_html = build_captcha_page("s1", "demo", "1.2.3.4", 8, "//evil.example");
+        assert!(!cap_html.contains("//evil.example"));
+        assert!(cap_html.contains("const REDIRECT = \"/\";"));
+
+        let slide_html =
+            build_captcha_page_with_mode("s1", "demo", "slide", "1.2.3.4", 8, "/\\evil.example");
+        assert!(!slide_html.contains("evil.example"));
+        assert!(slide_html.contains("const REDIRECT = \"/\";"));
+
+        let auth_html = build_site_auth_page("demo", "Login", "/ok?a=\";alert(1)//</script>");
+        assert!(!auth_html.contains("</script><"));
+        assert!(!auth_html.contains("alert(1)//</script>"));
+
+        let wr_html = crate::proxy::vip::build_waiting_room_page(
+            "demo",
+            "req-1",
+            "1.2.3.4",
+            1,
+            10,
+            5,
+            5,
+            3,
+            "//evil.example/steal",
+            &CustomErrorPagesConfig::default(),
+        );
+        assert!(!wr_html.contains("evil.example"));
+        assert!(wr_html.contains("const REDIRECT = \"/\";"));
+    }
+
+    #[test]
+    fn test_cc_limiter_bounded_capacity_under_random_ip_flood() {
+        let limiter = CcLimiter::with_capacity(128, 128);
+        let mut route = RouteConfig {
+            id: "site-flood".into(),
+            name: "flood-app".into(),
+            ..RouteConfig::default()
+        };
+        route.cc.enabled = true;
+        route.cc.window_secs = 60;
+        route.cc.max_requests = 1;
+        route.cc.action = CcAction::Block;
+        route.cc.ban_secs = 300;
+
+        // Flood 1,000 unique IPs with 2 requests each (creating both window and ban pressure)
+        for i in 0..1000u32 {
+            let ip = format!("198.51.{}.{}", (i / 250) + 1, (i % 250) + 1);
+            let _ = limiter.evaluate(&route, "/", &ip, &[]);
+            let _ = limiter.evaluate(&route, "/", &ip, &[]);
+        }
+
+        // Memory stays strictly bounded at or below configured caps
+        assert!(
+            limiter.tracked_windows_count() <= 128,
+            "windows exceeded cap: {}",
+            limiter.tracked_windows_count()
+        );
+        assert!(
+            limiter.tracked_bans_count() <= 128,
+            "bans exceeded cap: {}",
+            limiter.tracked_bans_count()
+        );
+
+        // Fresh client still gets accurately rate-limited after eviction
+        let fresh_ip = "203.0.113.200";
+        assert!(limiter.evaluate(&route, "/", fresh_ip, &[]).is_none());
+        let blocked = limiter.evaluate(&route, "/", fresh_ip, &[]);
+        assert!(blocked.is_some());
+        assert_eq!(blocked.unwrap().action, CcAction::Block);
+    }
+
+    #[test]
+    fn test_challenge_verify_lockout_bounds() {
+        let core = crate::pipeline::NanoWafCore::new(crate::config::AppConfig::default());
+        let ip = "198.51.100.88";
+        assert!(core.check_edge_challenge_lockout(ip).is_none());
+        for _ in 0..14 {
+            assert!(core.record_edge_challenge_failure(ip).is_none());
+        }
+        let locked = core.record_edge_challenge_failure(ip);
+        assert!(locked.is_some());
+        assert!(core.check_edge_challenge_lockout(ip).is_some());
+        core.record_edge_challenge_success(ip);
+        assert!(core.check_edge_challenge_lockout(ip).is_none());
     }
 }

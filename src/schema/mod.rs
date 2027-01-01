@@ -985,15 +985,23 @@ impl AutoSchemaLearner {
             return None;
         }
         let client_hash = xxh3_64(req.client_ip.as_bytes());
-        let mut ep = self
-            .endpoints
-            .entry(extraction.route_template.clone())
-            .or_insert_with(|| LearnedEndpoint {
-                methods: HashSet::new(),
-                query_params: HashMap::new(),
-                json_params: HashMap::new(),
-            });
-        ep.methods.insert(req.method.to_ascii_uppercase());
+        let mut ep = match self.endpoints.get_mut(&extraction.route_template) {
+            Some(existing) => existing,
+            None => self
+                .endpoints
+                .entry(extraction.route_template.clone())
+                .or_insert_with(|| LearnedEndpoint {
+                    methods: HashSet::new(),
+                    query_params: HashMap::new(),
+                    json_params: HashMap::new(),
+                }),
+        };
+        if !ep.methods.contains(req.method.as_str()) {
+            let mu = req.method.to_ascii_uppercase();
+            if !ep.methods.contains(&mu) {
+                ep.methods.insert(mu);
+            }
+        }
 
         let mut findings = Vec::new();
         for field in &extraction.fields {
@@ -1013,7 +1021,7 @@ impl AutoSchemaLearner {
                 &mut ep.query_params
             };
 
-            if let Some(existing) = map.get(name) {
+            if let Some(existing) = map.get_mut(name) {
                 let quorum_met = existing.samples >= l2_cfg.profiler_min_samples
                     && existing.distinct_clients.len() >= l2_cfg.profiler_quorum_clients.max(1);
                 if quorum_met
@@ -1050,26 +1058,40 @@ impl AutoSchemaLearner {
                     });
                     continue;
                 }
+                // Single-lookup in-place benign observation
+                existing.samples = existing.samples.saturating_add(1);
+                existing.max_len = existing.max_len.max(val.len());
+                existing.lattice_type = existing.lattice_type.join(inferred);
+                if existing.distinct_clients.len() < 32 {
+                    existing.distinct_clients.insert(client_hash);
+                }
+                if existing.distinct_vals.len() <= 10
+                    && val.len() <= 32
+                    && !existing.distinct_vals.contains(val.as_str())
+                {
+                    existing.distinct_vals.insert(val.clone());
+                }
+                continue;
             }
 
             // Benign observation -> monotonically join into type lattice!
-            if map.len() < 64 || map.contains_key(name) {
-                let lp = map.entry(name.to_string()).or_insert_with(|| LearnedParam {
-                    samples: 0,
-                    max_len: 0,
-                    lattice_type: LatticeType::Bottom,
-                    distinct_clients: HashSet::with_capacity(8),
-                    distinct_vals: HashSet::with_capacity(8),
-                });
-                lp.samples = lp.samples.saturating_add(1);
-                lp.max_len = lp.max_len.max(val.len());
-                lp.lattice_type = lp.lattice_type.join(inferred);
-                if lp.distinct_clients.len() < 32 {
-                    lp.distinct_clients.insert(client_hash);
+            if map.len() < 64 {
+                let mut distinct_clients = HashSet::with_capacity(8);
+                distinct_clients.insert(client_hash);
+                let mut distinct_vals = HashSet::with_capacity(8);
+                if val.len() <= 32 {
+                    distinct_vals.insert(val.clone());
                 }
-                if lp.distinct_vals.len() <= 10 && val.len() <= 32 {
-                    lp.distinct_vals.insert(val.clone());
-                }
+                map.insert(
+                    name.to_string(),
+                    LearnedParam {
+                        samples: 1,
+                        max_len: val.len(),
+                        lattice_type: inferred,
+                        distinct_clients,
+                        distinct_vals,
+                    },
+                );
             }
         }
 

@@ -9,7 +9,10 @@ use crate::config::{
     bytes_to_hex, constant_time_eq, path_matches_prefix, CustomErrorPagesConfig, GlobalSsoConfig,
     RouteConfig, SiteHeaderRule, SiteTamperConfig, SiteWaitingRoomConfig,
 };
-use crate::proxy::gates::{extract_cookie, hmac_sha256_hex, html_escape, now_unix_secs};
+use crate::proxy::gates::{
+    extract_cookie, hmac_sha256_hex, html_escape, js_string_literal, normalize_safe_redirect_uri,
+    now_unix_secs,
+};
 use crate::telemetry::SavedReport;
 use base64::Engine;
 use dashmap::DashMap;
@@ -272,7 +275,7 @@ pub fn build_waiting_room_page(
         );
     }
     let safe_site = html_escape(site_name);
-    let safe_redirect = html_escape(redirect_uri);
+    let js_redirect = js_string_literal(&normalize_safe_redirect_uri(redirect_uri));
     let accent = safe_css_color(&pages.accent_color);
     let pct = if queue_len == 0 {
         95
@@ -318,7 +321,7 @@ pub fn build_waiting_room_page(
   <div class="meta">Protected by NanoWAF Waiting Room</div>
 </div>
 <script>
-const REDIRECT = "{safe_redirect}";
+const REDIRECT = {js_redirect};
 async function poll() {{
   try {{
     const res = await fetch('{WAITING_ROOM_STATUS_PATH}?target=' + encodeURIComponent(REDIRECT), {{ credentials: 'same-origin' }});

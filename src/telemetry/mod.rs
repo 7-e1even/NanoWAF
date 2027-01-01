@@ -41,6 +41,7 @@ pub struct SiteTrafficCounter {
 
 #[derive(Default)]
 struct AnalyticsInner {
+    last_prune_sec: u64,
     /// unix_sec -> request count (rolling 90s for 1s QPS chart)
     qps_sec_buckets: BTreeMap<u64, u64>,
     /// unix_min -> { requests, blocked, deceived } (rolling 1440m = 24h)
@@ -318,6 +319,103 @@ impl TelemetryStore {
         }
     }
 
+    /// Zero-allocation hot path for clean `Action::Allow` requests with zero findings.
+    /// Avoids constructing & discarding a full `SecurityEvent`, running GeoIP lookups,
+    /// formatting RFC3339 timestamps, or cloning header/body previews.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_clean_allow(
+        &self,
+        client_ip: &str,
+        route_name: &str,
+        host: &str,
+        path: &str,
+        user_agent: &str,
+        referer: &str,
+        status_code: u16,
+        latency_us: u64,
+    ) {
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        self.allowed_requests.fetch_add(1, Ordering::Relaxed);
+
+        {
+            let mut lats = self.latencies_us.write();
+            if lats.len() >= MAX_LATENCY_SAMPLES {
+                lats.pop_front();
+            }
+            lats.push_back(latency_us);
+        }
+
+        let now_sec = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let now_min = now_sec / 60;
+
+        {
+            let mut a = self.analytics.write();
+            *a.qps_sec_buckets.entry(now_sec).or_insert(0) += 1;
+            let mb = a.minute_buckets.entry(now_min).or_default();
+            mb.requests += 1;
+
+            if now_sec != a.last_prune_sec {
+                a.last_prune_sec = now_sec;
+                let min_sec = now_sec.saturating_sub(120);
+                a.qps_sec_buckets.retain(|&k, _| k >= min_sec);
+                let min_m = now_min.saturating_sub(1440);
+                a.minute_buckets.retain(|&k, _| k >= min_m);
+            }
+
+            if a.visitor_ips.len() < MAX_TRACKED_IPS && !a.visitor_ips.contains(client_ip) {
+                a.visitor_ips.insert(client_ip.to_string());
+            }
+
+            if let Some(sc) = a.site_counters.get_mut(route_name) {
+                sc.access += 1;
+            } else {
+                let mut sc = SiteTrafficCounter::default();
+                sc.access = 1;
+                a.site_counters.insert(route_name.to_string(), sc);
+            }
+
+            let site_key = if !host.is_empty() { host } else { route_name };
+            inc_bounded_ref(&mut a.popular_sites, site_key);
+            inc_bounded_ref(&mut a.popular_paths, path);
+            if !referer.is_empty() {
+                inc_bounded_ref(&mut a.referers, referer);
+            }
+
+            let (os, browser) = classify_ua(user_agent);
+            *a.os_counts.entry(os).or_insert(0) += 1;
+            *a.browser_counts.entry(browser).or_insert(0) += 1;
+        }
+
+        if let Some(ref store) = *self.storage.read() {
+            let mut delta = PersistedMinuteMetric {
+                minute_bucket: now_min as i64,
+                route_name: route_name.to_string(),
+                requests: 1,
+                blocked: 0,
+                deceived: 0,
+                waf_4xx: 0,
+                origin_4xx: 0,
+                origin_5xx: 0,
+                attack: 0,
+                acl: 0,
+                cc: 0,
+                waiting_room: 0,
+                captcha: 0,
+                auth: 0,
+                tamper: 0,
+            };
+            if (400..500).contains(&status_code) {
+                delta.origin_4xx = 1;
+            } else if status_code >= 500 {
+                delta.origin_5xx = 1;
+            }
+            store.enqueue_minute_metric(delta);
+        }
+    }
+
     pub fn record(&self, event: SecurityEvent) {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
         let is_blocked = matches!(event.action, Action::Block | Action::Challenge);
@@ -374,9 +472,6 @@ impl TelemetryStore {
             let mut a = self.analytics.write();
 
             *a.qps_sec_buckets.entry(now_sec).or_insert(0) += 1;
-            let min_sec = now_sec.saturating_sub(120);
-            a.qps_sec_buckets.retain(|&k, _| k >= min_sec);
-
             let mb = a.minute_buckets.entry(now_min).or_default();
             mb.requests += 1;
             if is_blocked {
@@ -385,8 +480,13 @@ impl TelemetryStore {
             if is_deceived {
                 mb.deceived += 1;
             }
-            let min_m = now_min.saturating_sub(1440);
-            a.minute_buckets.retain(|&k, _| k >= min_m);
+            if now_sec != a.last_prune_sec {
+                a.last_prune_sec = now_sec;
+                let min_sec = now_sec.saturating_sub(120);
+                a.qps_sec_buckets.retain(|&k, _| k >= min_sec);
+                let min_m = now_min.saturating_sub(1440);
+                a.minute_buckets.retain(|&k, _| k >= min_m);
+            }
 
             if a.visitor_ips.len() < MAX_TRACKED_IPS {
                 a.visitor_ips.insert(event.client_ip.clone());
@@ -1134,6 +1234,15 @@ fn inc_bounded(map: &mut HashMap<String, u64>, key: String) {
     }
 }
 
+#[inline]
+fn inc_bounded_ref(map: &mut HashMap<String, u64>, key: &str) {
+    if let Some(v) = map.get_mut(key) {
+        *v += 1;
+    } else if map.len() < MAX_TOP_KEYS {
+        map.insert(key.to_string(), 1);
+    }
+}
+
 fn top_owned_map(map: &HashMap<String, u64>, n: usize) -> Vec<RankedItem> {
     let mut v: Vec<RankedItem> = map
         .iter()
@@ -1161,56 +1270,56 @@ fn top_static_map(map: &HashMap<&'static str, u64>, n: usize) -> Vec<RankedItem>
 }
 
 fn classify_ua(ua: &str) -> (&'static str, &'static str) {
-    let l = ua.to_ascii_lowercase();
-    let os = if l.contains("mac os") || l.contains("macintosh") {
+    use crate::normalize::contains_ascii_ignore_case as has;
+    let os = if has(ua, "mac os") || has(ua, "macintosh") {
         "macOS"
-    } else if l.contains("windows") {
+    } else if has(ua, "windows") {
         "Windows"
-    } else if l.contains("android") {
+    } else if has(ua, "android") {
         "Android"
-    } else if l.contains("iphone") || l.contains("ipad") || l.contains("ios") {
+    } else if has(ua, "iphone") || has(ua, "ipad") || has(ua, "ios") {
         "iOS"
-    } else if l.contains("linux") || l.contains("ubuntu") {
+    } else if has(ua, "linux") || has(ua, "ubuntu") {
         "Linux"
-    } else if l.is_empty()
-        || l.contains("sqlmap")
-        || l.contains("nuclei")
-        || l.contains("curl")
-        || l.contains("python")
-        || l.contains("go-http")
-        || l.contains("bot")
-        || l.contains("scanner")
+    } else if ua.is_empty()
+        || has(ua, "sqlmap")
+        || has(ua, "nuclei")
+        || has(ua, "curl")
+        || has(ua, "python")
+        || has(ua, "go-http")
+        || has(ua, "bot")
+        || has(ua, "scanner")
     {
         "Bot / CLI"
     } else {
         "Other"
     };
 
-    let browser = if l.contains("sqlmap")
-        || l.contains("nuclei")
-        || l.contains("nikto")
-        || l.contains("xray")
-        || l.contains("zgrab")
-        || l.contains("gobuster")
-        || l.contains("ffuf")
+    let browser = if has(ua, "sqlmap")
+        || has(ua, "nuclei")
+        || has(ua, "nikto")
+        || has(ua, "xray")
+        || has(ua, "zgrab")
+        || has(ua, "gobuster")
+        || has(ua, "ffuf")
     {
         "Scanner"
-    } else if l.contains("curl")
-        || l.contains("python")
-        || l.contains("go-http")
-        || l.contains("httpx")
-        || l.contains("wget")
+    } else if has(ua, "curl")
+        || has(ua, "python")
+        || has(ua, "go-http")
+        || has(ua, "httpx")
+        || has(ua, "wget")
     {
         "Script / CLI"
-    } else if l.contains("edg/") {
+    } else if has(ua, "edg/") {
         "Edge"
-    } else if l.contains("chrome/") || l.contains("chromium") {
+    } else if has(ua, "chrome/") || has(ua, "chromium") {
         "Chrome"
-    } else if l.contains("firefox/") {
+    } else if has(ua, "firefox/") {
         "Firefox"
-    } else if l.contains("safari/") {
+    } else if has(ua, "safari/") {
         "Safari"
-    } else if l.contains("nanowaf") {
+    } else if has(ua, "nanowaf") {
         "Playground"
     } else {
         "Other"

@@ -70,18 +70,23 @@ fn inspect_js_ast_slice(location: &str, input: &str) -> Option<Finding> {
         });
     }
 
-    let mut folded = strip_js_comments(input);
+    let mut folded = if input.contains("/*") || input.contains("//") {
+        strip_js_comments(input)
+    } else {
+        input.to_string()
+    };
     let mut deobf_steps: Vec<&'static str> = Vec::new();
 
     // Fixed-point deobfuscation loop (up to 3 rounds so nested `atob('Y'+'Wxl...')` & `/al/.source+/ert/.source` fold completely!)
     for _ in 0..3 {
-        let before = folded.clone();
+        let mut round_changed = false;
 
         if folded.contains("/.source") {
             let after_regex = fold_regex_source(&folded);
             if after_regex != folded {
                 folded = after_regex;
                 push_unique(&mut deobf_steps, "regex_source");
+                round_changed = true;
             }
         }
 
@@ -90,49 +95,57 @@ fn inspect_js_ast_slice(location: &str, input: &str) -> Option<Finding> {
             if after_octal != folded {
                 folded = after_octal;
                 push_unique(&mut deobf_steps, "octal_str");
+                round_changed = true;
             }
         }
 
-        let after_concat = fold_arbitrary_string_concat(&folded);
-        if after_concat != folded {
-            folded = after_concat;
-            push_unique(&mut deobf_steps, "str_concat");
-        }
-
-        if folded.to_ascii_lowercase().contains(".join(") {
-            let after_join = fold_array_join(&folded);
-            if after_join != folded {
-                folded = after_join;
-                push_unique(&mut deobf_steps, "array_join");
+        if folded.contains('+') {
+            let after_concat = fold_arbitrary_string_concat(&folded);
+            if after_concat != folded {
+                folded = after_concat;
+                push_unique(&mut deobf_steps, "str_concat");
+                round_changed = true;
             }
         }
 
-        let lower_tmp = folded.to_ascii_lowercase();
-        if lower_tmp.contains("fromcharcode(") || lower_tmp.contains("fromcodepoint(") {
-            let next = fold_from_char_code(&folded);
-            if next != folded {
-                folded = next;
-                push_unique(&mut deobf_steps, "fromCharCode");
+        if folded.contains('(') {
+            if crate::normalize::contains_ascii_ignore_case(&folded, ".join(") {
+                let after_join = fold_array_join(&folded);
+                if after_join != folded {
+                    folded = after_join;
+                    push_unique(&mut deobf_steps, "array_join");
+                    round_changed = true;
+                }
+            }
+            if crate::normalize::contains_ascii_ignore_case(&folded, "fromcharcode(")
+                || crate::normalize::contains_ascii_ignore_case(&folded, "fromcodepoint(")
+            {
+                let next = fold_from_char_code(&folded);
+                if next != folded {
+                    folded = next;
+                    push_unique(&mut deobf_steps, "fromCharCode");
+                    round_changed = true;
+                }
+            }
+            if crate::normalize::contains_ascii_ignore_case(&folded, "atob(") {
+                let next = fold_atob(&folded);
+                if next != folded {
+                    folded = next;
+                    push_unique(&mut deobf_steps, "atob");
+                    round_changed = true;
+                }
+            }
+            if crate::normalize::contains_ascii_ignore_case(&folded, "unescape(") {
+                let next = fold_unescape(&folded);
+                if next != folded {
+                    folded = next;
+                    push_unique(&mut deobf_steps, "unescape");
+                    round_changed = true;
+                }
             }
         }
 
-        if folded.to_ascii_lowercase().contains("atob(") {
-            let next = fold_atob(&folded);
-            if next != folded {
-                folded = next;
-                push_unique(&mut deobf_steps, "atob");
-            }
-        }
-
-        if folded.to_ascii_lowercase().contains("unescape(") {
-            let next = fold_unescape(&folded);
-            if next != folded {
-                folded = next;
-                push_unique(&mut deobf_steps, "unescape");
-            }
-        }
-
-        if folded == before {
+        if !round_changed {
             break;
         }
     }

@@ -105,6 +105,44 @@ pub fn inspect_web_request(
     findings
 }
 
+const BM_LT: u16 = 1 << 0;
+const BM_COLON: u16 = 1 << 1;
+const BM_SLASH: u16 = 1 << 2;
+const BM_DOT: u16 = 1 << 3;
+const BM_PAREN: u16 = 1 << 4;
+const BM_BRACKET: u16 = 1 << 5;
+const BM_BRACE: u16 = 1 << 6;
+const BM_EQ: u16 = 1 << 7;
+const BM_QUOTE: u16 = 1 << 8;
+const BM_SIGIL: u16 = 1 << 9; // $ # @ % ! *
+const BM_SHELL: u16 = 1 << 10; // ; | & \n \r - >
+const BM_WS: u16 = 1 << 11; // space \t
+const BM_BSLASH: u16 = 1 << 12; // \
+
+#[inline]
+fn byte_class_mask(s: &str) -> u16 {
+    let mut m = 0u16;
+    for &b in s.as_bytes() {
+        m |= match b {
+            b'<' => BM_LT,
+            b':' => BM_COLON,
+            b'/' => BM_SLASH,
+            b'\\' => BM_SLASH | BM_BSLASH,
+            b'.' => BM_DOT,
+            b'(' => BM_PAREN,
+            b'[' => BM_BRACKET,
+            b'{' => BM_BRACE,
+            b'=' => BM_EQ,
+            b'\'' | b'"' | b'`' => BM_QUOTE,
+            b'$' | b'#' | b'@' | b'%' | b'!' | b'*' => BM_SIGIL,
+            b';' | b'|' | b'&' | b'\n' | b'\r' | b'-' | b'>' => BM_SHELL,
+            b' ' | b'\t' => BM_WS,
+            _ => 0,
+        };
+    }
+    m
+}
+
 /// Inspect a single normalized text payload across all enabled L1 semantic engines.
 pub fn inspect_text_payload(
     location: &str,
@@ -113,67 +151,87 @@ pub fn inspect_text_payload(
     layer_override: Option<Layer>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
+    inspect_text_payload_into(location, normalized, cfg, layer_override, &mut findings);
+    findings
+}
 
-    if cfg.sqli {
+/// Allocation-free variant appending directly into caller's `out` buffer, gated by a
+/// mathematically sound single-pass byte-class bitmask.
+pub fn inspect_text_payload_into(
+    location: &str,
+    normalized: &str,
+    cfg: &L1WebConfig,
+    layer_override: Option<Layer>,
+    out: &mut Vec<Finding>,
+) {
+    let mask = byte_class_mask(normalized);
+
+    if cfg.sqli
+        && (mask & (BM_QUOTE | BM_EQ | BM_PAREN | BM_SLASH | BM_SIGIL | BM_SHELL | BM_WS)) != 0
+    {
         if let Some(mut f) = sqli::inspect_sqli(location, normalized)
             .or_else(|| sql_ast::inspect_sqli_ast(location, normalized))
         {
             if let Some(l) = layer_override {
                 f.layer = l;
             }
-            findings.push(f);
+            out.push(f);
         }
     }
-    if cfg.xss {
+    if cfg.xss && (mask & (BM_LT | BM_COLON | BM_EQ | BM_BRACKET | BM_PAREN | BM_QUOTE)) != 0 {
         if let Some(mut f) = xss::inspect_xss(location, normalized)
             .or_else(|| js_ast::inspect_js_ast_xss(location, normalized))
         {
             if let Some(l) = layer_override {
                 f.layer = l;
             }
-            findings.push(f);
+            out.push(f);
         }
     }
-    if cfg.rce {
+    if cfg.rce
+        && (mask & (BM_SIGIL | BM_SLASH | BM_SHELL | BM_QUOTE | BM_BRACE | BM_PAREN | BM_WS)) != 0
+    {
         if let Some(mut f) = rce::inspect_rce(location, normalized) {
             if let Some(l) = layer_override {
                 f.layer = l;
             }
-            findings.push(f);
+            out.push(f);
         }
     }
-    if cfg.path_traversal {
+    if cfg.path_traversal && (mask & (BM_SLASH | BM_DOT | BM_COLON | BM_SHELL)) != 0 {
         if let Some(mut f) = path_ssti_ssrf::inspect_path_traversal(location, normalized) {
             if let Some(l) = layer_override {
                 f.layer = l;
             }
-            findings.push(f);
+            out.push(f);
         }
     }
-    if cfg.ssti {
+    if cfg.ssti
+        && (mask & (BM_BRACE | BM_LT | BM_SIGIL | BM_PAREN | BM_DOT | BM_BRACKET | BM_BSLASH)) != 0
+    {
         if let Some(mut f) = path_ssti_ssrf::inspect_ssti(location, normalized) {
             if let Some(l) = layer_override {
                 f.layer = l;
             }
-            findings.push(f);
+            out.push(f);
         }
     }
-    if cfg.ssrf {
+    if cfg.ssrf && (mask & (BM_COLON | BM_SLASH)) != 0 {
         if let Some(mut f) = path_ssti_ssrf::inspect_ssrf(location, normalized) {
             if let Some(l) = layer_override {
                 f.layer = l;
             }
-            findings.push(f);
+            out.push(f);
         }
     }
-    if let Some(mut f) = path_ssti_ssrf::inspect_xxe_and_deser(location, normalized) {
-        if let Some(l) = layer_override {
-            f.layer = l;
+    if location.contains("[$") || normalized.len() >= 8 {
+        if let Some(mut f) = path_ssti_ssrf::inspect_xxe_and_deser(location, normalized) {
+            if let Some(l) = layer_override {
+                f.layer = l;
+            }
+            out.push(f);
         }
-        findings.push(f);
     }
-
-    findings
 }
 
 fn inspect_single_field(
@@ -268,15 +326,14 @@ fn inspect_single_field(
     }
 
     let before_len = out.len();
-    let mut field_findings =
-        inspect_text_payload(&field.location, &val.normalized, &eff_cfg, None);
+    inspect_text_payload_into(&field.location, &val.normalized, &eff_cfg, None, out);
 
     // Hot-reloadable externalized semantic dictionaries (sensitive files & extra EL gadgets)
     if eff_cfg.path_traversal && matches!(field.kind, FieldKind::UriPath | FieldKind::QueryVal | FieldKind::QueryKey | FieldKind::FormField | FieldKind::MultipartFilename) {
         if let Some(ref ac) = dicts.sensitive_ac {
             if let Some(m) = ac.find(&val.normalized) {
                 let pat = &dicts.raw.extra_sensitive_files[m.pattern().as_usize()];
-                field_findings.push(Finding {
+                out.push(Finding {
                     layer: Layer::L1WebSemantic,
                     category: "path_traversal".into(),
                     rule_id: "L1-DICT-SENSITIVE-FILE".into(),
@@ -294,7 +351,7 @@ fn inspect_single_field(
         if let Some(ref ac) = dicts.el_gadget_ac {
             if let Some(m) = ac.find(&val.normalized) {
                 let pat = &dicts.raw.extra_el_gadgets[m.pattern().as_usize()];
-                field_findings.push(Finding {
+                out.push(Finding {
                     layer: Layer::L1WebSemantic,
                     category: "ssti".into(),
                     rule_id: "L1-DICT-EL-GADGET".into(),
@@ -310,9 +367,10 @@ fn inspect_single_field(
     }
 
     // Boost confidence when an attack was hidden inside recursive DAG layers (Base64 / nested JSON / Unicode tags)
-    if field.decode_depth >= 1 && !field_findings.is_empty() {
+    let found_attack_on_field = out.len() > before_len;
+    if field.decode_depth >= 1 && found_attack_on_field {
         let chain_str = field.decode_chain.join("->");
-        for f in &mut field_findings {
+        for f in &mut out[before_len..] {
             f.score = (f.score + 10).min(100);
             let prev = f.token_trace.take().unwrap_or_default();
             f.token_trace = Some(if prev.is_empty() {
@@ -322,9 +380,6 @@ fn inspect_single_field(
             });
         }
     }
-
-    out.extend(field_findings);
-    let found_attack_on_field = out.len() > before_len;
 
     // 3. Context-aware Null-Byte Injection scoring (Zero FP on trailing `%00` in Referer URLs!)
     let is_null_check_surface = matches!(

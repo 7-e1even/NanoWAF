@@ -10,16 +10,19 @@ use crate::config::{
     TamperBaseline,
 };
 use crate::deception::{
-    is_classic_fingerprint_scanner_ua, is_recon_or_scanner_ua, CanarySigner, DeceptionResponse,
+    is_classic_fingerprint_scanner_ua, CanarySigner, DeceptionResponse,
 };
 use crate::engine::inspect_web_request;
 use crate::engine::response::{inspect_response_body, ResponseInspection};
 use crate::geo::{asn_matches, geo_matches, GeoStore};
 use crate::mirror::UpstreamMirror;
 use crate::ml::{extract_syntax_ir_features, FeatureVector, ModelStore, NanoScoreResult};
-use crate::normalize::{inspect_protocol_and_extract, ip_matches_any_cidr, truncate};
+use crate::normalize::{
+    inspect_protocol_and_extract, ip_matches_any_cidr, truncate, CompiledIpIndex,
+};
 use crate::plugins::{PluginStore, RemoteIndexFile};
 use crate::proxy::acme::AcmeChallengeStore;
+use crate::proxy::bot_verify::FriendlyBotVerifier;
 use crate::proxy::gates::CcLimiter;
 use crate::proxy::sni::DynamicCertResolver;
 use crate::proxy::stream::StreamListenerStatus;
@@ -57,6 +60,8 @@ pub struct ListenerStatus {
 pub struct NanoWafCore {
     pub config: RwLock<AppConfig>,
     pub config_path: RwLock<Option<PathBuf>>,
+    /// Precompiled IPv4/IPv6 Radix Trie index for trusted_proxies, allowlist, denylist, and ip_groups.
+    ip_index: RwLock<Arc<CompiledIpIndex>>,
     pub rules: Arc<RuleStore>,
     pub plugins: Arc<PluginStore>,
     pub schemas: Arc<SchemaStore>,
@@ -66,6 +71,7 @@ pub struct NanoWafCore {
     pub geo: Arc<GeoStore>,
     pub upstreams: Arc<UpstreamManager>,
     pub cc_limiter: CcLimiter,
+    pub bot_verifier: FriendlyBotVerifier,
     pub waiting_room: WaitingRoomManager,
     pub alerts: Arc<AlertDispatcher>,
     pub agent: AgentDefenseEngine,
@@ -78,6 +84,8 @@ pub struct NanoWafCore {
     pub tamper_last_observed: dashmap::DashMap<(String, String), (String, String, String)>,
     /// Per-IP brute-force tracking for edge Site Auth / LDAP login endpoints
     edge_login_attempts: dashmap::DashMap<String, (std::collections::VecDeque<Instant>, Option<Instant>)>,
+    /// Per-IP brute-force tracking for `/_nanowaf/challenge/verify` anti-bot challenge submissions
+    edge_challenge_attempts: dashmap::DashMap<String, (std::collections::VecDeque<Instant>, Option<Instant>)>,
     /// Single-use OAuth2/OIDC anti-CSRF state tokens for edge SSO (`state -> (provider_id, expires_at)`)
     edge_oauth_states: dashmap::DashMap<String, (String, Instant)>,
     pub listeners_notify: Arc<tokio::sync::Notify>,
@@ -194,9 +202,11 @@ impl NanoWafCore {
             });
         }
 
+        let ip_index = Arc::new(CompiledIpIndex::from_config(&config));
         Arc::new(Self {
             config: RwLock::new(config),
             config_path: RwLock::new(config_path),
+            ip_index: RwLock::new(ip_index),
             rules,
             plugins,
             schemas,
@@ -206,6 +216,7 @@ impl NanoWafCore {
             geo,
             upstreams: Arc::new(UpstreamManager::new()),
             cc_limiter: CcLimiter::new(),
+            bot_verifier: FriendlyBotVerifier::new(),
             waiting_room: WaitingRoomManager::new(),
             alerts: Arc::new(AlertDispatcher::new()),
             agent: AgentDefenseEngine::new(),
@@ -216,6 +227,7 @@ impl NanoWafCore {
             updater: Arc::new(UpgradeManager::new()),
             tamper_last_observed: dashmap::DashMap::new(),
             edge_login_attempts: dashmap::DashMap::new(),
+            edge_challenge_attempts: dashmap::DashMap::new(),
             edge_oauth_states: dashmap::DashMap::new(),
             listeners_notify: Arc::new(tokio::sync::Notify::new()),
             listener_statuses: RwLock::new(Vec::new()),
@@ -443,6 +455,27 @@ impl NanoWafCore {
         self.config.read().clone()
     }
 
+    /// Rebuild and atomically swap the precompiled IPv4/IPv6 Radix Trie index from current config.
+    pub fn refresh_ip_index(&self) {
+        let cfg = self.config.read();
+        let next = Arc::new(CompiledIpIndex::from_config(&cfg));
+        *self.ip_index.write() = next;
+    }
+
+    /// Return the precompiled IPv4/IPv6 Radix Trie index matching `cfg` (O(1) hot path; transparently
+    /// rebuilds if `core.config` was mutated out-of-band without calling `refresh_ip_index`).
+    pub fn ip_index_for(&self, cfg: &AppConfig) -> Arc<CompiledIpIndex> {
+        {
+            let guard = self.ip_index.read();
+            if guard.matches_config(cfg) {
+                return Arc::clone(&guard);
+            }
+        }
+        let next = Arc::new(CompiledIpIndex::from_config(cfg));
+        *self.ip_index.write() = Arc::clone(&next);
+        next
+    }
+
     pub fn set_mode(&self, mode: GuardMode) {
         self.config.write().server.mode = mode;
         let _ = self.persist_config();
@@ -661,12 +694,13 @@ impl NanoWafCore {
         if conditions.is_empty() {
             return false;
         }
-        let ip_groups = self.config.read().ip_groups.clone();
+        let cfg = self.config.read().clone();
+        let ip_index = self.ip_index_for(&cfg);
         let is_any = match_mode.eq_ignore_ascii_case("any");
         let mut all_ok = true;
         let mut any_ok = false;
         for c in conditions {
-            let (ok, _) = eval_single_condition(req, c, &self.geo, &ip_groups);
+            let (ok, _) = eval_single_condition(req, c, &self.geo, &ip_index);
             if ok {
                 any_ok = true;
             } else {
@@ -691,6 +725,12 @@ impl NanoWafCore {
             loop {
                 tick.tick().await;
                 ticks += 1;
+
+                // Periodic in-memory CC window/ban & FCrDNS cache pruning to keep RSS bounded during idle periods
+                if ticks % 5 == 0 {
+                    core.cc_limiter.prune_expired();
+                    core.bot_verifier.prune_expired();
+                }
 
                 // Hourly retention cleanup
                 if ticks % 60 == 1 {
@@ -882,6 +922,18 @@ impl NanoWafCore {
                 locked.map(|u| now < u).unwrap_or(false)
                     || fails.back().map(|&ts| ts >= cutoff).unwrap_or(false)
             });
+            // Hard bound fallback under distributed spoofed-IP brute-force flood
+            if self.edge_login_attempts.len() >= 10_000 {
+                let to_drop: Vec<String> = self
+                    .edge_login_attempts
+                    .iter()
+                    .take(self.edge_login_attempts.len() - 8_000)
+                    .map(|e| e.key().clone())
+                    .collect();
+                for k in to_drop {
+                    self.edge_login_attempts.remove(&k);
+                }
+            }
         }
         let mut entry = self
             .edge_login_attempts
@@ -908,10 +960,84 @@ impl NanoWafCore {
         self.edge_login_attempts.remove(ip);
     }
 
+    pub fn check_edge_challenge_lockout(&self, ip: &str) -> Option<u64> {
+        let now = Instant::now();
+        if let Some(mut entry) = self.edge_challenge_attempts.get_mut(ip) {
+            if let Some(until) = entry.1 {
+                if now < until {
+                    return Some(until.duration_since(now).as_secs().max(1));
+                }
+                entry.1 = None;
+            }
+        }
+        None
+    }
+
+    /// Record a failed `/_nanowaf/challenge/verify` attempt; after 15 failures in 5 minutes,
+    /// temporarily lock out the client IP for 60s (429 + Retry-After) to prevent verification flooding.
+    pub fn record_edge_challenge_failure(&self, ip: &str) -> Option<u64> {
+        let now = Instant::now();
+        let window = std::time::Duration::from_secs(300);
+        let cutoff = now.checked_sub(window).unwrap_or(now);
+        if self.edge_challenge_attempts.len() >= 20_000
+            && !self.edge_challenge_attempts.contains_key(ip)
+        {
+            self.edge_challenge_attempts.retain(|_, (fails, locked)| {
+                locked.map(|u| now < u).unwrap_or(false)
+                    || fails.back().map(|&ts| ts >= cutoff).unwrap_or(false)
+            });
+            if self.edge_challenge_attempts.len() >= 20_000 {
+                let to_drop: Vec<String> = self
+                    .edge_challenge_attempts
+                    .iter()
+                    .take(self.edge_challenge_attempts.len() - 16_000)
+                    .map(|e| e.key().clone())
+                    .collect();
+                for k in to_drop {
+                    self.edge_challenge_attempts.remove(&k);
+                }
+            }
+        }
+        let mut entry = self
+            .edge_challenge_attempts
+            .entry(ip.to_string())
+            .or_insert_with(|| (std::collections::VecDeque::with_capacity(16), None));
+        while let Some(&ts) = entry.0.front() {
+            if ts < cutoff {
+                entry.0.pop_front();
+            } else {
+                break;
+            }
+        }
+        entry.0.push_back(now);
+        if entry.0.len() >= 15 {
+            let lock_secs = 60u64;
+            entry.1 = Some(now + std::time::Duration::from_secs(lock_secs));
+            entry.0.clear();
+            return Some(lock_secs);
+        }
+        None
+    }
+
+    pub fn record_edge_challenge_success(&self, ip: &str) {
+        self.edge_challenge_attempts.remove(ip);
+    }
+
     pub fn issue_edge_oauth_state(&self, provider_id: &str) -> String {
         let now = Instant::now();
         if self.edge_oauth_states.len() > 4096 {
             self.edge_oauth_states.retain(|_, (_, exp)| *exp > now);
+            if self.edge_oauth_states.len() > 4096 {
+                let to_drop: Vec<String> = self
+                    .edge_oauth_states
+                    .iter()
+                    .take(self.edge_oauth_states.len() - 3072)
+                    .map(|e| e.key().clone())
+                    .collect();
+                for k in to_drop {
+                    self.edge_oauth_states.remove(&k);
+                }
+            }
         }
         let tok = format!(
             "{}{}",
@@ -1093,6 +1219,7 @@ impl NanoWafCore {
                 cfg.ip_groups.push(group.clone());
             }
         }
+        self.refresh_ip_index();
         let _ = self.persist_config();
         group
     }
@@ -1105,6 +1232,7 @@ impl NanoWafCore {
             cfg.ip_groups.len() < before
         };
         if deleted {
+            self.refresh_ip_index();
             let _ = self.persist_config();
         }
         deleted
@@ -1856,6 +1984,7 @@ impl NanoWafCore {
             }
             sync_legacy_ip_lists(&mut cfg);
         }
+        self.refresh_ip_index();
         let _ = self.persist_config();
         entry
     }
@@ -1872,6 +2001,7 @@ impl NanoWafCore {
             changed
         };
         if deleted {
+            self.refresh_ip_index();
             let _ = self.persist_config();
         }
         deleted
@@ -1936,6 +2066,7 @@ impl NanoWafCore {
                 .set_audit_log_path(cfg.server.audit_log_path.as_ref().map(PathBuf::from));
             (cfg.server.proxy_listen.clone(), cfg.server.ssl_protocols.clone())
         };
+        self.refresh_ip_index();
         let _ = self.persist_config();
         if prev_listen != next_listen {
             self.notify_listeners_changed();
@@ -1948,7 +2079,8 @@ impl NanoWafCore {
     /// Execute the full L0 -> Canary Cross-IP Binding -> Deception Traps/Sinkhole -> External Rules -> L1 -> L2 pipeline.
     pub fn inspect_request(&self, req: &RequestContext) -> InspectionDecision {
         let start = Instant::now();
-        let cfg = self.config.read().clone();
+        let cfg_guard = self.config.read();
+        let cfg: &AppConfig = &cfg_guard;
         let bundle = self.rules.snapshot();
         let signer = CanarySigner::global();
         let session_only = cfg.l2_agent.is_session_only_ban();
@@ -2004,29 +2136,24 @@ impl NanoWafCore {
                 &canary_prefix,
                 !session_only,
             );
-        let fresh_token = if stealth_canary {
-            signer.issue_stealth_uuid(entity_hash)
+        let (fresh_token, stealth_etag) = if stealth_canary {
+            let (u, h) = signer.issue_stealth_pair(entity_hash);
+            (u, Some(h))
         } else {
-            signer.issue_with_prefix(entity_hash, &canary_prefix)
-        };
-        let stealth_etag = if stealth_canary {
-            Some(signer.issue_stealth_hex(entity_hash))
-        } else {
-            None
+            (signer.issue_with_prefix(entity_hash, &canary_prefix), None)
         };
 
         let route = cfg
             .routes
             .iter()
             .find(|r| r.enabled && r.name == req.route_name)
-            .unwrap_or_else(|| cfg.match_route_with_host(req.header("host"), &req.path))
-            .clone();
-        let route_policy = route.policy.clone();
+            .unwrap_or_else(|| cfg.match_route_with_host(req.header("host"), &req.path));
+        let route_policy = &route.policy;
         let eff_mode = route.mode.unwrap_or(cfg.server.mode);
 
-        // -1. Fast IP / CIDR Allowlist & Denylist (< 1 μs)
-        let allowlist = cfg.effective_allowlist();
-        if !allowlist.is_empty() && ip_matches_any_cidr(&req.client_ip, &allowlist) {
+        // -1. Fast IP / CIDR Allowlist & Denylist via compiled IPv4/IPv6 Radix Trie (O(32)/O(128))
+        let ip_index = self.ip_index_for(&cfg);
+        if !ip_index.allowlist.is_empty() && ip_index.allowlist.contains_str(&req.client_ip) {
             let latency_us = start.elapsed().as_micros() as u64;
             let mut decision =
                 InspectionDecision::allow(req.request_id.clone(), client_id, latency_us);
@@ -2034,8 +2161,7 @@ impl NanoWafCore {
             self.record_decision(req, &decision);
             return decision;
         }
-        let denylist = cfg.effective_denylist();
-        if !denylist.is_empty() && ip_matches_any_cidr(&req.client_ip, &denylist) {
+        if !ip_index.denylist.is_empty() && ip_index.denylist.contains_str(&req.client_ip) {
             let latency_us = start.elapsed().as_micros() as u64;
             let finding = Finding {
                 layer: Layer::L0Protocol,
@@ -2137,7 +2263,7 @@ impl NanoWafCore {
 
         // 0. Live runtime custom rules (API/config override, priority-ordered, Geo/ASN/JA4/IP-Group aware)
         let (custom_allow, custom_findings, mut forced_action) =
-            evaluate_custom_rules(req, &cfg.custom_rules, &self.geo, &cfg.ip_groups);
+            evaluate_custom_rules(req, &cfg.custom_rules, &self.geo, &ip_index);
         if custom_allow {
             let latency_us = start.elapsed().as_micros() as u64;
             let mut decision =
@@ -2190,8 +2316,10 @@ impl NanoWafCore {
         }
 
         // 2.1 Stateless Canary Token cross-IP correlation -> immediately escalate into Silent Sinkhole!
-        let mut scanner_or_suspect =
-            is_recon_or_scanner_ua(req) || self.agent.is_suspect(&client_id) || canary_correlated;
+        let mut scanner_or_suspect = is_classic_scanner
+            || crate::deception::is_headless_or_spoofed_ua(req)
+            || self.agent.is_suspect(&client_id)
+            || canary_correlated;
         if canary_correlated && effective_sinkhole_enabled {
             let tok_sample = canary_extract
                 .as_ref()
@@ -2482,20 +2610,24 @@ impl NanoWafCore {
         findings.extend(inspect_web_request(
             &extraction,
             &cfg.l1_web,
-            &route_policy,
+            route_policy,
             &bundle.dictionaries,
         ));
 
         // 3.5 Positive Security Engine (OpenAPI 3.x Contract Enforcement + Quorum Type-Lattice Auto-Discovery)
-        let mut eff_schema_cfg = cfg.schema.clone();
-        if let Some(ov) = route.schema_enabled {
-            eff_schema_cfg.enabled = ov;
-        }
+        let eff_schema_cfg: std::borrow::Cow<'_, crate::config::SchemaConfig> =
+            if let Some(ov) = route.schema_enabled {
+                let mut sc = cfg.schema.clone();
+                sc.enabled = ov;
+                std::borrow::Cow::Owned(sc)
+            } else {
+                std::borrow::Cow::Borrowed(&cfg.schema)
+            };
         let mut schema_eval = self.schemas.evaluate_request(
             req,
             &extraction,
             findings.is_empty(),
-            &eff_schema_cfg,
+            eff_schema_cfg.as_ref(),
             &cfg.l2_agent,
         );
         if schema_eval.hard_block && forced_action.is_none() {
@@ -2511,37 +2643,48 @@ impl NanoWafCore {
         }
 
         // 4. L2 Stateful Anti-AI-Agent Engine & Quorum-Hardened 0-Day Parameter Profiler
-        let mut eff_l2_cfg = cfg.l2_agent.clone();
-        if eff_modules.anti_ai_scanner == ModuleMode::Disable {
-            eff_l2_cfg.enabled = false;
-        }
-        // In Stealth `chaos_scanners_only` mode, don't fire generic cross-stack `honeypot_paths`
-        // (such as `/wp-login.php` or `/actuator/env`) for non-scanners so AI agents see authentic 404s.
-        if stealth_scanners_only && !is_classic_scanner {
-            eff_l2_cfg.honeypot_paths.retain(|hp| {
-                let hp_l = hp.to_ascii_lowercase();
-                !matches!(
-                    hp_l.as_str(),
-                    "/wp-login.php" | "/actuator/env" | "/phpinfo.php" | "/druid/index.html"
-                )
-            });
-        }
-        let agent_input_findings: Vec<Finding> = findings
-            .iter()
-            .filter(|f| {
-                !matches!(
-                    module_mode_for_category(&f.category, eff_modules),
-                    ModuleMode::Disable | ModuleMode::Monitor
-                )
-            })
-            .cloned()
-            .collect();
+        let need_l2_override = eff_modules.anti_ai_scanner == ModuleMode::Disable
+            || (stealth_scanners_only && !is_classic_scanner);
+        let eff_l2_cfg: std::borrow::Cow<'_, crate::config::L2AgentConfig> = if need_l2_override {
+            let mut l2 = cfg.l2_agent.clone();
+            if eff_modules.anti_ai_scanner == ModuleMode::Disable {
+                l2.enabled = false;
+            }
+            // In Stealth `chaos_scanners_only` mode, don't fire generic cross-stack `honeypot_paths`
+            // (such as `/wp-login.php` or `/actuator/env`) for non-scanners so AI agents see authentic 404s.
+            if stealth_scanners_only && !is_classic_scanner {
+                l2.honeypot_paths.retain(|hp| {
+                    let hp_l = hp.to_ascii_lowercase();
+                    !matches!(
+                        hp_l.as_str(),
+                        "/wp-login.php" | "/actuator/env" | "/phpinfo.php" | "/druid/index.html"
+                    )
+                });
+            }
+            std::borrow::Cow::Owned(l2)
+        } else {
+            std::borrow::Cow::Borrowed(&cfg.l2_agent)
+        };
+        let agent_input_findings: Vec<Finding> = if findings.is_empty() {
+            Vec::new()
+        } else {
+            findings
+                .iter()
+                .filter(|f| {
+                    !matches!(
+                        module_mode_for_category(&f.category, eff_modules),
+                        ModuleMode::Disable | ModuleMode::Monitor
+                    )
+                })
+                .cloned()
+                .collect()
+        };
         let agent_eval = self.agent.evaluate_with_id_and_opts(
             client_id.clone(),
             req,
             &extraction,
             &agent_input_findings,
-            &eff_l2_cfg,
+            eff_l2_cfg.as_ref(),
             &bundle.agent_sigs,
             cfg.stealth.active_differential_probes(),
         );
@@ -2874,6 +3017,7 @@ impl NanoWafCore {
             return None;
         }
         resp_rules.sort_by_key(|r| r.priority);
+        let ip_index = self.ip_index_for(&cfg);
 
         let full_resp_hdrs = {
             let mut s = String::new();
@@ -2902,7 +3046,7 @@ impl NanoWafCore {
                         &resp_body_str,
                         cond,
                         &self.geo,
-                        &cfg.ip_groups,
+                        &ip_index,
                     );
                     if ok {
                         any_ok = true;
@@ -2927,7 +3071,7 @@ impl NanoWafCore {
                     &resp_body_str,
                     &cond,
                     &self.geo,
-                    &cfg.ip_groups,
+                    &ip_index,
                 )
             } else {
                 (false, String::new())
@@ -3105,6 +3249,19 @@ impl NanoWafCore {
     }
 
     fn record_decision(&self, req: &RequestContext, d: &InspectionDecision) {
+        if d.action == Action::Allow && d.findings.is_empty() {
+            self.telemetry.record_clean_allow(
+                &req.client_ip,
+                &req.route_name,
+                req.header("host").unwrap_or(""),
+                &req.path,
+                req.header("user-agent").unwrap_or(""),
+                req.header("referer").unwrap_or(""),
+                d.status_code,
+                d.latency_us,
+            );
+            return;
+        }
         let (ns_score, ns_top) = match &d.nanoscore {
             Some(ns) => (Some(ns.global_score), ns.top_contributors.clone()),
             None => (None, Vec::new()),
@@ -3267,7 +3424,7 @@ fn eval_single_condition(
     req: &RequestContext,
     cond: &RuleCondition,
     geo: &GeoStore,
-    ip_groups: &[IpFeedGroup],
+    ip_index: &CompiledIpIndex,
 ) -> (bool, String) {
     match cond.key.as_str() {
         "geo" | "country" => {
@@ -3293,14 +3450,10 @@ fn eval_single_condition(
             return (if negated { !hit } else { hit }, sample);
         }
         "ip_group" => {
-            let in_grp = cond.value.split([',', ';']).any(|gid| {
-                let gclean = gid.trim();
-                ip_groups.iter().any(|g| {
-                    g.enabled
-                        && (g.id == gclean || g.name.eq_ignore_ascii_case(gclean))
-                        && ip_matches_any_cidr(&req.client_ip, &g.cidrs)
-                })
-            });
+            let in_grp = cond
+                .value
+                .split([',', ';'])
+                .any(|gid| ip_index.matches_group(&req.client_ip, gid));
             let negated = matches!(cond.op.as_str(), "neq" | "not_in_group" | "not_contains");
             return (if negated { !in_grp } else { in_grp }, req.client_ip.clone());
         }
@@ -3361,7 +3514,7 @@ fn eval_response_or_req_condition(
     resp_body: &str,
     cond: &RuleCondition,
     geo: &GeoStore,
-    ip_groups: &[IpFeedGroup],
+    ip_index: &CompiledIpIndex,
 ) -> (bool, String) {
     match cond.key.as_str() {
         "status_code" => {
@@ -3386,7 +3539,7 @@ fn eval_response_or_req_condition(
             match_string_op(cond.op.as_str(), resp_body, &cond.value),
             truncate(resp_body, 120),
         ),
-        _ => eval_single_condition(req, cond, geo, ip_groups),
+        _ => eval_single_condition(req, cond, geo, ip_index),
     }
 }
 
@@ -3394,8 +3547,11 @@ fn evaluate_custom_rules(
     req: &RequestContext,
     rules: &[CustomRule],
     geo: &GeoStore,
-    ip_groups: &[IpFeedGroup],
+    ip_index: &CompiledIpIndex,
 ) -> (bool, Vec<Finding>, Option<Action>) {
+    if rules.is_empty() {
+        return (false, Vec::new(), None);
+    }
     let mut findings = Vec::new();
     let mut forced_action: Option<Action> = None;
 
@@ -3412,7 +3568,7 @@ fn evaluate_custom_rules(
             let mut all_ok = true;
             let mut any_ok = false;
             for cond in &rule.conditions {
-                let (ok, val) = eval_single_condition(req, cond, geo, ip_groups);
+                let (ok, val) = eval_single_condition(req, cond, geo, ip_index);
                 if ok {
                     any_ok = true;
                     last_sample = val;
@@ -3432,7 +3588,7 @@ fn evaluate_custom_rules(
                 value: rule.pattern.clone(),
                 header_name: rule.header_name.clone(),
             };
-            let (ok, val) = eval_single_condition(req, &cond, geo, ip_groups);
+            let (ok, val) = eval_single_condition(req, &cond, geo, ip_index);
             (ok, val, format!("custom.{}", rule.target))
         };
 

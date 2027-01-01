@@ -1,6 +1,6 @@
 use crate::config::{is_loopback_ip, L2AgentConfig};
 use crate::deception::{CANARY_ENTITY_MASK_48, CANARY_PREFIX};
-use crate::normalize::{truncate, ExtractionResult};
+use crate::normalize::{contains_ascii_ignore_case, truncate, ExtractionResult};
 use crate::rules::CompiledAgentSigs;
 use crate::types::{Action, FieldKind, Finding, Layer, RequestContext, Severity};
 use dashmap::DashMap;
@@ -8,7 +8,16 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{xxh3_64, Xxh3};
+
+#[inline]
+fn pair_key_hash(a: &str, b: &str) -> u64 {
+    let mut h = Xxh3::new();
+    h.update(a.as_bytes());
+    h.update(&[0xff]);
+    h.update(b.as_bytes());
+    h.digest()
+}
 
 fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -41,9 +50,56 @@ pub struct QuarantinedClientInfo {
     pub reason: String,
 }
 
+/// O(1) fixed-memory 60-second sliding-window RPM counter (eliminates O(N) VecDeque scan under high QPS).
+struct RpmRing {
+    origin: Instant,
+    last_sec: u64,
+    buckets: [u32; 60],
+    total: u32,
+}
+
+impl RpmRing {
+    fn new(now: Instant) -> Self {
+        Self {
+            origin: now,
+            last_sec: 0,
+            buckets: [0; 60],
+            total: 0,
+        }
+    }
+
+    #[inline]
+    fn advance(&mut self, now: Instant) -> usize {
+        let cur_sec = now.saturating_duration_since(self.origin).as_secs();
+        if cur_sec > self.last_sec {
+            let delta = cur_sec - self.last_sec;
+            if delta >= 60 {
+                self.buckets = [0; 60];
+                self.total = 0;
+            } else {
+                for step in 1..=delta {
+                    let idx = ((self.last_sec + step) % 60) as usize;
+                    self.total = self.total.saturating_sub(self.buckets[idx]);
+                    self.buckets[idx] = 0;
+                }
+            }
+            self.last_sec = cur_sec;
+        }
+        (cur_sec % 60) as usize
+    }
+
+    #[inline]
+    fn record_and_get(&mut self, now: Instant) -> u32 {
+        let idx = self.advance(now);
+        self.buckets[idx] = self.buckets[idx].saturating_add(1);
+        self.total = self.total.saturating_add(1);
+        self.total
+    }
+}
+
 struct ClientState {
     last_seen: Instant,
-    req_timestamps: VecDeque<Instant>,
+    rpm_ring: RpmRing,
     error_timestamps: VecDeque<Instant>,
     /// route_template -> distinct resource IDs observed in window (capped at 128)
     idor_ids: HashMap<String, HashSet<String>>,
@@ -51,8 +107,8 @@ struct ClientState {
     mutation_map: HashMap<(String, String), HashSet<u64>>,
     /// Cross-parameter attack categories & distinct payload hashes (defeats multi-param spray bypass!)
     cross_param_mutations: HashSet<u64>,
-    /// Low-and-slow AI differential probing tracker: (route_template, param_location) -> (probe_class_mask, sample_hashes)
-    diff_probes: HashMap<(String, String), (u8, HashSet<u64>)>,
+    /// Low-and-slow AI differential probing tracker: hash(route_template, param_location) -> (probe_class_mask, sample_hashes)
+    diff_probes: HashMap<u64, (u8, HashSet<u64>)>,
     /// Bounded per-entity micro-state KV for Stealth Isomorphic Sinkhole (route_template -> submitted sanitized JSON items)
     sinkhole_kv: HashMap<String, Vec<serde_json::Value>>,
     /// Distinct non-API HTML/document paths fetched in window (stealth content-scraper detection)
@@ -75,7 +131,7 @@ impl ClientState {
     fn new(now: Instant) -> Self {
         Self {
             last_seen: now,
-            req_timestamps: VecDeque::with_capacity(64),
+            rpm_ring: RpmRing::new(now),
             error_timestamps: VecDeque::with_capacity(32),
             idor_ids: HashMap::new(),
             mutation_map: HashMap::new(),
@@ -98,13 +154,7 @@ impl ClientState {
 
     fn prune(&mut self, now: Instant, window: Duration) {
         let cutoff = now.checked_sub(window).unwrap_or(now);
-        while let Some(&ts) = self.req_timestamps.front() {
-            if ts < cutoff {
-                self.req_timestamps.pop_front();
-            } else {
-                break;
-            }
-        }
+        let _ = self.rpm_ring.advance(now);
         while let Some(&ts) = self.error_timestamps.front() {
             if ts < cutoff {
                 self.error_timestamps.pop_front();
@@ -224,7 +274,7 @@ pub struct AgentDefenseEngine {
     global_canary_revoked_at: AtomicU64,
     /// Target route template -> recent 4xx/5xx/attack timestamps across ALL IPs (anti-proxy-pool heat)
     route_heat: DashMap<String, VecDeque<Instant>>,
-    profiles: DashMap<(String, String), ParamProfile>,
+    profiles: DashMap<u64, ParamProfile>,
     active_tarpits: AtomicUsize,
 }
 
@@ -299,21 +349,30 @@ impl AgentDefenseEngine {
         }
         let ua = req.header("user-agent").unwrap_or("");
         let al = req.header("accept-language").unwrap_or("");
-        let mut hdr_order = String::with_capacity(64);
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        h.update(ua.as_bytes());
+        h.update(b"|");
+        h.update(al.as_bytes());
+        h.update(b"|");
         for (k, _) in &req.headers {
-            let kl = k.to_ascii_lowercase();
-            if matches!(
-                kl.as_str(),
-                "content-length" | "content-type" | "x-forwarded-for" | "cookie" | "referer"
-            ) {
+            if k.eq_ignore_ascii_case("content-length")
+                || k.eq_ignore_ascii_case("content-type")
+                || k.eq_ignore_ascii_case("x-forwarded-for")
+                || k.eq_ignore_ascii_case("cookie")
+                || k.eq_ignore_ascii_case("referer")
+            {
                 continue;
             }
-            hdr_order.push_str(&kl);
-            hdr_order.push(',');
+            for &b in k.as_bytes() {
+                h.update(&[b.to_ascii_lowercase()]);
+            }
+            h.update(b",");
         }
-        let ja4 = req.ja4.as_deref().unwrap_or("");
-        let fp_src = format!("{ua}|{al}|{hdr_order}|{ja4}");
-        let fp = xxh3_64(fp_src.as_bytes()) as u32;
+        h.update(b"|");
+        if let Some(ja4) = req.ja4.as_deref() {
+            h.update(ja4.as_bytes());
+        }
+        let fp = h.digest() as u32;
         format!("{}#{fp:08x}", req.client_ip)
     }
 
@@ -375,6 +434,9 @@ impl AgentDefenseEngine {
             .get(&cur_hash)
             .or_else(|| self.entity_aliases.get(&short_cur))
         {
+            if *alias == base_id {
+                return (base_id, cur_hash, false);
+            }
             let canonical = alias.clone();
             let canon_hash = xxh3_64(canonical.as_bytes());
             return (canonical, canon_hash, false);
@@ -675,10 +737,13 @@ impl AgentDefenseEngine {
         let mut prefer_sinkhole_response = false;
         let mut should_bind_ip = false;
 
-        let mut entry = self
-            .clients
-            .entry(client_id.clone())
-            .or_insert_with(|| ClientState::new(now));
+        let mut entry = match self.clients.get_mut(&client_id) {
+            Some(existing) => existing,
+            None => self
+                .clients
+                .entry(client_id.clone())
+                .or_insert_with(|| ClientState::new(now)),
+        };
         let state = entry.value_mut();
         state.prune(now, window);
 
@@ -726,11 +791,10 @@ impl AgentDefenseEngine {
         }
 
         // 2. Honeypot trap detection (zero-FP high-confidence automated scanner / agent signal)
-        let canon_lower = extraction.canonical_path.to_ascii_lowercase();
         if cfg
             .honeypot_paths
             .iter()
-            .any(|hp| canon_lower == hp.to_ascii_lowercase())
+            .any(|hp| extraction.canonical_path.eq_ignore_ascii_case(hp))
         {
             state.risk_score = state.risk_score.saturating_add(95);
             if allow_auto_ban {
@@ -757,15 +821,8 @@ impl AgentDefenseEngine {
             });
         }
 
-        // 3. Soft RPM flood check
-        state.req_timestamps.push_back(now);
-        let one_min_ago = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
-        let rpm = state
-            .req_timestamps
-            .iter()
-            .rev()
-            .take_while(|&&ts| ts >= one_min_ago)
-            .count() as u32;
+        // 3. Soft RPM flood check (O(1) 60-second ring buffer)
+        let rpm = state.rpm_ring.record_and_get(now);
         if rpm > cfg.rpm_limit {
             state.risk_score = state.risk_score.saturating_add(40);
             findings.push(Finding {
@@ -793,29 +850,24 @@ impl AgentDefenseEngine {
         }
 
         // 4.5 Known AI Training / RAG / Content-Scraping Crawler policy
-        let crawler_policy = cfg.ai_crawler_action.trim().to_ascii_lowercase();
-        if crawler_policy != "allow" {
+        let crawler_policy_raw = cfg.ai_crawler_action.trim();
+        if !crawler_policy_raw.eq_ignore_ascii_case("allow") {
             if let Some(mut f) = inspect_ai_crawler(req, agent_sigs) {
-                match crawler_policy.as_str() {
-                    "monitor" => {
-                        // Monitor-only: log finding without blocking or overriding genuine L1 attack blocks
-                        f.score = f.score.min(15);
-                    }
-                    "challenge" => {
-                        state.risk_score = state.risk_score.saturating_add(f.score / 2);
-                        forced_action = Some(Action::Challenge);
-                    }
-                    "block" => {
-                        state.risk_score = state.risk_score.saturating_add(f.score / 2);
-                        forced_action = Some(Action::Block);
-                    }
-                    _ => {
-                        // Default "deceive": serve realistic sinkhole/tarpit in deceive mode, block in block mode
-                        state.risk_score = state.risk_score.saturating_add(f.score / 2);
-                        break_feedback_loop = cfg.break_feedback_loop;
-                        tarpit_ms = tarpit_ms.max(cfg.tarpit_base_ms);
-                        prefer_sinkhole_response = true;
-                    }
+                if crawler_policy_raw.eq_ignore_ascii_case("monitor") {
+                    // Monitor-only: log finding without blocking or overriding genuine L1 attack blocks
+                    f.score = f.score.min(15);
+                } else if crawler_policy_raw.eq_ignore_ascii_case("challenge") {
+                    state.risk_score = state.risk_score.saturating_add(f.score / 2);
+                    forced_action = Some(Action::Challenge);
+                } else if crawler_policy_raw.eq_ignore_ascii_case("block") {
+                    state.risk_score = state.risk_score.saturating_add(f.score / 2);
+                    forced_action = Some(Action::Block);
+                } else {
+                    // Default "deceive": serve realistic sinkhole/tarpit in deceive mode, block in block mode
+                    state.risk_score = state.risk_score.saturating_add(f.score / 2);
+                    break_feedback_loop = cfg.break_feedback_loop;
+                    tarpit_ms = tarpit_ms.max(cfg.tarpit_base_ms);
+                    prefer_sinkhole_response = true;
                 }
                 findings.push(f);
             }
@@ -840,9 +892,9 @@ impl AgentDefenseEngine {
                 }
                 state.last_page_ts = Some(now);
 
-                let ua_l = req.header("user-agent").unwrap_or("").to_ascii_lowercase();
+                let ua = req.header("user-agent").unwrap_or("");
                 let claims_browser_or_bare =
-                    ua_l.contains("mozilla/5.0") || req.header("sec-fetch-dest").is_none();
+                    contains_ascii_ignore_case(ua, "mozilla/5.0") || req.header("sec-fetch-dest").is_none();
                 let zero_asset_scrape = state.html_pages.len() >= cfg.scraper_page_threshold.max(5)
                     && state.static_assets_seen == 0
                     && claims_browser_or_bare;
@@ -937,22 +989,22 @@ impl AgentDefenseEngine {
                 }
                 let cls = classify_differential_probe_class(field);
                 let non_benign = cls & !DIFF_CLASS_BENIGN;
-                let key = (extraction.route_template.clone(), field.location.clone());
+                let key = pair_key_hash(&extraction.route_template, &field.location);
                 if non_benign == 0 {
                     // Remember that we saw a benign baseline on this parameter if already tracked or within cap
-                    if state.diff_probes.len() < 64 || state.diff_probes.contains_key(&key) {
-                        let entry_dp = state
-                            .diff_probes
-                            .entry(key)
-                            .or_insert_with(|| (0u8, HashSet::new()));
+                    if let Some(entry_dp) = state.diff_probes.get_mut(&key) {
                         entry_dp.0 |= DIFF_CLASS_BENIGN;
+                    } else if state.diff_probes.len() < 64 {
+                        state
+                            .diff_probes
+                            .insert(key, (DIFF_CLASS_BENIGN, HashSet::new()));
                     }
                     continue;
                 }
                 if state.diff_probes.len() < 64 || state.diff_probes.contains_key(&key) {
                     let entry_dp = state
                         .diff_probes
-                        .entry(key.clone())
+                        .entry(key)
                         .or_insert_with(|| (0u8, HashSet::new()));
                     entry_dp.0 |= non_benign;
                     let vh = xxh3_64(field.value.normalized.as_bytes());
@@ -964,7 +1016,7 @@ impl AgentDefenseEngine {
                     let distinct_variants = entry_dp.1.len();
                     if (distinct_classes >= 2 && distinct_variants >= 2) || distinct_variants >= 3 {
                         triggered_loc = Some((
-                            format!("{} -> {}", key.0, key.1),
+                            format!("{} -> {}", extraction.route_template, field.location),
                             non_benign_mask,
                             distinct_variants,
                         ));
@@ -1163,11 +1215,11 @@ impl AgentDefenseEngine {
                 ) {
                     continue;
                 }
-                let pkey = (extraction.route_template.clone(), field.location.clone());
+                let pkey = pair_key_hash(&extraction.route_template, &field.location);
                 let cur_len = field.value.normalized.len();
                 let cur_mask = compute_char_mask(&field.value.normalized);
 
-                if let Some(profile) = self.profiles.get(&pkey) {
+                if let Some(mut profile) = self.profiles.get_mut(&pkey) {
                     let quorum_met = profile.samples >= cfg.profiler_min_samples
                         && profile.distinct_clients.len() >= cfg.profiler_quorum_clients.max(1);
                     if quorum_met
@@ -1201,10 +1253,20 @@ impl AgentDefenseEngine {
                         });
                         continue;
                     }
+                    // Single-lookup in-place clean baseline update
+                    profile.samples = profile.samples.saturating_add(1);
+                    if profile.distinct_clients.len() < 32 {
+                        profile.distinct_clients.insert(client_hash);
+                    }
+                    if cur_len > profile.max_len {
+                        profile.max_len = cur_len;
+                    }
+                    profile.char_mask |= cur_mask;
+                    continue;
                 }
 
-                // Learn clean baseline (capped at 10,000 parameter profiles)
-                if self.profiles.len() < 10_000 || self.profiles.contains_key(&pkey) {
+                // Learn new clean baseline (capped at 10,000 parameter profiles)
+                if self.profiles.len() < 10_000 {
                     let mut prof = self.profiles.entry(pkey).or_insert_with(|| ParamProfile {
                         samples: 0,
                         max_len: 0,
@@ -1550,14 +1612,13 @@ fn inspect_automation_headers(
         }
     }
 
-    let ua_lower = ua.to_ascii_lowercase();
-    if ua_lower.contains("mozilla/5.0")
-        && (ua_lower.contains("chrome/12")
-            || ua_lower.contains("chrome/13")
-            || ua_lower.contains("chrome/14"))
-        && req.header("accept-language").is_none()
+    if req.header("accept-language").is_none()
         && req.header("sec-fetch-mode").is_none()
         && req.header("sec-ch-ua").is_none()
+        && contains_ascii_ignore_case(ua, "mozilla/5.0")
+        && (contains_ascii_ignore_case(ua, "chrome/12")
+            || contains_ascii_ignore_case(ua, "chrome/13")
+            || contains_ascii_ignore_case(ua, "chrome/14"))
     {
         return Some(Finding {
             layer: Layer::L2AntiAgent,

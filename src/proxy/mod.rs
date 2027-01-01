@@ -1,4 +1,5 @@
 pub mod acme;
+pub mod bot_verify;
 pub mod dynamic;
 pub mod gates;
 pub mod ja4;
@@ -18,7 +19,7 @@ use crate::deception::{
     is_server_signature_etag, perturb_favicon_bytes, render_template, request_template_vars,
     sanitize_default_error_page_html, CompiledDeceptionPack, DeceptionResponse,
 };
-use crate::normalize::{ip_matches_any_cidr, resolve_client_ip};
+use crate::normalize::resolve_client_ip_with_set;
 use crate::pipeline::{ListenerStatus, NanoWafCore};
 use crate::types::{Action, InspectionDecision, RequestContext};
 use anyhow::{anyhow, Result};
@@ -336,10 +337,11 @@ fn spawn_listener_task(
             tokio::spawn(async move {
                 let peer_ip_str = peer_addr.ip().to_string();
                 let cfg_now = core.get_config();
+                let ip_idx_now = core.ip_index_for(&cfg_now);
                 // PROXY Protocol v1/v2 is ONLY trusted when the direct TCP peer is in `trusted_proxies`.
                 let use_proxy_proto = cfg_now.port_uses_proxy_protocol(local_port)
-                    && !cfg_now.server.trusted_proxies.is_empty()
-                    && ip_matches_any_cidr(&peer_ip_str, &cfg_now.server.trusted_proxies);
+                    && !ip_idx_now.trusted_proxies.is_empty()
+                    && ip_idx_now.trusted_proxies.contains_str(&peer_ip_str);
                 let has_certs = core.cert_resolver.has_any_cert();
                 let acceptor_now = tls_acceptor.read().clone();
 
@@ -666,6 +668,7 @@ async fn handle_request_inner(
     };
 
     // Resolve client IP according to configured src_ip_mode ("socket_ip" | "header" | "trusted_proxy")
+    let ip_index = core.ip_index_for(&cfg);
     let peer_ip = peer_addr.ip().to_string();
     let src_hdr_name = if cfg.server.src_ip_header.trim().is_empty() {
         "x-forwarded-for".to_string()
@@ -683,7 +686,7 @@ async fn handle_request_inner(
                     .map(|s| s.to_string())
             })
             .unwrap_or_else(|| peer_ip.clone()),
-        _ => resolve_client_ip(&peer_ip, src_hdr_val, &cfg.server.trusted_proxies),
+        _ => resolve_client_ip_with_set(&peer_ip, src_hdr_val, &ip_index.trusted_proxies),
     };
 
     let host_hdr = header_map.get("host").map(|s| s.as_str());
@@ -716,11 +719,13 @@ async fn handle_request_inner(
             Some(p) if p != 443 => format!("{host_clean}:{p}"),
             _ => host_clean,
         };
-        let pq = parts
-            .uri
-            .path_and_query()
-            .map(|x| x.as_str())
-            .unwrap_or("/");
+        let pq = gates::normalize_safe_redirect_uri(
+            parts
+                .uri
+                .path_and_query()
+                .map(|x| x.as_str())
+                .unwrap_or("/"),
+        );
         let location = format!("https://{target_authority}{pq}");
         core.telemetry.record_http_status(&route.name, 308);
         return Ok(Response::builder()
@@ -739,9 +744,9 @@ async fn handle_request_inner(
             .find_map(|kv| kv.strip_prefix("target="))
             .map(|raw| {
                 let decoded = raw.replace("%2F", "/").replace("%2f", "/");
-                decoded.split('?').next().unwrap_or("/").to_string()
+                let safe = gates::normalize_safe_redirect_uri(&decoded);
+                safe.split('?').next().unwrap_or("/").to_string()
             })
-            .filter(|p| p.starts_with('/'))
             .unwrap_or_else(|| "/".to_string());
         let target_route = cfg
             .match_route_with_host_and_port(host_hdr, &target_path, Some(local_port))
@@ -795,13 +800,31 @@ async fn handle_request_inner(
     }
 
     if parts.method == Method::POST && path == gates::CHALLENGE_VERIFY_PATH {
+        if let Some(retry_after) = core.check_edge_challenge_lockout(&client_ip) {
+            core.telemetry.record_http_status(&route.name, 429);
+            return Ok(Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("content-type", "application/json; charset=utf-8")
+                .header("retry-after", retry_after.to_string())
+                .header("cache-control", "no-store")
+                .header("x-protected-by", "NanoWAF")
+                .body(full_body(Bytes::from(
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "too_many_challenge_failures",
+                        "retry_after_secs": retry_after,
+                    })
+                    .to_string(),
+                )))
+                .unwrap());
+        }
         let ua = header_map.get("user-agent").map(|s| s.as_str()).unwrap_or("");
         match serde_json::from_slice::<ChallengeVerifyPayload>(&body_bytes) {
             Ok(payload) => {
                 let target_route = payload
                     .redirect
                     .as_deref()
-                    .filter(|r| r.starts_with('/'))
+                    .map(gates::normalize_safe_redirect_uri)
                     .map(|r| {
                         let rpath = r.split('?').next().unwrap_or("/");
                         cfg.match_route_with_host_and_port(host_hdr, rpath, Some(local_port))
@@ -819,6 +842,7 @@ async fn handle_request_inner(
                         if (target_route.captcha.require_browser_telemetry || needs_slide)
                             && payload.telemetry.is_none()
                         {
+                            core.record_edge_challenge_failure(&client_ip);
                             core.agent
                                 .record_automation_signal(&client_ip, &client_ip, 50);
                             core.record_challenge_log(
@@ -844,6 +868,7 @@ async fn handle_request_inner(
                         if needs_slide {
                             if let Some(ref tel) = payload.telemetry {
                                 if let Err(slide_err) = gates::evaluate_slide_telemetry(tel) {
+                                    core.record_edge_challenge_failure(&client_ip);
                                     core.record_challenge_log(
                                         &request_id,
                                         "captcha",
@@ -870,6 +895,7 @@ async fn handle_request_inner(
                             if let Some(ref tel) = payload.telemetry {
                                 let verdict = gates::evaluate_challenge_telemetry(tel, ua);
                                 if verdict.suspicious {
+                                    core.record_edge_challenge_failure(&client_ip);
                                     let tmp_ctx = RequestContext {
                                         request_id: request_id.clone(),
                                         client_ip: client_ip.clone(),
@@ -930,12 +956,14 @@ async fn handle_request_inner(
                             }
                         }
                         if !gates::consume_challenge_nonce(&verified_nonce) {
+                            core.record_edge_challenge_failure(&client_ip);
                             core.telemetry.record_http_status(&target_route.name, 403);
                             return Ok(json_response(
                                 StatusCode::FORBIDDEN,
                                 serde_json::json!({ "ok": false, "error": "ticket_replayed" }),
                             ));
                         }
+                        core.record_edge_challenge_success(&client_ip);
                         let ttl = target_route.captcha.ttl_secs.max(60);
                         let token = gates::issue_captcha_cookie_with_mode(
                             &target_route.id,
@@ -969,6 +997,7 @@ async fn handle_request_inner(
                         ));
                     }
                     Err(err) => {
+                        core.record_edge_challenge_failure(&client_ip);
                         core.record_challenge_log(
                             &request_id,
                             "captcha",
@@ -989,6 +1018,7 @@ async fn handle_request_inner(
                 }
             }
             Err(_) => {
+                core.record_edge_challenge_failure(&client_ip);
                 core.telemetry.record_http_status(&route.name, 403);
                 return Ok(json_response(
                     StatusCode::FORBIDDEN,
@@ -1021,7 +1051,7 @@ async fn handle_request_inner(
                 let target_route = payload
                     .redirect
                     .as_deref()
-                    .filter(|r| r.starts_with('/'))
+                    .map(gates::normalize_safe_redirect_uri)
                     .map(|r| {
                         let rpath = r.split('?').next().unwrap_or("/");
                         cfg.match_route_with_host_and_port(host_hdr, rpath, Some(local_port))
@@ -1193,7 +1223,7 @@ async fn handle_request_inner(
 
     // Prefer direct TLS-peeked JA4; fall back to `x-ja4-fingerprint` ONLY from trusted upstream edge proxies!
     let effective_ja4 = conn_ja4.or_else(|| {
-        if ip_matches_any_cidr(&peer_ip, &cfg.server.trusted_proxies) {
+        if ip_index.trusted_proxies.contains_str(&peer_ip) {
             header_map.get("x-ja4-fingerprint").cloned()
         } else {
             None
@@ -1219,9 +1249,8 @@ async fn handle_request_inner(
     let wants_html = accepts_html(&ctx.header_map);
     let cookie_hdr = ctx.header("cookie");
     let ua = ctx.header("user-agent").unwrap_or("");
-    let allowlist = cfg.effective_allowlist();
     let is_allowlisted =
-        !allowlist.is_empty() && ip_matches_any_cidr(&ctx.client_ip, &allowlist);
+        !ip_index.allowlist.is_empty() && ip_index.allowlist.contains_str(&ctx.client_ip);
 
     // SafeLine-parity + VIP edge gates (skipped when client IP is in effective allowlist)
     let mut waiting_room_set_cookie: Option<String> = None;
@@ -1319,8 +1348,84 @@ async fn handle_request_inner(
             ));
         }
 
+        // 1.25) Async FCrDNS Friendly Search-Engine Bot Verification (exempts verified SEO crawlers from
+        // Waiting Room / CAPTCHA / CC; in `strict` mode blocks spoofed crawler User-Agents with 403)
+        let mut is_verified_friendly_bot = false;
+        if cfg.server.verify_bot.is_enabled() {
+            match core
+                .bot_verifier
+                .verify(ua, &ctx.client_ip, &cfg.server.verify_bot)
+                .await
+            {
+                bot_verify::BotVerifyOutcome::RealBot { bot_name, hostname } => {
+                    is_verified_friendly_bot = true;
+                    core.record_challenge_log(
+                        &ctx.request_id,
+                        "verify_bot",
+                        &ctx.client_ip,
+                        &route.name,
+                        ctx.header("host").unwrap_or(""),
+                        &ctx.path,
+                        "",
+                        "passed",
+                        format!("Verified real {bot_name} via FCrDNS ({hostname})"),
+                    );
+                }
+                bot_verify::BotVerifyOutcome::FakeBot { bot_name, reason } => {
+                    core.record_challenge_log(
+                        &ctx.request_id,
+                        "verify_bot",
+                        &ctx.client_ip,
+                        &route.name,
+                        ctx.header("host").unwrap_or(""),
+                        &ctx.path,
+                        "",
+                        "failed",
+                        format!("Fake {bot_name} detected via FCrDNS ({reason})"),
+                    );
+                    if cfg.server.verify_bot.is_strict() {
+                        core.record_gate_event(
+                            &ctx,
+                            Action::Block,
+                            403,
+                            "GATE-FAKE-BOT",
+                            "fake_crawler",
+                            format!("Spoofed {bot_name} User-Agent failed FCrDNS verification ({reason})"),
+                        );
+                        core.telemetry.record_http_status(&route.name, 403);
+                        if wants_html && !cfg.server.opaque_block_responses {
+                            let html = gates::build_html_block_page_with_custom(
+                                "Blocked Fake Crawler",
+                                &format!("Client IP failed official {bot_name} FCrDNS verification."),
+                                &ctx.request_id,
+                                &route.name,
+                                &ctx.client_ip,
+                                "GATE-FAKE-BOT",
+                                false,
+                                &cfg.error_pages,
+                            );
+                            return Ok(html_response(StatusCode::FORBIDDEN, html));
+                        }
+                        return Ok(json_response(
+                            StatusCode::FORBIDDEN,
+                            serde_json::json!({
+                                "blocked_by": "NanoWAF",
+                                "request_id": ctx.request_id,
+                                "reason": "GATE-FAKE-BOT",
+                                "bot": bot_name,
+                            }),
+                        ));
+                    }
+                }
+                bot_verify::BotVerifyOutcome::NotClaimed
+                | bot_verify::BotVerifyOutcome::LookupError { .. } => {}
+            }
+        }
+
         // 1.5) Waiting Room Gate (Unlimited Concurrency Queue)
-        if vip::WaitingRoomManager::applies_to_path(&route.waiting_room, &ctx.path) {
+        if !is_verified_friendly_bot
+            && vip::WaitingRoomManager::applies_to_path(&route.waiting_room, &ctx.path)
+        {
             match core
                 .waiting_room
                 .evaluate(&route.id, &route.waiting_room, cookie_hdr)
@@ -1413,8 +1518,9 @@ async fn handle_request_inner(
         }
 
         // 2) Site Interactive CAPTCHA / PoW / Behavioral Slide Challenge
-        let captcha_exempt = !route.captcha.exempt_conditions.is_empty()
-            && core.eval_rule_conditions(&ctx, &route.captcha.exempt_conditions, "any");
+        let captcha_exempt = is_verified_friendly_bot
+            || (!route.captcha.exempt_conditions.is_empty()
+                && core.eval_rule_conditions(&ctx, &route.captcha.exempt_conditions, "any"));
         let captcha_triggered = route.captcha.trigger_conditions.is_empty()
             || core.eval_rule_conditions(&ctx, &route.captcha.trigger_conditions, "all");
         if gates::captcha_applies_to_path(&route.captcha, &ctx.path)
@@ -1485,8 +1591,9 @@ async fn handle_request_inner(
             ));
         }
 
-        // 3) Fine-Grained CC Rate Limiter (Session-aware, Error-Rate ban enforced, IP-Group exempt)
-        if let Some(hit) = core.cc_limiter.evaluate_rich(
+        // 3) Fine-Grained CC Rate Limiter (Session-aware, Error-Rate ban enforced, Radix-Trie IP-Group exempt)
+        if !is_verified_friendly_bot {
+        if let Some(hit) = core.cc_limiter.evaluate_rich_with_index(
             &route,
             &ctx.path,
             &ctx.client_ip,
@@ -1496,6 +1603,7 @@ async fn handle_request_inner(
             &ctx.query,
             &cfg.cc_rules,
             &cfg.ip_groups,
+            Some(&ip_index),
         ) {
             match hit.action {
                 CcAction::Challenge => {
@@ -1571,6 +1679,7 @@ async fn handle_request_inner(
                         ),
                     });
                     core.telemetry.record_http_status(&route.name, 429);
+                    let retry_after = hit.ban_secs.max(hit.window_secs).max(1);
                     if wants_html && !cfg.server.opaque_block_responses {
                         let html = gates::build_html_block_page_with_custom(
                             "Blocked For Access Too Fast",
@@ -1585,16 +1694,23 @@ async fn handle_request_inner(
                             true,
                             &cfg.error_pages,
                         );
-                        return Ok(html_response(StatusCode::TOO_MANY_REQUESTS, html));
+                        return Ok(with_retry_after(
+                            html_response(StatusCode::TOO_MANY_REQUESTS, html),
+                            retry_after,
+                        ));
                     }
-                    return Ok(json_response(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        serde_json::json!({
-                            "blocked_by": "NanoWAF",
-                            "request_id": ctx.request_id,
-                            "reason": "GATE-CC-BLOCK",
-                            "rule": hit.rule_name,
-                        }),
+                    return Ok(with_retry_after(
+                        json_response(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            serde_json::json!({
+                                "blocked_by": "NanoWAF",
+                                "request_id": ctx.request_id,
+                                "reason": "GATE-CC-BLOCK",
+                                "rule": hit.rule_name,
+                                "retry_after_secs": retry_after,
+                            }),
+                        ),
+                        retry_after,
                     ));
                 }
                 CcAction::Tarpit => {
@@ -1616,6 +1732,7 @@ async fn handle_request_inner(
                         ),
                     );
                     core.telemetry.record_http_status(&route.name, 429);
+                    let retry_after = hit.ban_secs.max(hit.window_secs).max(1);
                     if wants_html && !cfg.server.opaque_block_responses {
                         let html = gates::build_html_block_page(
                             "Blocked For Access Too Fast",
@@ -1623,16 +1740,23 @@ async fn handle_request_inner(
                             &ctx.request_id,
                             true,
                         );
-                        return Ok(html_response(StatusCode::TOO_MANY_REQUESTS, html));
+                        return Ok(with_retry_after(
+                            html_response(StatusCode::TOO_MANY_REQUESTS, html),
+                            retry_after,
+                        ));
                     }
-                    return Ok(json_response(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        serde_json::json!({
-                            "blocked_by": "NanoWAF",
-                            "request_id": ctx.request_id,
-                            "reason": "GATE-CC-TARPIT",
-                            "rule": hit.rule_name,
-                        }),
+                    return Ok(with_retry_after(
+                        json_response(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            serde_json::json!({
+                                "blocked_by": "NanoWAF",
+                                "request_id": ctx.request_id,
+                                "reason": "GATE-CC-TARPIT",
+                                "rule": hit.rule_name,
+                                "retry_after_secs": retry_after,
+                            }),
+                        ),
+                        retry_after,
                     ));
                 }
                 CcAction::Quarantine => {
@@ -1673,6 +1797,7 @@ async fn handle_request_inner(
                         ),
                     );
                     core.telemetry.record_http_status(&route.name, 429);
+                    let retry_after = hit.ban_secs.max(60);
                     if wants_html && !cfg.server.opaque_block_responses {
                         let html = gates::build_html_block_page(
                             "Blocked For Access Too Fast",
@@ -1680,19 +1805,27 @@ async fn handle_request_inner(
                             &ctx.request_id,
                             true,
                         );
-                        return Ok(html_response(StatusCode::TOO_MANY_REQUESTS, html));
+                        return Ok(with_retry_after(
+                            html_response(StatusCode::TOO_MANY_REQUESTS, html),
+                            retry_after,
+                        ));
                     }
-                    return Ok(json_response(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        serde_json::json!({
-                            "blocked_by": "NanoWAF",
-                            "request_id": ctx.request_id,
-                            "reason": "GATE-CC-QUARANTINE",
-                            "rule": hit.rule_name,
-                        }),
+                    return Ok(with_retry_after(
+                        json_response(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            serde_json::json!({
+                                "blocked_by": "NanoWAF",
+                                "request_id": ctx.request_id,
+                                "reason": "GATE-CC-QUARANTINE",
+                                "rule": hit.rule_name,
+                                "retry_after_secs": retry_after,
+                            }),
+                        ),
+                        retry_after,
                     ));
                 }
             }
+        }
         }
     }
 
@@ -2426,7 +2559,8 @@ async fn forward_to_upstream(
 
     let status = upstream_resp.status();
     core.agent.record_upstream_status(client_id, status.as_u16());
-    if let Some(err_hit) = core.cc_limiter.record_upstream_status_for_error_cc(
+    let err_ip_index = core.ip_index_for(&cfg);
+    if let Some(err_hit) = core.cc_limiter.record_upstream_status_for_error_cc_with_index(
         route,
         &ctx.path,
         status.as_u16(),
@@ -2437,6 +2571,7 @@ async fn forward_to_upstream(
         &ctx.query,
         &cfg.cc_rules,
         &cfg.ip_groups,
+        Some(&err_ip_index),
     ) {
         core.record_gate_event(
             ctx,
@@ -4047,6 +4182,14 @@ fn accepts_html(header_map: &HashMap<String, String>) -> bool {
         .get("accept")
         .map(|v| v.to_ascii_lowercase().contains("text/html"))
         .unwrap_or(false)
+}
+
+fn with_retry_after(mut resp: Response<RespBody>, secs: u64) -> Response<RespBody> {
+    if let Ok(val) = HeaderValue::from_str(&secs.max(1).to_string()) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("retry-after"), val);
+    }
+    resp
 }
 
 fn html_response(status: StatusCode, html: String) -> Response<RespBody> {

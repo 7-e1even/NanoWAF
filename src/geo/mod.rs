@@ -37,8 +37,8 @@ pub struct GeoDbStatus {
 pub struct GeoStore {
     city_reader: RwLock<Option<(String, maxminddb::Reader<Vec<u8>>)>>,
     asn_reader: RwLock<Option<(String, maxminddb::Reader<Vec<u8>>)>>,
-    /// Optional in-memory CIDR overrides (useful for private networks, custom ASN mappings & tests)
-    overrides: RwLock<Vec<(String, GeoInfo)>>,
+    /// Optional in-memory precompiled CIDR overrides (useful for private networks, custom ASN mappings & tests)
+    overrides: RwLock<Vec<(crate::normalize::IpCidrSet, GeoInfo)>>,
 }
 
 impl GeoStore {
@@ -96,7 +96,10 @@ impl GeoStore {
     }
 
     pub fn add_override(&self, cidr: String, info: GeoInfo) {
-        self.overrides.write().push((cidr, info));
+        let mut set = crate::normalize::IpCidrSet::new();
+        if set.insert_str(&cidr) {
+            self.overrides.write().push((set, info));
+        }
     }
 
     pub fn status(&self) -> GeoDbStatus {
@@ -112,19 +115,18 @@ impl GeoStore {
 
     pub fn lookup(&self, raw_ip: &str) -> GeoInfo {
         let clean = raw_ip.trim().trim_matches(|c| c == '[' || c == ']');
-        // Check explicit CIDR overrides first
+        let Ok(ip) = clean.parse::<IpAddr>() else {
+            return GeoInfo::default();
+        };
+        // Check precompiled CIDR overrides first
         {
             let ovs = self.overrides.read();
-            for (cidr, info) in ovs.iter() {
-                if crate::normalize::ip_matches_any_cidr(clean, std::slice::from_ref(cidr)) {
+            for (cidr_set, info) in ovs.iter() {
+                if cidr_set.contains_ip(ip) {
                     return info.clone();
                 }
             }
         }
-
-        let Ok(ip) = clean.parse::<IpAddr>() else {
-            return GeoInfo::default();
-        };
 
         let mut info = GeoInfo::default();
         if let Some((_, ref reader)) = *self.city_reader.read() {

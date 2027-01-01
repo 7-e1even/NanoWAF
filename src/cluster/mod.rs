@@ -282,6 +282,7 @@ pub fn verify_and_apply_snapshot(
         cfg.cluster.last_snapshot_hash = Some(snapshot.hash.clone());
         cfg.ensure_defaults();
     }
+    core.refresh_ip_index();
     let _ = core.reload_certs();
     let _ = core.persist_config();
     core.notify_listeners_changed();

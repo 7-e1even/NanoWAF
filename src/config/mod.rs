@@ -1604,16 +1604,24 @@ impl AppConfig {
     }
 
     pub fn effective_allowlist(&self) -> Vec<String> {
-        let mut out = self.server.ip_allowlist.clone();
+        let mut seen = std::collections::HashSet::with_capacity(
+            self.server.ip_allowlist.len() + self.ip_lists.len(),
+        );
+        let mut out = Vec::with_capacity(self.server.ip_allowlist.len());
+        for cidr in &self.server.ip_allowlist {
+            if seen.insert(cidr.as_str()) {
+                out.push(cidr.clone());
+            }
+        }
         for e in &self.ip_lists {
-            if e.enabled && e.list_type == "allow" && !out.contains(&e.cidr) {
+            if e.enabled && e.list_type == "allow" && seen.insert(e.cidr.as_str()) {
                 out.push(e.cidr.clone());
             }
         }
         for g in &self.ip_groups {
             if g.enabled && g.list_type == "allow" {
                 for cidr in &g.cidrs {
-                    if !out.contains(cidr) {
+                    if seen.insert(cidr.as_str()) {
                         out.push(cidr.clone());
                     }
                 }
@@ -1623,16 +1631,24 @@ impl AppConfig {
     }
 
     pub fn effective_denylist(&self) -> Vec<String> {
-        let mut out = self.server.ip_denylist.clone();
+        let mut seen = std::collections::HashSet::with_capacity(
+            self.server.ip_denylist.len() + self.ip_lists.len(),
+        );
+        let mut out = Vec::with_capacity(self.server.ip_denylist.len());
+        for cidr in &self.server.ip_denylist {
+            if seen.insert(cidr.as_str()) {
+                out.push(cidr.clone());
+            }
+        }
         for e in &self.ip_lists {
-            if e.enabled && e.list_type == "deny" && !out.contains(&e.cidr) {
+            if e.enabled && e.list_type == "deny" && seen.insert(e.cidr.as_str()) {
                 out.push(e.cidr.clone());
             }
         }
         for g in &self.ip_groups {
             if g.enabled && g.list_type == "deny" {
                 for cidr in &g.cidrs {
-                    if !out.contains(cidr) {
+                    if seen.insert(cidr.as_str()) {
                         out.push(cidr.clone());
                     }
                 }
@@ -1954,6 +1970,54 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Async Forward-Confirmed Reverse DNS (FCrDNS) friendly search-engine crawler verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VerifyBotConfig {
+    /// "off" (default) | "allow" (exempt verified real bots from CAPTCHA/CC/WaitingRoom, log fakes)
+    /// | "strict" (exempt verified real bots and block spoofed crawler UAs with 403)
+    pub mode: String,
+    /// Enabled search-engine crawlers: ["google", "bing", "baidu", "yandex", "sogou", "apple"]
+    pub bots: Vec<String>,
+    /// Optional explicit DNS resolver address (e.g. "8.8.8.8:53"); empty uses /etc/resolv.conf
+    pub dns_server: Option<String>,
+    /// Per-lookup DNS timeout in milliseconds (clamped 200..=5000)
+    pub timeout_ms: u64,
+    /// Positive FCrDNS cache TTL in seconds (clamped 60..=86400; negative cache uses TTL/6)
+    pub cache_ttl_secs: u64,
+}
+
+impl VerifyBotConfig {
+    pub fn is_enabled(&self) -> bool {
+        matches!(
+            self.mode.trim().to_ascii_lowercase().as_str(),
+            "allow" | "on" | "strict"
+        )
+    }
+
+    pub fn is_strict(&self) -> bool {
+        self.mode.trim().eq_ignore_ascii_case("strict")
+    }
+}
+
+impl Default for VerifyBotConfig {
+    fn default() -> Self {
+        Self {
+            mode: "off".to_string(),
+            bots: vec![
+                "google".to_string(),
+                "bing".to_string(),
+                "baidu".to_string(),
+                "yandex".to_string(),
+                "sogou".to_string(),
+            ],
+            dns_server: None,
+            timeout_ms: 1500,
+            cache_ttl_secs: 3600,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
@@ -2000,6 +2064,8 @@ pub struct ServerConfig {
     pub admin_password_hash: Option<String>,
     /// Disable admin authentication (only for trusted local debugging)
     pub admin_no_auth: bool,
+    /// Async FCrDNS friendly search-engine crawler verification (Googlebot, Bingbot, Baiduspider, etc.)
+    pub verify_bot: VerifyBotConfig,
     pub max_body_bytes: usize,
     pub max_headers: usize,
     pub max_header_bytes: usize,
@@ -2040,6 +2106,7 @@ impl Default for ServerConfig {
                 .to_string(),
             admin_password_hash: None,
             admin_no_auth: false,
+            verify_bot: VerifyBotConfig::default(),
             max_body_bytes: 2 * 1024 * 1024,
             max_headers: 100,
             max_header_bytes: 16384,

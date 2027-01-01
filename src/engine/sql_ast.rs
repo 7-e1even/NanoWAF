@@ -7,9 +7,12 @@
 //!   `IS [NOT] NULL/TRUE/FALSE`, `LOWER`/`UPPER`/`SUBSTR`/`LEFT`/`RIGHT`/`REPLACE`/`HEX`/`UNHEX`/`IF`/`COALESCE`
 //! - Markdown `---` horizontal rule & natural-language trailing prose disambiguation (zero FP!)
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use crate::engine::sqli::extract_anchor_windows;
 use crate::normalize::truncate;
 use crate::types::{Finding, Layer, Severity};
+use std::borrow::Cow;
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, PartialEq)]
 enum LexTok {
@@ -517,6 +520,19 @@ const SQL_AST_ANCHORS: &[&str] = &[
     " in (",
 ];
 
+/// Mathematically sound prefilter for `evaluate_ast_root`:
+/// `evaluate_ast_root` only fires on `Expr::Binary { op: "OR" | "AND" | "XOR", .. }`,
+/// which requires case-insensitive `or` (also covers `xor`), `and`, or `&&` in the input.
+fn sql_ast_logic_ac() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(["or", "and", "&&"])
+            .expect("valid SQL AST prefilter AC")
+    })
+}
+
 /// Entry point: anchor-sliced, multi-start recursive-descent SQL AST evaluation.
 pub fn inspect_sqli_ast(location: &str, input: &str) -> Option<Finding> {
     if input.len() < 4 {
@@ -529,6 +545,10 @@ pub fn inspect_sqli_ast(location: &str, input: &str) -> Option<Finding> {
             b'\'' | b'"' | b'(' | b'=' | b'<' | b'>' | b';' | b'-' | b'#' | b'!' | b'~'
         )
     }) {
+        return None;
+    }
+
+    if !sql_ast_logic_ac().is_match(input) {
         return None;
     }
 
@@ -550,29 +570,29 @@ fn inspect_sqli_ast_slice(location: &str, input: &str) -> Option<Finding> {
     ];
 
     for (ctx_name, prefix_ch) in contexts {
-        let candidate_src: String = match prefix_ch {
+        let candidate_src: Cow<'_, str> = match prefix_ch {
             Some('\'') => {
                 if !input.contains('\'') {
                     continue;
                 }
-                format!("'{input}")
+                Cow::Owned(format!("'{input}"))
             }
             Some('"') => {
                 if !input.contains('"') {
                     continue;
                 }
-                format!("\"{input}")
+                Cow::Owned(format!("\"{input}"))
             }
             Some(')') => {
                 if !input.contains(')') {
                     continue;
                 }
-                format!("({input}")
+                Cow::Owned(format!("({input}"))
             }
-            _ => input.to_string(),
+            _ => Cow::Borrowed(input),
         };
 
-        let raw_tokens = lex_sql(&candidate_src);
+        let raw_tokens = lex_sql(candidate_src.as_ref());
         let has_comment = raw_tokens.iter().any(|t| matches!(t, LexTok::Comment));
         let tokens: Vec<LexTok> = raw_tokens
             .into_iter()
@@ -580,6 +600,13 @@ fn inspect_sqli_ast_slice(location: &str, input: &str) -> Option<Finding> {
             .collect();
 
         if tokens.len() < 3 {
+            continue;
+        }
+        // Skip AST parsing when no logical connector token survived lexing (e.g. `or` was part of an identifier)
+        if !tokens.iter().any(|t| {
+            matches!(t, LexTok::Kw(k) if matches!(k.as_str(), "OR" | "AND" | "XOR"))
+                || matches!(t, LexTok::AmpAmp)
+        }) {
             continue;
         }
 

@@ -12,18 +12,25 @@ pub fn inspect_xss(location: &str, input: &str) -> Option<Finding> {
         return None;
     }
 
+    // Zero-allocation byte pre-check covering ALL XSS surfaces before lowercasing
+    if !input
+        .bytes()
+        .any(|b| matches!(b, b'<' | b':' | b'=' | b'[' | b'('))
+    {
+        return None;
+    }
+
     let lower = input.to_ascii_lowercase();
 
-    // Fast pre-check covering ALL XSS surfaces (HTML tags, URI schemes, attributes, CSS, JS bracket/breakout)
+    // Refine pre-check for colon-only strings without executable URI schemes
     if !lower.contains('<')
+        && !lower.contains('=')
+        && !lower.contains('[')
+        && !lower.contains('(')
         && !lower.contains("javascript:")
         && !lower.contains("vbscript:")
         && !lower.contains("livescript:")
         && !lower.contains("data:")
-        && !lower.contains('=')
-        && !lower.contains('[')
-        && !lower.contains("expression(")
-        && !lower.contains('(')
     {
         return None;
     }
@@ -459,6 +466,51 @@ fn scan_html5_tags(location: &str, input: &str, lower: &str) -> Option<Finding> 
                     token_trace: Some(format!("tag=<{tag_name}> attr=style")),
                 });
             }
+
+            // C2. HTML5 anchor download of active web documents (`<a download="x.html">`)
+            if matches!(local_tag, "a" | "area")
+                && attr.name == "download"
+                && [".html", ".htm", ".shtml", ".svg", ".xhtml", ".js"]
+                    .iter()
+                    .any(|ext| attr.value.trim().ends_with(ext))
+            {
+                return Some(Finding {
+                    layer: Layer::L1WebSemantic,
+                    category: "xss".into(),
+                    rule_id: "L1-XSS-DOWNLOAD-HTML".into(),
+                    severity: Severity::High,
+                    score: 80,
+                    location: location.into(),
+                    matched_sample: truncate(&input[tag_start..], 100),
+                    explanation: format!(
+                        "HTML tag `<{tag_name}>` forces active web document download (`download={}`)",
+                        attr.value
+                    ),
+                    token_trace: Some(format!("tag=<{tag_name}> attr=download")),
+                });
+            }
+
+            // C3. Legacy HTML dangling-markup / external resource `background` attribute injection
+            if matches!(local_tag, "body" | "table" | "td" | "tr")
+                && attr.name == "background"
+                && (attr.value.starts_with("//")
+                    || attr.value.starts_with("javascript:")
+                    || attr.value.starts_with("vbscript:"))
+            {
+                return Some(Finding {
+                    layer: Layer::L1WebSemantic,
+                    category: "xss".into(),
+                    rule_id: "L1-XSS-BG-INJ".into(),
+                    severity: Severity::High,
+                    score: 80,
+                    location: location.into(),
+                    matched_sample: truncate(&input[tag_start..], 100),
+                    explanation: format!(
+                        "HTML tag `<{tag_name}>` injects external/active `background` URL attribute"
+                    ),
+                    token_trace: Some(format!("tag=<{tag_name}> attr=background")),
+                });
+            }
         }
 
         // D. Active SVG / MathML / Meta vector tags
@@ -726,6 +778,8 @@ mod tests {
             "<script>alert(1)</script>",
             "<svg/onload=alert(1)>",
             "<a title=\"a>b\" onclick=alert(1)>x</a>",
+            "<a href=\"#\" download=\"page.html\">Click</a>",
+            "<body background=\"//example.test/?x\">",
             "top['alert']('XSS');//",
             "window['ale'+'rt'](1)",
             "javascript:alert(1)",
@@ -738,6 +792,7 @@ mod tests {
             "1<script",
             "javascript:void 0;",
             "javascript:void(0)",
+            "<a href=\"/report.pdf\" download=\"report.pdf\">Download PDF</a>",
             "<a onClick={(e) => e.preventDefault()}>Hover me</a>",
             "When x < 10 and y > 2",
         ] {

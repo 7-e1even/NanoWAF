@@ -1,4 +1,4 @@
-use crate::config::ServerConfig;
+use crate::config::{AppConfig, ServerConfig};
 use crate::types::{FieldKind, Finding, Layer, RequestContext, Severity};
 use base64::Engine;
 use brotli_decompressor::Decompressor as BrotliDecoder;
@@ -9,19 +9,21 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
 use std::net::IpAddr;
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
+use xxhash_rust::xxh3::Xxh3;
 
 const MAX_DAG_DEPTH: u8 = 4;
-const MAX_DAG_NEW_FIELDS: usize = 1024;
-const MAX_DAG_DECODE_BYTES: usize = 1024 * 1024;
+const MAX_DAG_NEW_FIELDS: usize = 16_384;
+const MAX_DAG_DECODE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_B64_TOKEN_LEN: usize = 131_072;
 const MAX_DECOMPRESS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
 const MAX_JSON_DUP_PAIRS: usize = 256;
 const MAX_MULTIPART_FIELD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HPP_JOIN_BYTES: usize = 65_536;
-const MAX_BINARY_EXTRACTED_RUNS: usize = 512;
-const MAX_BINARY_EXTRACTED_BYTES: usize = 256 * 1024;
+const MAX_BINARY_EXTRACTED_RUNS: usize = 2048;
+const MAX_BINARY_EXTRACTED_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct NormalizedValue {
@@ -71,18 +73,508 @@ pub struct ExtractionResult {
     pub protocol_findings: Vec<Finding>,
 }
 
+const IP_TRIE_NONE: u32 = u32::MAX;
+
+#[derive(Debug, Clone, Copy)]
+struct IpTrieNode {
+    children: [u32; 2],
+    is_match: bool,
+}
+
+impl IpTrieNode {
+    const EMPTY: Self = Self {
+        children: [IP_TRIE_NONE, IP_TRIE_NONE],
+        is_match: false,
+    };
+}
+
+/// Arena-backed IPv4/IPv6 Binary Radix Trie for O(32)/O(128) CIDR & exact-IP lookup.
+/// Eliminates per-request string parsing and linear scans when matching large IP feeds.
+#[derive(Debug, Clone, Default)]
+pub struct IpCidrSet {
+    v4: Vec<IpTrieNode>,
+    v6: Vec<IpTrieNode>,
+    match_all_v4: bool,
+    match_all_v6: bool,
+    count: usize,
+}
+
+impl IpCidrSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_cidrs<S: AsRef<str>>(cidrs: &[S]) -> Self {
+        let mut set = Self::new();
+        for entry in cidrs {
+            set.insert_str(entry.as_ref());
+        }
+        set
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn insert_str(&mut self, entry: &str) -> bool {
+        let e = entry.trim();
+        if e.is_empty() || e.starts_with('#') {
+            return false;
+        }
+        if let Some((net_str, prefix_str)) = e.split_once('/') {
+            let clean_net = net_str.trim().trim_matches(|c| c == '[' || c == ']');
+            let Ok(net) = clean_net.parse::<IpAddr>() else {
+                return false;
+            };
+            let Ok(prefix) = prefix_str.trim().parse::<u32>() else {
+                return false;
+            };
+            match net {
+                IpAddr::V4(v4) if prefix <= 32 => {
+                    self.insert_v4(u32::from(v4), prefix);
+                    true
+                }
+                IpAddr::V6(v6) if prefix <= 128 => {
+                    self.insert_v6(u128::from(v6), prefix);
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            let clean = e.trim_matches(|c| c == '[' || c == ']');
+            let Ok(exact) = clean.parse::<IpAddr>() else {
+                return false;
+            };
+            match exact {
+                IpAddr::V4(v4) => {
+                    self.insert_v4(u32::from(v4), 32);
+                    true
+                }
+                IpAddr::V6(v6) => {
+                    self.insert_v6(u128::from(v6), 128);
+                    true
+                }
+            }
+        }
+    }
+
+    pub fn insert_v4(&mut self, addr: u32, prefix: u32) {
+        let prefix = prefix.min(32);
+        if prefix == 0 {
+            self.match_all_v4 = true;
+            self.count += 1;
+            return;
+        }
+        if self.match_all_v4 {
+            self.count += 1;
+            return;
+        }
+        if self.v4.is_empty() {
+            self.v4.push(IpTrieNode::EMPTY);
+        }
+        let mut cur = 0usize;
+        for bit_idx in 0..prefix {
+            if self.v4[cur].is_match {
+                self.count += 1;
+                return;
+            }
+            let bit = ((addr >> (31 - bit_idx)) & 1) as usize;
+            let next = self.v4[cur].children[bit];
+            if next == IP_TRIE_NONE {
+                let new_idx = self.v4.len() as u32;
+                self.v4.push(IpTrieNode::EMPTY);
+                self.v4[cur].children[bit] = new_idx;
+                cur = new_idx as usize;
+            } else {
+                cur = next as usize;
+            }
+        }
+        self.v4[cur].is_match = true;
+        self.count += 1;
+    }
+
+    pub fn insert_v6(&mut self, addr: u128, prefix: u32) {
+        let prefix = prefix.min(128);
+        if prefix == 0 {
+            self.match_all_v6 = true;
+            self.count += 1;
+            return;
+        }
+        if self.match_all_v6 {
+            self.count += 1;
+            return;
+        }
+        if self.v6.is_empty() {
+            self.v6.push(IpTrieNode::EMPTY);
+        }
+        let mut cur = 0usize;
+        for bit_idx in 0..prefix {
+            if self.v6[cur].is_match {
+                self.count += 1;
+                return;
+            }
+            let bit = ((addr >> (127 - bit_idx)) & 1) as usize;
+            let next = self.v6[cur].children[bit];
+            if next == IP_TRIE_NONE {
+                let new_idx = self.v6.len() as u32;
+                self.v6.push(IpTrieNode::EMPTY);
+                self.v6[cur].children[bit] = new_idx;
+                cur = new_idx as usize;
+            } else {
+                cur = next as usize;
+            }
+        }
+        self.v6[cur].is_match = true;
+        self.count += 1;
+    }
+
+    #[inline]
+    pub fn contains_ip(&self, ip: IpAddr) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        match ip {
+            IpAddr::V4(v4) => self.contains_v4(u32::from(v4)),
+            IpAddr::V6(v6) => self.contains_v6(u128::from(v6)),
+        }
+    }
+
+    #[inline]
+    pub fn contains_str(&self, ip_str: &str) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let clean = ip_str.trim().trim_matches(|c| c == '[' || c == ']');
+        let Ok(ip) = clean.parse::<IpAddr>() else {
+            return false;
+        };
+        self.contains_ip(ip)
+    }
+
+    #[inline]
+    fn contains_v4(&self, addr: u32) -> bool {
+        if self.match_all_v4 {
+            return true;
+        }
+        if self.v4.is_empty() {
+            return false;
+        }
+        let mut cur = 0usize;
+        for bit_idx in 0..32 {
+            if self.v4[cur].is_match {
+                return true;
+            }
+            let bit = ((addr >> (31 - bit_idx)) & 1) as usize;
+            let next = self.v4[cur].children[bit];
+            if next == IP_TRIE_NONE {
+                return false;
+            }
+            cur = next as usize;
+        }
+        self.v4[cur].is_match
+    }
+
+    #[inline]
+    fn contains_v6(&self, addr: u128) -> bool {
+        if self.match_all_v6 {
+            return true;
+        }
+        if self.v6.is_empty() {
+            return false;
+        }
+        let mut cur = 0usize;
+        for bit_idx in 0..128 {
+            if self.v6[cur].is_match {
+                return true;
+            }
+            let bit = ((addr >> (127 - bit_idx)) & 1) as usize;
+            let next = self.v6[cur].children[bit];
+            if next == IP_TRIE_NONE {
+                return false;
+            }
+            cur = next as usize;
+        }
+        self.v6[cur].is_match
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IpIndexSignature {
+    trusted_hash: u64,
+    allow_server_hash: u64,
+    deny_server_hash: u64,
+    ip_lists_hash: u64,
+    ip_groups_meta_hash: u64,
+}
+
+fn hash_str_slice_fast(items: &[String]) -> u64 {
+    if items.is_empty() {
+        return 0;
+    }
+    let mut h = Xxh3::new();
+    h.update(&(items.len() as u64).to_le_bytes());
+    if items.len() <= 64 {
+        for s in items {
+            h.update(s.as_bytes());
+            h.update(&[0xff]);
+        }
+    } else {
+        for s in &items[..8] {
+            h.update(s.as_bytes());
+            h.update(&[0xff]);
+        }
+        let mid = items.len() / 2;
+        for s in &items[mid.saturating_sub(4)..(mid + 4).min(items.len())] {
+            h.update(s.as_bytes());
+            h.update(&[0xff]);
+        }
+        for s in &items[items.len() - 8..] {
+            h.update(s.as_bytes());
+            h.update(&[0xff]);
+        }
+    }
+    h.digest()
+}
+
+impl IpIndexSignature {
+    fn of(cfg: &AppConfig) -> Self {
+        let trusted_hash = hash_str_slice_fast(&cfg.server.trusted_proxies);
+        let allow_server_hash = hash_str_slice_fast(&cfg.server.ip_allowlist);
+        let deny_server_hash = hash_str_slice_fast(&cfg.server.ip_denylist);
+
+        let ip_lists_hash = if cfg.ip_lists.is_empty() {
+            0
+        } else {
+            let mut lh = Xxh3::new();
+            lh.update(&(cfg.ip_lists.len() as u64).to_le_bytes());
+            if cfg.ip_lists.len() <= 64 {
+                for e in &cfg.ip_lists {
+                    lh.update(&[u8::from(e.enabled)]);
+                    lh.update(e.list_type.as_bytes());
+                    lh.update(&[0]);
+                    lh.update(e.cidr.as_bytes());
+                    lh.update(&[0xff]);
+                }
+            } else {
+                let mut enabled_allow = 0u64;
+                let mut enabled_deny = 0u64;
+                for e in &cfg.ip_lists {
+                    if e.enabled {
+                        if e.list_type == "allow" {
+                            enabled_allow += 1;
+                        } else if e.list_type == "deny" {
+                            enabled_deny += 1;
+                        }
+                    }
+                }
+                lh.update(&enabled_allow.to_le_bytes());
+                lh.update(&enabled_deny.to_le_bytes());
+                for e in cfg.ip_lists.iter().take(4).chain(cfg.ip_lists.iter().rev().take(4)) {
+                    lh.update(&[u8::from(e.enabled)]);
+                    lh.update(e.cidr.as_bytes());
+                    lh.update(&[0xff]);
+                }
+            }
+            lh.digest()
+        };
+
+        let ip_groups_meta_hash = if cfg.ip_groups.is_empty() {
+            0
+        } else {
+            let mut gh = Xxh3::new();
+            gh.update(&(cfg.ip_groups.len() as u64).to_le_bytes());
+            for g in &cfg.ip_groups {
+                gh.update(&[u8::from(g.enabled)]);
+                gh.update(g.id.as_bytes());
+                gh.update(&[0]);
+                gh.update(g.name.as_bytes());
+                gh.update(&[0]);
+                gh.update(g.list_type.as_bytes());
+                gh.update(&[0]);
+                gh.update(g.updated_at.as_bytes());
+                gh.update(&(g.cidrs.len() as u64).to_le_bytes());
+                if let Some(first) = g.cidrs.first() {
+                    gh.update(first.as_bytes());
+                }
+                if let Some(last) = g.cidrs.last() {
+                    gh.update(last.as_bytes());
+                }
+                gh.update(&[0xff]);
+            }
+            gh.digest()
+        };
+
+        Self {
+            trusted_hash,
+            allow_server_hash,
+            deny_server_hash,
+            ip_lists_hash,
+            ip_groups_meta_hash,
+        }
+    }
+}
+
+/// Precompiled IPv4/IPv6 Radix Trie snapshot for all IP/CIDR tables in `AppConfig`.
+/// Enables O(32)/O(128) hot-path matching without per-request CIDR string parsing or O(N²) dedup.
+#[derive(Debug, Clone)]
+pub struct CompiledIpIndex {
+    sig: IpIndexSignature,
+    pub trusted_proxies: IpCidrSet,
+    pub allowlist: IpCidrSet,
+    pub denylist: IpCidrSet,
+    groups_by_id: HashMap<String, Arc<IpCidrSet>>,
+    groups_by_name_lower: HashMap<String, Arc<IpCidrSet>>,
+}
+
+impl CompiledIpIndex {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        let sig = IpIndexSignature::of(cfg);
+        let trusted_proxies = IpCidrSet::from_cidrs(&cfg.server.trusted_proxies);
+
+        let mut allowlist = IpCidrSet::from_cidrs(&cfg.server.ip_allowlist);
+        let mut denylist = IpCidrSet::from_cidrs(&cfg.server.ip_denylist);
+
+        for e in &cfg.ip_lists {
+            if !e.enabled {
+                continue;
+            }
+            if e.list_type == "allow" {
+                allowlist.insert_str(&e.cidr);
+            } else if e.list_type == "deny" {
+                denylist.insert_str(&e.cidr);
+            }
+        }
+
+        let mut groups_by_id = HashMap::with_capacity(cfg.ip_groups.len());
+        let mut groups_by_name_lower = HashMap::with_capacity(cfg.ip_groups.len());
+        for g in &cfg.ip_groups {
+            if !g.enabled {
+                continue;
+            }
+            let set = Arc::new(IpCidrSet::from_cidrs(&g.cidrs));
+            if g.list_type == "allow" {
+                for cidr in &g.cidrs {
+                    allowlist.insert_str(cidr);
+                }
+            } else if g.list_type == "deny" {
+                for cidr in &g.cidrs {
+                    denylist.insert_str(cidr);
+                }
+            }
+            groups_by_id.insert(g.id.clone(), Arc::clone(&set));
+            if !g.name.is_empty() {
+                groups_by_name_lower.insert(g.name.to_ascii_lowercase(), set);
+            }
+        }
+
+        Self {
+            sig,
+            trusted_proxies,
+            allowlist,
+            denylist,
+            groups_by_id,
+            groups_by_name_lower,
+        }
+    }
+
+    #[inline]
+    pub fn matches_config(&self, cfg: &AppConfig) -> bool {
+        self.sig == IpIndexSignature::of(cfg)
+    }
+
+    pub fn lookup_group(&self, group_id_or_name: &str) -> Option<&Arc<IpCidrSet>> {
+        let key = group_id_or_name.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.groups_by_id
+            .get(key)
+            .or_else(|| self.groups_by_name_lower.get(&key.to_ascii_lowercase()))
+    }
+
+    pub fn matches_group(&self, ip_str: &str, group_id_or_name: &str) -> bool {
+        self.lookup_group(group_id_or_name)
+            .is_some_and(|set| set.contains_str(ip_str))
+    }
+
+    pub fn matches_any_group(&self, ip_str: &str, group_ids: &[String]) -> bool {
+        if group_ids.is_empty() {
+            return false;
+        }
+        let clean = ip_str.trim().trim_matches(|c| c == '[' || c == ']');
+        let Ok(ip) = clean.parse::<IpAddr>() else {
+            return false;
+        };
+        group_ids
+            .iter()
+            .any(|gid| self.lookup_group(gid).is_some_and(|set| set.contains_ip(ip)))
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive substring search (`needle_lower` must be lowercase ASCII).
+#[inline]
+pub fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first {
+            let mut j = 1;
+            while j < nb.len() && hb[i + j].to_ascii_lowercase() == nb[j] {
+                j += 1;
+            }
+            if j == nb.len() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Zero-allocation ASCII case-insensitive prefix check (`prefix_lower` must be lowercase ASCII).
+#[inline]
+pub fn starts_with_ascii_ignore_case(haystack: &str, prefix_lower: &str) -> bool {
+    let pb = prefix_lower.as_bytes();
+    let hb = haystack.as_bytes();
+    if pb.len() > hb.len() {
+        return false;
+    }
+    hb[..pb.len()].eq_ignore_ascii_case(pb)
+}
+
 /// Fast CIDR / exact IP matching (shared by L0 allowlist/denylist and trusted_proxies).
 pub fn ip_matches_any_cidr(ip_str: &str, cidrs: &[String]) -> bool {
-    let Ok(ip) = ip_str.trim().parse::<IpAddr>() else {
+    let Ok(ip) = ip_str
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+    else {
         return false;
     };
     for entry in cidrs {
         let e = entry.trim();
         if let Some((net_str, prefix_str)) = e.split_once('/') {
-            let Ok(net) = net_str.parse::<IpAddr>() else {
+            let Ok(net) = net_str
+                .trim()
+                .trim_matches(|c| c == '[' || c == ']')
+                .parse::<IpAddr>()
+            else {
                 continue;
             };
-            let Ok(prefix) = prefix_str.parse::<u32>() else {
+            let Ok(prefix) = prefix_str.trim().parse::<u32>() else {
                 continue;
             };
             match (ip, net) {
@@ -108,13 +600,41 @@ pub fn ip_matches_any_cidr(ip_str: &str, cidrs: &[String]) -> bool {
                 }
                 _ => {}
             }
-        } else if let Ok(exact) = e.parse::<IpAddr>() {
+        } else if let Ok(exact) = e.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
             if ip == exact {
                 return true;
             }
         }
     }
     false
+}
+
+/// Resolve client IP using a precompiled `IpCidrSet` Radix Trie (zero per-request CIDR parsing).
+pub fn resolve_client_ip_with_set(
+    peer_ip: &str,
+    xff_header: Option<&str>,
+    trusted_proxies: &IpCidrSet,
+) -> String {
+    if trusted_proxies.is_empty() || !trusted_proxies.contains_str(peer_ip) {
+        return peer_ip.to_string();
+    }
+    let Some(xff) = xff_header else {
+        return peer_ip.to_string();
+    };
+    let hops: Vec<&str> = xff
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.parse::<IpAddr>().is_ok())
+        .collect();
+    if hops.is_empty() {
+        return peer_ip.to_string();
+    }
+    for hop in hops.iter().rev() {
+        if !trusted_proxies.contains_str(hop) {
+            return (*hop).to_string();
+        }
+    }
+    hops[0].to_string()
 }
 
 /// Resolve client IP safely: only honor X-Forwarded-For when direct TCP peer is in `trusted_proxies`.
@@ -370,8 +890,8 @@ fn check_protocol_anomalies_with_decompressed(
     let mut content_types: Vec<&str> = Vec::new();
 
     for (k, v) in &req.headers {
-        let kl = k.to_ascii_lowercase();
         if k.len() + v.len() > cfg.max_header_bytes {
+            let kl = k.to_ascii_lowercase();
             findings.push(Finding {
                 layer: Layer::L0Protocol,
                 category: "protocol_anomaly".into(),
@@ -392,6 +912,7 @@ fn check_protocol_anomalies_with_decompressed(
             || v.contains('\n')
             || v.contains('\0')
         {
+            let kl = k.to_ascii_lowercase();
             findings.push(Finding {
                 layer: Layer::L0Protocol,
                 category: "http_smuggling".into(),
@@ -407,11 +928,11 @@ fn check_protocol_anomalies_with_decompressed(
             });
         }
 
-        if kl == "content-length" {
+        if k.eq_ignore_ascii_case("content-length") {
             content_lengths.push(v.trim());
-        } else if kl == "transfer-encoding" {
+        } else if k.eq_ignore_ascii_case("transfer-encoding") {
             transfer_encodings.push(v.trim());
-        } else if kl == "content-type" {
+        } else if k.eq_ignore_ascii_case("content-type") {
             content_types.push(v.trim());
         }
     }
@@ -626,14 +1147,42 @@ fn exceeds_json_depth(bytes: &[u8], max_depth: usize) -> Option<usize> {
 
 /// Streaming duplicate-key detector + fallback leaf extractor for JSON parser-differential bypasses.
 /// Catches `{"id":"' OR 1=1--","id":"1"}` where serde_json::Map silently overwrites the first value!
+/// Fast-path: zero-alloc borrowed string slices and value skipping when no duplicate keys exist.
 fn scan_json_duplicate_keys(json_str: &str) -> (Vec<String>, Vec<(String, String)>) {
+    enum KeyScope<'a> {
+        Small(Vec<Cow<'a, str>>),
+        Large(HashSet<Cow<'a, str>>),
+    }
+    impl<'a> KeyScope<'a> {
+        #[inline]
+        fn insert(&mut self, key: Cow<'a, str>) -> bool {
+            match self {
+                KeyScope::Small(v) => {
+                    if v.iter().any(|existing| existing == &key) {
+                        return false;
+                    }
+                    if v.len() >= 16 {
+                        let mut set: HashSet<Cow<'a, str>> = v.drain(..).collect();
+                        let res = set.insert(key);
+                        *self = KeyScope::Large(set);
+                        res
+                    } else {
+                        v.push(key);
+                        true
+                    }
+                }
+                KeyScope::Large(s) => s.insert(key),
+            }
+        }
+    }
+
     let bytes = json_str.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    let mut stack: Vec<HashSet<String>> = Vec::new();
+    let mut stack: Vec<KeyScope<'_>> = Vec::with_capacity(4);
     let mut dup_keys = Vec::new();
     let mut extra_pairs = Vec::new();
-    let mut expect_key_stack: Vec<bool> = Vec::new();
+    let mut expect_key_stack: Vec<bool> = Vec::with_capacity(4);
 
     while i < len {
         let b = bytes[i];
@@ -643,7 +1192,7 @@ fn scan_json_duplicate_keys(json_str: &str) -> (Vec<String>, Vec<(String, String
         }
         match b {
             b'{' => {
-                stack.push(HashSet::new());
+                stack.push(KeyScope::Small(Vec::new()));
                 expect_key_stack.push(true);
                 i += 1;
             }
@@ -665,26 +1214,27 @@ fn scan_json_duplicate_keys(json_str: &str) -> (Vec<String>, Vec<(String, String
                 i += 1;
             }
             b'"' => {
-                let Some((s, next_i)) = read_json_string(json_str, i) else {
+                let expecting_key = expect_key_stack.last().copied().unwrap_or(false);
+                if !expecting_key {
+                    // Fast-skip JSON string value with zero allocations
+                    let Some(next_i) = skip_json_string(bytes, i) else {
+                        break;
+                    };
+                    i = next_i;
+                    continue;
+                }
+                let Some((s, next_i)) = read_json_string_cow(json_str, i) else {
                     break;
                 };
                 i = next_i;
-                let expecting_key = expect_key_stack.last().copied().unwrap_or(false);
-                if expecting_key {
-                    // Confirm followed by ':'
-                    let mut k = i;
-                    while k < len && bytes[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    if k < len && bytes[k] == b':' {
-                        if let Some(scope) = stack.last_mut() {
-                            if !scope.insert(s.clone()) {
-                                if !dup_keys.contains(&s) {
-                                    dup_keys.push(s.clone());
-                                }
-                            }
-                            // If this key is ALREADY known duplicated later, or if we want all
-                            // shadowed string values when duplicates exist, we'll collect in a second pass only if dup_keys is non-empty!
+                let mut k = i;
+                while k < len && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < len && bytes[k] == b':' {
+                    if let Some(scope) = stack.last_mut() {
+                        if !scope.insert(s.clone()) && !dup_keys.iter().any(|d| d == s.as_ref()) {
+                            dup_keys.push(s.into_owned());
                         }
                     }
                 }
@@ -728,6 +1278,37 @@ fn scan_json_duplicate_keys(json_str: &str) -> (Vec<String>, Vec<(String, String
     }
 
     (dup_keys, extra_pairs)
+}
+
+#[inline]
+fn skip_json_string(bytes: &[u8], start_quote: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut i = start_quote + 1;
+    while i < len {
+        match bytes[i] {
+            b'"' => return Some(i + 1),
+            b'\\' => i += 2,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn read_json_string_cow(src: &str, start_quote: usize) -> Option<(Cow<'_, str>, usize)> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = start_quote + 1;
+    while i < len {
+        match bytes[i] {
+            b'"' => return Some((Cow::Borrowed(&src[start_quote + 1..i]), i + 1)),
+            b'\\' => {
+                let (owned, next_i) = read_json_string(src, start_quote)?;
+                return Some((Cow::Owned(owned), next_i));
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 fn read_json_string(src: &str, start_quote: usize) -> Option<(String, usize)> {
@@ -792,9 +1373,8 @@ fn read_json_string(src: &str, start_quote: usize) -> Option<(String, usize)> {
 /// - Zero-width / Bidi stripping + NFKC homoglyph folding
 /// - Safe Base64 extraction (up to 128KB, standard/URL-safe/double-encoded)
 pub fn normalize_value(input: &str, decode_plus_as_space: bool) -> NormalizedValue {
-    let raw_lower_check = input.contains("%ac%ed%00%05")
-        || input.contains("%AC%ED%00%05")
-        || (input.contains('%') && input.to_ascii_lowercase().contains("%ac%ed%00%05"));
+    let raw_lower_check =
+        input.contains('%') && contains_ascii_ignore_case(input, "%ac%ed%00%05");
 
     let needs_work = input.bytes().any(|b| {
         b == b'%'
@@ -976,17 +1556,18 @@ pub fn extract_printable_base64(input: &str) -> Vec<String> {
         return results;
     }
 
-    // Skip benign binary image/font data URIs (still inspect data:text/html and data:image/svg+xml!)
-    let lower_head: String = input.chars().take(48).collect::<String>().to_ascii_lowercase();
-    if lower_head.starts_with("data:image/png")
-        || lower_head.starts_with("data:image/jpeg")
-        || lower_head.starts_with("data:image/gif")
-        || lower_head.starts_with("data:image/webp")
-        || lower_head.starts_with("data:font/")
-        || lower_head.starts_with("data:audio/")
-        || lower_head.starts_with("data:video/")
-    {
-        return results;
+    // Skip benign binary image/font data URIs without allocating on non-data: strings
+    if starts_with_ascii_ignore_case(input, "data:") {
+        if starts_with_ascii_ignore_case(input, "data:image/png")
+            || starts_with_ascii_ignore_case(input, "data:image/jpeg")
+            || starts_with_ascii_ignore_case(input, "data:image/gif")
+            || starts_with_ascii_ignore_case(input, "data:image/webp")
+            || starts_with_ascii_ignore_case(input, "data:font/")
+            || starts_with_ascii_ignore_case(input, "data:audio/")
+            || starts_with_ascii_ignore_case(input, "data:video/")
+        {
+            return results;
+        }
     }
 
     // Split on common structural delimiters (including `[` `]` for `param[BASE64]` and leading `/` for `/BASE64`)
@@ -2060,11 +2641,10 @@ fn extract_fields_inner(
     // 1. URI Path + Proxy-Origin path desync differential check
     if !req.path.is_empty() && req.path != "/" {
         let path_norm = normalize_value(&req.path, false);
-        let lower_raw = req.path.to_ascii_lowercase();
-        if lower_raw.contains("..;")
-            || lower_raw.contains("%2e%2e")
-            || lower_raw.contains("%252e")
-            || lower_raw.contains('\\')
+        if req.path.contains("..;")
+            || req.path.contains('\\')
+            || contains_ascii_ignore_case(&req.path, "%2e%2e")
+            || contains_ascii_ignore_case(&req.path, "%252e")
             || path_norm.normalized.contains("../")
         {
             differentials.path_desync = true;
@@ -2081,7 +2661,9 @@ fn extract_fields_inner(
 
     // 2. Query string: ALL keys & values up to `cfg.max_query_params` (fail-closed on overflow) + HPP merged views
     if !req.query.is_empty() {
-        let mut hpp_groups: HashMap<String, Vec<String>> = HashMap::new();
+        let may_have_hpp = req.query.contains('&');
+        let mut hpp_refs: Vec<(String, usize)> = Vec::new();
+        let mut has_dup_query_key = false;
         let mut query_param_count = 0usize;
         for pair in req.query.split('&').filter(|p| !p.is_empty()) {
             query_param_count += 1;
@@ -2099,7 +2681,14 @@ fn extract_fields_inner(
                 None => (pair, "", false),
             };
             let norm_k = normalize_value(k, true);
-            let key_benign = has_eq && is_benign_field_key(&norm_k.normalized, true);
+            let has_framework_key = contains_ascii_ignore_case(&norm_k.normalized, "class.module")
+                || contains_ascii_ignore_case(&norm_k.normalized, "class.classloader")
+                || contains_ascii_ignore_case(&norm_k.normalized, "#post_render")
+                || contains_ascii_ignore_case(&norm_k.normalized, "#pre_render")
+                || contains_ascii_ignore_case(&norm_k.normalized, "#lazy_builder")
+                || contains_ascii_ignore_case(&norm_k.normalized, "#access_callback");
+            let key_benign =
+                has_eq && !has_framework_key && is_benign_field_key(&norm_k.normalized, true);
             if !norm_k.normalized.is_empty() && !key_benign {
                 // Emit BOTH full `pair` (prevents `=` splitting `<img src=x onerror=...>`) and standalone key
                 let full_pair_norm = if has_eq {
@@ -2129,11 +2718,7 @@ fn extract_fields_inner(
             if !v.is_empty() {
                 let norm_v = normalize_value(v, true);
                 let loc = format!("query.{}", truncate(&norm_k.normalized, 48));
-                let kl = norm_k.normalized.to_ascii_lowercase();
-                hpp_groups
-                    .entry(kl)
-                    .or_default()
-                    .push(norm_v.normalized.clone());
+                let field_idx = fields.len();
                 fields.push(ExtractedField {
                     location: loc,
                     kind: FieldKind::QueryVal,
@@ -2142,32 +2727,52 @@ fn extract_fields_inner(
                     decode_chain: vec!["query"],
                     parsed_into_children: false,
                 });
+                if may_have_hpp {
+                    let key_owned = if norm_k.normalized.bytes().any(|b| b.is_ascii_uppercase()) {
+                        norm_k.normalized.to_ascii_lowercase()
+                    } else {
+                        norm_k.normalized
+                    };
+                    if !has_dup_query_key && hpp_refs.iter().any(|(prev, _)| prev == &key_owned) {
+                        has_dup_query_key = true;
+                    }
+                    hpp_refs.push((key_owned, field_idx));
+                }
             }
         }
 
-        for (key, vals) in hpp_groups {
-            if vals.len() >= 2 {
-                differentials.duplicate_query_keys.push(key.clone());
-                let comma_joined = vals.join(",");
-                let space_joined = vals.join(" ");
-                if comma_joined.len() <= MAX_HPP_JOIN_BYTES {
-                    fields.push(ExtractedField {
-                        location: format!("query.hpp_comma.{key}"),
-                        kind: FieldKind::QueryHppMerged,
-                        value: normalize_value(&comma_joined, false),
-                        decode_depth: 1,
-                        decode_chain: vec!["query", "hpp_comma"],
-                        parsed_into_children: false,
-                    });
-                    if space_joined != comma_joined {
+        if has_dup_query_key {
+            let mut hpp_groups: HashMap<String, Vec<String>> = HashMap::new();
+            for (key, fidx) in hpp_refs {
+                hpp_groups
+                    .entry(key)
+                    .or_default()
+                    .push(fields[fidx].value.normalized.clone());
+            }
+            for (key, vals) in hpp_groups {
+                if vals.len() >= 2 {
+                    differentials.duplicate_query_keys.push(key.clone());
+                    let comma_joined = vals.join(",");
+                    let space_joined = vals.join(" ");
+                    if comma_joined.len() <= MAX_HPP_JOIN_BYTES {
                         fields.push(ExtractedField {
-                            location: format!("query.hpp_space.{key}"),
+                            location: format!("query.hpp_comma.{key}"),
                             kind: FieldKind::QueryHppMerged,
-                            value: normalize_value(&space_joined, false),
+                            value: normalize_value(&comma_joined, false),
                             decode_depth: 1,
-                            decode_chain: vec!["query", "hpp_space"],
+                            decode_chain: vec!["query", "hpp_comma"],
                             parsed_into_children: false,
                         });
+                        if space_joined != comma_joined {
+                            fields.push(ExtractedField {
+                                location: format!("query.hpp_space.{key}"),
+                                kind: FieldKind::QueryHppMerged,
+                                value: normalize_value(&space_joined, false),
+                                decode_depth: 1,
+                                decode_chain: vec!["query", "hpp_space"],
+                                parsed_into_children: false,
+                            });
+                        }
                     }
                 }
             }
@@ -2180,8 +2785,12 @@ fn extract_fields_inner(
         if raw_v.is_empty() {
             continue;
         }
-        let kl = raw_k.to_ascii_lowercase();
-        if kl == "cookie" {
+        let kl: Cow<'_, str> = if raw_k.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(raw_k.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(raw_k.as_str())
+        };
+        if kl.as_ref() == "cookie" {
             for raw_pair in raw_v.split(';') {
                 let trimmed_pair = raw_pair.trim();
                 if trimmed_pair.is_empty() {
@@ -2247,6 +2856,34 @@ fn extract_fields_inner(
                 decode_chain: vec!["header"],
                 parsed_into_children: false,
             });
+            if let Some((ref_base, rq)) = raw_v.split_once('?') {
+                let ref_trimmed = ref_base.trim_end_matches('/');
+                let is_search_ref = ref_trimmed.ends_with("/search")
+                    || ref_trimmed.ends_with("/s")
+                    || ref_trimmed.ends_with("/query")
+                    || contains_ascii_ignore_case(ref_base, "duckduckgo.com");
+                let has_xss_or_tpl = contains_ascii_ignore_case(rq, "%3c")
+                    || rq.contains('<')
+                    || rq.contains("{{")
+                    || rq.contains("${");
+                if !rq.is_empty()
+                    && rq.contains('+')
+                    && (!is_search_ref || has_xss_or_tpl)
+                    && (has_xss_or_tpl
+                        || rq
+                            .bytes()
+                            .any(|b| matches!(b, b'%' | b'\'' | b'"' | b'(' | b'$' | b'{')))
+                {
+                    fields.push(ExtractedField {
+                        location: "header.referer.query".into(),
+                        kind: FieldKind::HeaderReferer,
+                        value: normalize_value(rq, true),
+                        decode_depth: 0,
+                        decode_chain: vec!["header", "referer_query"],
+                        parsed_into_children: false,
+                    });
+                }
+            }
             continue;
         }
 
@@ -2308,7 +2945,7 @@ fn extract_fields_inner(
         }
 
         let kind = if matches!(
-            kl.as_str(),
+            kl.as_ref(),
             "user-agent"
                 | "origin"
                 | "host"
@@ -2678,6 +3315,11 @@ fn looks_actually_binary_bytes(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
     }
+    // PDF documents have ASCII headers & xref trailers around compressed FlateDecode streams in the middle.
+    let head_check = &bytes[..bytes.len().min(64)];
+    if bytes.len() > 256 && head_check.windows(5).any(|w| w == b"%PDF-") {
+        return true;
+    }
     let check_slice = |s: &[u8]| -> (usize, usize) {
         let mut bad = 0usize;
         for &b in s {
@@ -2702,16 +3344,23 @@ fn looks_actually_binary_bytes(bytes: &[u8]) -> bool {
     (total_bad * 100 / total_len) > 15
 }
 
-fn looks_actually_binary_str(s: &str) -> bool {
+pub(crate) fn looks_actually_binary_str(s: &str) -> bool {
     if s.is_empty() {
         return false;
     }
+    let is_bin_cp = |ch: char| -> bool {
+        let cp = ch as u32;
+        ch == '\u{FFFD}'
+            || cp < 0x09
+            || (cp > 0x0D && cp < 0x20)
+            || cp == 0x7F
+            || (0x80..=0x9F).contains(&cp)
+    };
     let mut bad = 0usize;
     let mut sampled = 0usize;
     for ch in s.chars().take(1024) {
         sampled += 1;
-        let cp = ch as u32;
-        if ch == '\u{FFFD}' || cp < 0x09 || (cp > 0x0D && cp < 0x20) || cp == 0x7F {
+        if is_bin_cp(ch) {
             bad += 1;
         }
     }
@@ -2722,13 +3371,12 @@ fn looks_actually_binary_str(s: &str) -> bool {
         }
         for ch in s[tail_start..].chars() {
             sampled += 1;
-            let cp = ch as u32;
-            if ch == '\u{FFFD}' || cp < 0x09 || (cp > 0x0D && cp < 0x20) || cp == 0x7F {
+            if is_bin_cp(ch) {
                 bad += 1;
             }
         }
     }
-    (bad * 100 / sampled.max(1)) > 15
+    (bad * 100 / sampled.max(1)) > 12
 }
 
 /// Content-driven printable string extractor for genuinely binary payloads (top-level or multipart).
@@ -2797,10 +3445,32 @@ fn extract_binary_printable_runs(
         let min_len = if at_boundary || has_structural_syntax || padded_before || padded_after {
             5
         } else {
-            8
+            16
         };
         if run.len() < min_len {
             continue;
+        }
+        // For coincidental interior runs inside large binary media (JPEG/PNG/PDF),
+        // require at least one 4-char alphanumeric word so random compressed entropy bytes don't flood the budget.
+        if !(at_boundary || has_structural_syntax || padded_before || padded_after) {
+            let mut max_alnum = 0usize;
+            let mut cur_alnum = 0usize;
+            for &b in run.as_bytes() {
+                if b.is_ascii_alphanumeric() {
+                    cur_alnum += 1;
+                    if cur_alnum > max_alnum {
+                        max_alnum = cur_alnum;
+                        if max_alnum >= 4 {
+                            break;
+                        }
+                    }
+                } else {
+                    cur_alnum = 0;
+                }
+            }
+            if max_alnum < 4 {
+                continue;
+            }
         }
 
         emitted_runs += 1;
@@ -2840,22 +3510,63 @@ fn extract_binary_printable_runs(
 fn run_canonicalization_dag(fields: &mut Vec<ExtractedField>, budget: &mut ExtractionBudget<'_>) {
     let mut queue: VecDeque<usize> = (0..fields.len()).collect();
 
+    let looks_like_json_container = |s: &str| -> bool {
+        let t = s.trim();
+        let t = t.strip_prefix('?').unwrap_or(t).trim();
+        t.len() >= 2
+            && ((t.starts_with('{') && t.ends_with('}'))
+                || (t.starts_with('[') && t.ends_with(']')))
+    };
+
     'dag: while let Some(idx) = queue.pop_front() {
         let depth = fields[idx].decode_depth;
         if depth >= MAX_DAG_DEPTH {
             continue;
         }
 
+        // Zero-allocation fast-skip for the 99.9% of fields that produce no DAG children!
+        let (maybe_json, has_null, has_hidden, has_b64) = {
+            let f = &fields[idx];
+            let mj = !f.parsed_into_children
+                && (looks_like_json_container(&f.value.raw)
+                    || looks_like_json_container(&f.value.normalized));
+            let hn = f.value.had_null_byte
+                && !f.parsed_into_children
+                && !f.decode_chain.ends_with(&["null_ws"]);
+            let hh = !f.value.hidden_unicode_tags.is_empty();
+            let hb = !f.value.decoded_base64_segments.is_empty();
+            (mj, hn, hh, hb)
+        };
+        if !maybe_json && !has_null && !has_hidden && !has_b64 {
+            continue;
+        }
+
         let loc = fields[idx].location.clone();
         let chain = fields[idx].decode_chain.clone();
-        let raw_text = fields[idx].value.raw.clone();
-        let norm_text = fields[idx].value.normalized.clone();
-        let b64_segs = fields[idx].value.decoded_base64_segments.clone();
-        let hidden_tags = fields[idx].value.hidden_unicode_tags.clone();
-        let had_null = fields[idx].value.had_null_byte;
+        let raw_text = if maybe_json || has_null {
+            fields[idx].value.raw.clone()
+        } else {
+            String::new()
+        };
+        let norm_text = if maybe_json || has_null {
+            fields[idx].value.normalized.clone()
+        } else {
+            String::new()
+        };
+        let b64_segs = if has_b64 {
+            fields[idx].value.decoded_base64_segments.clone()
+        } else {
+            Vec::new()
+        };
+        let hidden_tags = if has_hidden {
+            fields[idx].value.hidden_unicode_tags.clone()
+        } else {
+            String::new()
+        };
+        let had_null = has_null;
 
         // A. Embedded JSON inside any string field (try raw BEFORE \u0022 unescaping, then normalized!)
-        if !fields[idx].parsed_into_children {
+        if maybe_json {
             let try_parse = |s: &str| -> Option<Value> {
                 let t = s.trim().strip_prefix('?').unwrap_or(s.trim()).trim();
                 if t.len() >= 2
@@ -2875,7 +3586,7 @@ fn run_canonicalization_dag(fields: &mut Vec<ExtractedField>, budget: &mut Extra
                 let before = fields.len();
                 let mut next_chain = chain.clone();
                 next_chain.push("json");
-                let remaining_dag = MAX_DAG_NEW_FIELDS - budget.dag_added_fields;
+                let remaining_dag = MAX_DAG_NEW_FIELDS.saturating_sub(budget.dag_added_fields);
                 let mut jstate = JsonWalkState::new(
                     budget.cfg.max_json_nodes,
                     remaining_dag.min(budget.cfg.max_json_fields),
@@ -3459,5 +4170,92 @@ mod tests {
         assert_eq!(dups, vec!["id".to_string()]);
         assert_eq!(pairs.len(), 2);
         assert!(pairs.iter().any(|(_, v)| v == "' OR 1=1--"));
+    }
+
+    #[test]
+    fn test_ip_cidr_radix_trie_v4_v6_parity_and_compiled_index() {
+        let mut cidrs = vec![
+            "10.0.0.0/8".to_string(),
+            "192.168.10.0/24".to_string(),
+            "203.0.113.42".to_string(),
+            "198.51.100.128/25".to_string(),
+            "2001:db8:abcd::/48".to_string(),
+            "::1/128".to_string(),
+            "fe80::/10".to_string(),
+            "not-a-cidr".to_string(),
+            "# comment".to_string(),
+        ];
+        // Add 2,000 synthetic threat-feed CIDRs to test scale & parity
+        for i in 0..2000u32 {
+            cidrs.push(format!("172.{}.{}.0/24", 16 + (i / 256) % 16, i % 256));
+        }
+
+        let trie = IpCidrSet::from_cidrs(&cidrs);
+        let probes = [
+            "10.255.0.1",
+            "11.0.0.1",
+            "192.168.10.1",
+            "192.168.11.1",
+            "203.0.113.42",
+            "203.0.113.43",
+            "198.51.100.127",
+            "198.51.100.128",
+            "198.51.100.255",
+            "172.16.0.99",
+            "172.23.207.42",
+            "172.31.255.1",
+            "::1",
+            "[::1]",
+            "2001:db8:abcd:1234::1",
+            "2001:db8:abce::1",
+            "fe80::1",
+            "fec0::1",
+            "invalid",
+        ];
+        for p in probes {
+            assert_eq!(
+                trie.contains_str(p),
+                ip_matches_any_cidr(p, &cidrs),
+                "Radix Trie mismatch for probe `{p}`"
+            );
+        }
+
+        // `/0` matches all of its family and not the other family
+        let all_v4 = IpCidrSet::from_cidrs(&["0.0.0.0/0"]);
+        assert!(all_v4.contains_str("1.2.3.4"));
+        assert!(!all_v4.contains_str("2001:db8::1"));
+
+        let all_v6 = IpCidrSet::from_cidrs(&["::/0"]);
+        assert!(all_v6.contains_str("2001:db8::1"));
+        assert!(!all_v6.contains_str("1.2.3.4"));
+
+        // CompiledIpIndex tracks direct config edits & resolves trusted proxies via trie
+        let mut cfg = AppConfig::default();
+        cfg.server.trusted_proxies = vec!["127.0.0.1/32".into(), "10.0.0.0/8".into()];
+        cfg.server.ip_denylist = vec!["203.0.113.0/24".into()];
+        cfg.ip_groups.push(crate::config::IpFeedGroup {
+            id: "grp-bad".into(),
+            name: "ThreatFeed".into(),
+            list_type: "deny".into(),
+            source_url: None,
+            enabled: true,
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            comment: String::new(),
+            cidrs: vec!["198.51.100.0/24".into()],
+        });
+        let idx = CompiledIpIndex::from_config(&cfg);
+        assert!(idx.matches_config(&cfg));
+        assert!(idx.denylist.contains_str("203.0.113.9"));
+        assert!(idx.denylist.contains_str("198.51.100.77"));
+        assert!(idx.matches_group("198.51.100.77", "grp-bad"));
+        assert!(idx.matches_group("198.51.100.77", "threatfeed"));
+        assert_eq!(
+            resolve_client_ip_with_set("127.0.0.1", Some("1.2.3.4, 10.0.0.2"), &idx.trusted_proxies),
+            "1.2.3.4"
+        );
+
+        // Mutating trusted_proxies directly invalidates signature immediately
+        cfg.server.trusted_proxies.clear();
+        assert!(!idx.matches_config(&cfg));
     }
 }

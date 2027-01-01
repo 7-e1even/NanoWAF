@@ -1,101 +1,159 @@
 use crate::config::L1WebConfig;
 use crate::normalize::truncate;
 use crate::types::{Finding, Layer, Severity};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::OnceLock;
+
+const LFI_WRAPPERS: &[&str] = &[
+    "php://filter",
+    "php://input",
+    "expect://",
+    "phar://",
+    "zip://",
+    "jar:http://",
+    "jar:https://",
+    "jar:file://",
+    "netdoc://",
+    "file:///etc/",
+    "file:///proc/",
+    "file:///c:/",
+];
+
+const SENSITIVE_TARGETS: &[&str] = &[
+    "/etc/passwd",
+    "/etc/shadow",
+    "/etc/group",
+    "/etc/hosts",
+    "/proc/self/environ",
+    "/proc/self/cmdline",
+    "/proc/version",
+    "windows/win.ini",
+    "windows/system32/drivers/etc/hosts",
+    "/c$/users/",
+    "/c$/windows/",
+    "/d$/",
+    "/admin$/",
+    "ntuser.dat",
+    "boot.ini",
+    ".ssh/id_rsa",
+    ".ssh/authorized_keys",
+    ".aws/credentials",
+    ".git/config",
+    ".git/head",
+    "/.git/",
+    "web.config",
+    "web-inf/web.xml",
+    "web-inf/classes",
+    "meta-inf/context.xml",
+];
+
+fn path_lfi_ac() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| {
+        let mut pats: Vec<&str> = Vec::with_capacity(LFI_WRAPPERS.len() + SENSITIVE_TARGETS.len());
+        pats.extend_from_slice(LFI_WRAPPERS);
+        pats.extend_from_slice(SENSITIVE_TARGETS);
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(pats)
+            .expect("path LFI AhoCorasick valid")
+    })
+}
+
+const SSRF_SCHEMES: &[&str] = &[
+    "gopher://",
+    "dict://",
+    "ldap://",
+    "ldaps://",
+    "tftp://",
+    "netdoc://",
+];
+
+fn ssrf_schemes_ac() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(SSRF_SCHEMES)
+            .expect("SSRF schemes AhoCorasick valid")
+    })
+}
+
+/// Fast single-pass prefilter for `inspect_xxe_and_deser` covering ALL XXE/SSI/Deser/NoSQL/LDAP/PHP-object triggers.
+fn xxe_deser_prefilter_ac() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build([
+                "<!doctype",
+                "<!entity",
+                "<xi:include",
+                "schemalocation=",
+                "<!--#",
+                "@type",
+                "ro0ab",
+                "aced0005",
+                "aaeaaad",
+                "$type",
+                "typenamehandling",
+                "objectdataprovider",
+                "soap-env",
+                "python/object",
+                "<java.util.priorityqueue",
+                "<dynamic-proxy>",
+                "<javax.imageio",
+                "<org.codehaus.groovy",
+                "serialization=",
+                "__nosql_op__:",
+                "[$",
+                "$where",
+                "$or:",
+                "$or\":",
+                "$ne:",
+                "$regex:",
+                "db.",
+                "new date()",
+                "*)(",
+                "*(|",
+                ")(|",
+                ")(&",
+                ")(!",
+                "(&(",
+                "!(cn=",
+                "!(uid=",
+                ":2.5.13.",
+                "o:",
+            ])
+            .expect("XXE/Deser prefilter AhoCorasick valid")
+    })
+}
+
+fn is_clean_script_snippet(s: &str) -> bool {
+    if s.is_empty() || s.len() > 4096 || s.contains('\u{FFFD}') {
+        return false;
+    }
+    let mut non_ascii = 0usize;
+    let mut total = 0usize;
+    for ch in s.chars() {
+        total += 1;
+        let cp = ch as u32;
+        if cp < 0x09 || (cp > 0x0D && cp < 0x20) || cp == 0x7F {
+            return false;
+        }
+        if !ch.is_ascii() {
+            non_ascii += 1;
+        }
+    }
+    non_ascii * 5 <= total
+}
 
 /// Path Traversal, LFI, and sensitive file disclosure detector.
 pub fn inspect_path_traversal(location: &str, input: &str) -> Option<Finding> {
     if input.len() < 3 {
         return None;
-    }
-    let lower = input.to_ascii_lowercase().replace('\\', "/");
-
-    for proto in [
-        "php://filter",
-        "php://input",
-        "expect://",
-        "phar://",
-        "zip://",
-        "jar:http://",
-        "jar:https://",
-        "jar:file://",
-        "netdoc://",
-        "file:///etc/",
-        "file:///proc/",
-        "file:///c:/",
-    ] {
-        if lower.contains(proto) {
-            return Some(Finding {
-                layer: Layer::L1WebSemantic,
-                category: "lfi".into(),
-                rule_id: "L1-LFI-WRAPPER".into(),
-                severity: Severity::Critical,
-                score: 90,
-                location: location.into(),
-                matched_sample: truncate(input, 120),
-                explanation: format!("Dangerous file/stream wrapper `{proto}` detected"),
-                token_trace: Some(format!("wrapper={proto}")),
-            });
-        }
-    }
-
-    const SENSITIVE_TARGETS: &[&str] = &[
-        "/etc/passwd",
-        "/etc/shadow",
-        "/etc/group",
-        "/etc/hosts",
-        "/proc/self/environ",
-        "/proc/self/cmdline",
-        "/proc/version",
-        "windows/win.ini",
-        "windows/system32/drivers/etc/hosts",
-        "/c$/users/",
-        "/c$/windows/",
-        "/d$/",
-        "/admin$/",
-        "ntuser.dat",
-        "boot.ini",
-        ".ssh/id_rsa",
-        ".ssh/authorized_keys",
-        ".aws/credentials",
-        ".git/config",
-        ".git/head",
-        "/.git/",
-        "web.config",
-        "web-inf/web.xml",
-        "web-inf/classes",
-        "meta-inf/context.xml",
-    ];
-    for target in SENSITIVE_TARGETS {
-        if lower.contains(target) {
-            return Some(Finding {
-                layer: Layer::L1WebSemantic,
-                category: "path_traversal".into(),
-                rule_id: "L1-PATH-SENSITIVE".into(),
-                severity: Severity::Critical,
-                score: 90,
-                location: location.into(),
-                matched_sample: truncate(input, 120),
-                explanation: format!("Sensitive system/credential file target `{target}` detected"),
-                token_trace: Some(format!("target={target}")),
-            });
-        }
-    }
-
-    // Tomcat / F5 BIG-IP / Proxy path-parameter traversal bypass (`/..;/`)
-    if lower.contains("..;/") || lower.contains("/..;") {
-        return Some(Finding {
-            layer: Layer::L1WebSemantic,
-            category: "path_traversal".into(),
-            rule_id: "L1-PATH-SEMICOLON-BYPASS".into(),
-            severity: Severity::Critical,
-            score: 90,
-            location: location.into(),
-            matched_sample: truncate(input, 120),
-            explanation: "Path parameter traversal bypass (`..;/`) detected (Tomcat/F5 BIG-IP class)"
-                .into(),
-            token_trace: Some("bypass=..;/".into()),
-        });
     }
 
     // URI CRLF splitting (`%0d`/`%0a` decoded inside uri.path)
@@ -112,6 +170,69 @@ pub fn inspect_path_traversal(location: &str, input: &str) -> Option<Finding> {
             token_trace: Some("uri_crlf".into()),
         });
     }
+
+    let has_backslash = input.as_bytes().contains(&b'\\');
+    let norm_slash: Cow<'_, str> = if has_backslash {
+        Cow::Owned(input.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(input)
+    };
+    let s = norm_slash.as_ref();
+
+    if let Some(m) = path_lfi_ac().find(s) {
+        let idx = m.pattern().as_usize();
+        if idx < LFI_WRAPPERS.len() {
+            let proto = LFI_WRAPPERS[idx];
+            return Some(Finding {
+                layer: Layer::L1WebSemantic,
+                category: "lfi".into(),
+                rule_id: "L1-LFI-WRAPPER".into(),
+                severity: Severity::Critical,
+                score: 90,
+                location: location.into(),
+                matched_sample: truncate(input, 120),
+                explanation: format!("Dangerous file/stream wrapper `{proto}` detected"),
+                token_trace: Some(format!("wrapper={proto}")),
+            });
+        } else {
+            let target = SENSITIVE_TARGETS[idx - LFI_WRAPPERS.len()];
+            return Some(Finding {
+                layer: Layer::L1WebSemantic,
+                category: "path_traversal".into(),
+                rule_id: "L1-PATH-SENSITIVE".into(),
+                severity: Severity::Critical,
+                score: 90,
+                location: location.into(),
+                matched_sample: truncate(input, 120),
+                explanation: format!("Sensitive system/credential file target `{target}` detected"),
+                token_trace: Some(format!("target={target}")),
+            });
+        }
+    }
+
+    // Tomcat / F5 BIG-IP / Proxy path-parameter traversal bypass (`/..;/`)
+    if s.contains("..;/") || s.contains("/..;") {
+        return Some(Finding {
+            layer: Layer::L1WebSemantic,
+            category: "path_traversal".into(),
+            rule_id: "L1-PATH-SEMICOLON-BYPASS".into(),
+            severity: Severity::Critical,
+            score: 90,
+            location: location.into(),
+            matched_sample: truncate(input, 120),
+            explanation: "Path parameter traversal bypass (`..;/`) detected (Tomcat/F5 BIG-IP class)"
+                .into(),
+            token_trace: Some("bypass=..;/".into()),
+        });
+    }
+
+    let is_upload_or_path =
+        location == "uri.path" || location.starts_with("multipart.filename");
+    if !is_upload_or_path && !s.contains("..") {
+        return None;
+    }
+
+    let lower = s.to_ascii_lowercase();
 
     // Dangerous script file upload extensions on multipart filenames
     if location.starts_with("multipart.filename") {
@@ -139,7 +260,7 @@ pub fn inspect_path_traversal(location: &str, input: &str) -> Option<Finding> {
     }
 
     // Double-extension executable upload/access bypass (`.php.jpg`, `.jsp.png`, `.jspx.gif`)
-    if location == "uri.path" || location.starts_with("multipart.filename") {
+    if is_upload_or_path {
         for ext in [".php.", ".phtml.", ".jsp.", ".jspx.", ".asp.", ".aspx."] {
             if lower.contains(ext) {
                 return Some(Finding {
@@ -200,15 +321,25 @@ pub fn inspect_ssti(location: &str, input: &str) -> Option<Finding> {
         return None;
     }
 
+    // Fast zero-allocation precheck: every SSTI/EL/JNDI/ClassLoader/PHP-framework trigger needs a structural delimiter
+    if !input.bytes().any(|b| {
+        matches!(
+            b,
+            b'{' | b'<' | b'$' | b'#' | b'@' | b'%' | b'(' | b'.' | b'[' | b'\\'
+        )
+    }) {
+        return None;
+    }
+
     // 1. Collapse Log4j nested lookup obfuscation: `${lower:j}` / `${::-j}` -> `j`
-    let unfolded = if input.contains("${") {
-        unfold_log4j_lookups(input)
+    let unfolded: Cow<'_, str> = if input.contains("${") {
+        Cow::Owned(unfold_log4j_lookups(input))
     } else {
-        input.to_string()
+        Cow::Borrowed(input)
     };
 
-    // Also compute comment-stripped & string-concat-folded view for obfuscated EL/OGNL/PHP
-    let folded_expr = fold_expression_obfuscation(&unfolded);
+    // Also compute comment-stripped, string-concat-folded & escaped-EL (`$\A{` -> `${`) view
+    let folded_expr = fold_expression_obfuscation(unfolded.as_ref());
     let lower_folded = folded_expr.to_ascii_lowercase();
 
     for jndi in [
@@ -485,34 +616,81 @@ fn inspect_expression_languages(
     if let Some(pos) = lower_folded.find("<%") {
         if let Some(end) = lower_folded[pos + 2..].find("%>") {
             let inner = &lower_folded[pos + 2..pos + 2 + end];
-            if inner.contains("eval")
-                || inner.contains("execute")
-                || inner.contains("request(")
-                || inner.contains("runtime")
-                || inner.contains("processbuilder")
-                || inner.contains("getruntime")
-                || inner.contains("system(")
-                || inner.contains("popen(")
-                || inner.contains("import os")
-                || inner.contains("subprocess")
-                || inner.contains("io.popen")
-                || inner.contains("kernel.")
-                || inner.contains('`')
-            {
-                return Some(Finding {
-                    layer: Layer::L1WebSemantic,
-                    category: "webshell".into(),
-                    rule_id: "L1-SCRIPT-ASP-JSP".into(),
-                    severity: Severity::Critical,
-                    score: 95,
-                    location: location.into(),
-                    matched_sample: truncate(raw_input, 120),
-                    explanation: "Server-side ASP/JSP/ERB/Mako script evaluation tag `<% ... %>` detected"
-                        .into(),
-                    token_trace: Some("script=asp_jsp_erb".into()),
-                });
+            if is_clean_script_snippet(inner) {
+                let has_paired_backtick = inner
+                    .find('`')
+                    .and_then(|s| inner[s + 1..].find('`').map(|e| e >= 2))
+                    .unwrap_or(false);
+                if inner.contains("eval")
+                    || inner.contains("execute")
+                    || inner.contains("request(")
+                    || inner.contains("runtime")
+                    || inner.contains("processbuilder")
+                    || inner.contains("getruntime")
+                    || inner.contains("system(")
+                    || inner.contains("popen(")
+                    || inner.contains("import os")
+                    || inner.contains("subprocess")
+                    || inner.contains("io.popen")
+                    || inner.contains("kernel.")
+                    || has_paired_backtick
+                {
+                    return Some(Finding {
+                        layer: Layer::L1WebSemantic,
+                        category: "webshell".into(),
+                        rule_id: "L1-SCRIPT-ASP-JSP".into(),
+                        severity: Severity::Critical,
+                        score: 95,
+                        location: location.into(),
+                        matched_sample: truncate(raw_input, 120),
+                        explanation: "Server-side ASP/JSP/ERB/Mako script evaluation tag `<% ... %>` detected"
+                            .into(),
+                        token_trace: Some("script=asp_jsp_erb".into()),
+                    });
+                }
             }
         }
+    }
+
+    // F. Java ClassLoader property-path manipulation (Spring4Shell / Struts2 ClassLoader class)
+    if lower_folded.contains("class.module.classloader")
+        || lower_folded.contains("class.classloader.resources")
+        || lower_folded.contains("class.classloader.urls")
+    {
+        return Some(Finding {
+            layer: Layer::L1WebSemantic,
+            category: "rce".into(),
+            rule_id: "L1-EL-CLASSLOADER".into(),
+            severity: Severity::Critical,
+            score: 95,
+            location: location.into(),
+            matched_sample: truncate(raw_input, 120),
+            explanation: "Java ClassLoader property-path manipulation (`class.module.classLoader` / `class.classLoader`) detected".into(),
+            token_trace: Some("el=java_classloader".into()),
+        });
+    }
+
+    // G. PHP framework reflection controller dispatch (`\think\app/invokefunction`, `think\request` + callback)
+    if (lower_folded.contains("\\think\\app")
+        || lower_folded.contains("/think/app")
+        || lower_folded.contains("\\think\\request")
+        || lower_folded.contains("\\think\\template"))
+        && (lower_folded.contains("invokefunction")
+            || lower_folded.contains("call_user_func")
+            || lower_folded.contains("display"))
+    {
+        return Some(Finding {
+            layer: Layer::L1WebSemantic,
+            category: "rce".into(),
+            rule_id: "L1-EL-PHP-FRAMEWORK-RCE".into(),
+            severity: Severity::Critical,
+            score: 95,
+            location: location.into(),
+            matched_sample: truncate(raw_input, 120),
+            explanation: "PHP framework reflection / dynamic function invocation dispatch detected"
+                .into(),
+            token_trace: Some("el=php_framework_reflection".into()),
+        });
     }
 
     // D. Comment-obfuscated CMS / PHP template directive injection (e.g. `{pboot:if((get/*-*/(...)))}`
@@ -781,11 +959,17 @@ fn detect_template_engine_directives(
     None
 }
 
-/// Strip inline C-style `/*...*/` comments and fold string concatenations `'a'+'b'` / `"a"+"b"`
-/// inside expression-language payloads (defeats OGNL/PHP/template obfuscation cleanly).
-fn fold_expression_obfuscation(input: &str) -> String {
-    if !input.contains("/*") && !input.contains("'+'") && !input.contains("\"+\"") && !input.contains("' + '") {
-        return input.to_string();
+/// Strip inline C-style `/*...*/` comments, fold string concatenations `'a'+'b'` / `"a"+"b"`,
+/// and normalize escaped EL sequences (`$\A{...}` -> `${...}`) inside expression-language payloads.
+fn fold_expression_obfuscation(input: &str) -> Cow<'_, str> {
+    let has_escaped_el = input.contains("$\\");
+    if !has_escaped_el
+        && !input.contains("/*")
+        && !input.contains("'+'")
+        && !input.contains("\"+\"")
+        && !input.contains("' + '")
+    {
+        return Cow::Borrowed(input);
     }
     let bytes = input.as_bytes();
     let mut no_comment = String::with_capacity(input.len());
@@ -797,15 +981,29 @@ fn fold_expression_obfuscation(input: &str) -> String {
                 continue;
             }
         }
+        // Collapse Java EL backslash-escape bypass: `$\A{...}` / `$\x{...}` -> `${...}`
+        if bytes[i] == b'$' && i + 3 < bytes.len() && bytes[i + 1] == b'\\' {
+            let mut k = i + 2;
+            while k < bytes.len() && k < i + 6 && bytes[k].is_ascii_alphanumeric() {
+                k += 1;
+            }
+            if k > i + 2 && k < bytes.len() && bytes[k] == b'{' {
+                no_comment.push_str("${");
+                i = k + 1;
+                continue;
+            }
+        }
         let ch = input[i..].chars().next().unwrap();
         no_comment.push(ch);
         i += ch.len_utf8();
     }
-    no_comment
-        .replace("'+'", "")
-        .replace("\"+\"", "")
-        .replace("' + '", "")
-        .replace("\" + \"", "")
+    Cow::Owned(
+        no_comment
+            .replace("'+'", "")
+            .replace("\"+\"", "")
+            .replace("' + '", "")
+            .replace("\" + \"", ""),
+    )
 }
 
 /// Fold Log4j nested lookups like `${${lower:j}ndi:${::-l}dap://...}` into `${jndi:ldap://...}`.
@@ -850,47 +1048,51 @@ fn unfold_log4j_lookups(input: &str) -> String {
 }
 
 fn is_arithmetic_probe(compact: &str) -> bool {
-    if compact.len() < 3 || compact.len() > 24 {
+    if compact.len() < 3 || compact.len() > 32 {
         return false;
     }
-    for op in ['*', '/', '+', '-'] {
-        if let Some((l, r)) = compact.split_once(op) {
-            let l_ok = !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit());
-            let r_clean = r.trim_matches('\'').trim_matches('"');
-            let r_ok = !r_clean.is_empty() && r_clean.bytes().all(|b| b.is_ascii_digit());
-            if l_ok && r_ok {
-                return true;
-            }
+    // Accept 2+ numeric (or quoted-numeric) operands chained by `*`, `/`, `+`, `-` (e.g. `7*7`, `233*233*233`)
+    let mut op_count = 0usize;
+    for part in compact.split(['*', '/', '+', '-']) {
+        let clean = part.trim_matches('\'').trim_matches('"');
+        if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
         }
+        op_count += 1;
     }
-    false
+    op_count >= 2
 }
 
 /// XXE (XML External Entity & External DTD Subset) & Unsafe Deserialization (Fastjson / Java / XStream / PHP / YAML / NoSQL / LDAP / SSI).
 pub fn inspect_xxe_and_deser(location: &str, input: &str) -> Option<Finding> {
-    let loc_lower = location.to_ascii_lowercase();
-    if [
-        "[$ne]", "[$gt]", "[$gte]", "[$lt]", "[$lte]", "[$regex]", "[$where]", "[$nin]",
-        "[$exists]", "[$expr]", "[$or]", "[$and]", "[$function]",
-    ]
-    .iter()
-    .any(|op| loc_lower.contains(op))
-    {
-        return Some(Finding {
-            layer: Layer::L1WebSemantic,
-            category: "nosql_injection".into(),
-            rule_id: "L1-NOSQL-OP".into(),
-            severity: Severity::High,
-            score: 80,
-            location: location.into(),
-            matched_sample: truncate(&format!("{location}={input}"), 120),
-            explanation:
-                "MongoDB/NoSQL bracket query operator injection (`[$ne]`/`[$regex]`/`[$where]`) detected"
-                    .into(),
-            token_trace: Some(truncate(location, 60)),
-        });
+    if location.contains("[$") {
+        let loc_lower = location.to_ascii_lowercase();
+        if [
+            "[$ne]", "[$gt]", "[$gte]", "[$lt]", "[$lte]", "[$regex]", "[$where]", "[$nin]",
+            "[$exists]", "[$expr]", "[$or]", "[$and]", "[$function]",
+        ]
+        .iter()
+        .any(|op| loc_lower.contains(op))
+        {
+            return Some(Finding {
+                layer: Layer::L1WebSemantic,
+                category: "nosql_injection".into(),
+                rule_id: "L1-NOSQL-OP".into(),
+                severity: Severity::High,
+                score: 80,
+                location: location.into(),
+                matched_sample: truncate(&format!("{location}={input}"), 120),
+                explanation:
+                    "MongoDB/NoSQL bracket query operator injection (`[$ne]`/`[$regex]`/`[$where]`) detected"
+                        .into(),
+                token_trace: Some(truncate(location, 60)),
+            });
+        }
     }
     if input.len() < 8 {
+        return None;
+    }
+    if !xxe_deser_prefilter_ac().is_match(input) {
         return None;
     }
     let lower = input.to_ascii_lowercase();
@@ -1014,7 +1216,7 @@ pub fn inspect_xxe_and_deser(location: &str, input: &str) -> Option<Finding> {
             "processbuilder",
             "inetaddress",
             "java.net.url",
-            "jtaTransactionManager".to_ascii_lowercase().as_str(),
+            "jtatransactionmanager",
         ] {
             if lower.contains(gadget) {
                 return Some(Finding {
@@ -1165,12 +1367,20 @@ pub fn inspect_xxe_and_deser(location: &str, input: &str) -> Option<Finding> {
             || lower.contains("uid=")
             || lower.contains("userpassword=")
             || lower.contains("objectclass=")
-            || lower.contains("cn="));
+            || lower.contains("cn=")
+            || lower.contains("mail=")
+            || lower.contains("sn="));
     let has_ldap_nested_filter = lower.contains("(&(")
         && (lower.contains("(!(") || lower.contains("(|("))
-        && (lower.contains("uid=") || lower.contains("userpassword=") || lower.contains("objectclass="));
+        && (lower.contains("uid=")
+            || lower.contains("userpassword=")
+            || lower.contains("objectclass=")
+            || lower.contains("cn="));
+    let has_ldap_negated_wildcard =
+        (lower.contains("!(cn=*)") || lower.contains("!(uid=*)") || lower.contains("*(|(objectclass=*))"))
+            && lower.contains(')');
     let has_ldap_oid_match = lower.contains(":2.5.13.") && lower.contains(":=");
-    if has_ldap_breakout || has_ldap_nested_filter || has_ldap_oid_match {
+    if has_ldap_breakout || has_ldap_nested_filter || has_ldap_negated_wildcard || has_ldap_oid_match {
         return Some(Finding {
             layer: Layer::L1WebSemantic,
             category: "ldap_injection".into(),
@@ -1226,24 +1436,36 @@ pub fn inspect_ssrf(location: &str, input: &str) -> Option<Finding> {
     if input.len() < 6 {
         return None;
     }
+    if !input.as_bytes().contains(&b':') && !input.starts_with("//") {
+        return None;
+    }
+
+    if let Some(m) = ssrf_schemes_ac().find(input) {
+        let scheme = SSRF_SCHEMES[m.pattern().as_usize()];
+        return Some(Finding {
+            layer: Layer::L1WebSemantic,
+            category: "ssrf".into(),
+            rule_id: "L1-SSRF-SCHEME".into(),
+            severity: Severity::Critical,
+            score: 90,
+            location: location.into(),
+            matched_sample: truncate(input, 120),
+            explanation: format!("Non-HTTP SSRF protocol scheme `{scheme}` detected"),
+            token_trace: Some(format!("scheme={scheme}")),
+        });
+    }
+
+    // Only allocate lowercase copy if input can actually contain an HTTP(S) or protocol-relative URL
+    if !input.starts_with("//")
+        && !crate::normalize::contains_ascii_ignore_case(input, "http://")
+        && !crate::normalize::contains_ascii_ignore_case(input, "https://")
+        && !crate::normalize::contains_ascii_ignore_case(input, "http:\\")
+        && !crate::normalize::contains_ascii_ignore_case(input, "https:\\")
+    {
+        return None;
+    }
 
     let lower = input.to_ascii_lowercase();
-
-    for scheme in ["gopher://", "dict://", "ldap://", "ldaps://", "tftp://", "netdoc://"] {
-        if lower.contains(scheme) {
-            return Some(Finding {
-                layer: Layer::L1WebSemantic,
-                category: "ssrf".into(),
-                rule_id: "L1-SSRF-SCHEME".into(),
-                severity: Severity::Critical,
-                score: 90,
-                location: location.into(),
-                matched_sample: truncate(input, 120),
-                explanation: format!("Non-HTTP SSRF protocol scheme `{scheme}` detected"),
-                token_trace: Some(format!("scheme={scheme}")),
-            });
-        }
-    }
 
     // Normalize backslash URL bypass (`http:\\127.0.0.1` -> `http://127.0.0.1`)
     let norm_url = if lower.contains("http:\\") || lower.contains("https:\\") {
@@ -1268,10 +1490,38 @@ pub fn inspect_ssrf(location: &str, input: &str) -> Option<Finding> {
             }
         } else if let Some((userinfo, hostport)) = authority.rsplit_once('@') {
             let h1 = hostport.trim_start_matches('[').split(']').next().unwrap_or(hostport);
-            candidate_hosts.push(h1.split(':').next().unwrap_or(h1));
-            let h0 = userinfo.split(':').next().unwrap_or(userinfo);
-            if !h0.is_empty() {
-                candidate_hosts.push(h0);
+            let h1_host = h1.split(':').next().unwrap_or(h1);
+            candidate_hosts.push(h1_host);
+            let (h0_host, h0_port) = userinfo
+                .split_once(':')
+                .map(|(u, p)| (u, Some(p)))
+                .unwrap_or((userinfo, None));
+            if !h0_host.is_empty() {
+                candidate_hosts.push(h0_host);
+            }
+            // RFC 3986 Authority Confusion: `http(s)://<ipv4>:<port>@<host>` where userinfo masquerades as an IP:port authority
+            if location != "header.referer"
+                && location != "header.origin"
+                && !h1_host.is_empty()
+                && h0_host.parse::<std::net::Ipv4Addr>().is_ok()
+                && h0_port
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .map(|p| p > 0)
+                    .unwrap_or(false)
+            {
+                return Some(Finding {
+                    layer: Layer::L1WebSemantic,
+                    category: "ssrf".into(),
+                    rule_id: "L1-SSRF-AUTHORITY-CONFUSION".into(),
+                    severity: Severity::High,
+                    score: 85,
+                    location: location.into(),
+                    matched_sample: truncate(&scan[pos..], 120),
+                    explanation: format!(
+                        "RFC 3986 URL authority userinfo confusion (`{userinfo}@{h1_host}`) detected"
+                    ),
+                    token_trace: Some(format!("userinfo={userinfo} host={h1_host}")),
+                });
             }
         } else {
             candidate_hosts.push(authority.split(':').next().unwrap_or(authority));
@@ -1586,6 +1836,7 @@ mod tests {
         for u in [
             "http://127.0.0.1@example.com/a",
             "http://example.com@169.254.169.254/latest",
+            "https://198.51.100.10:8080@example.com/path",
             "http:\\\\127.0.0.1/admin",
             "http://127.0.0.1.nip.io/secret",
             "http://[fd00:ec2::254]/latest/meta-data/",
@@ -1595,7 +1846,7 @@ mod tests {
         }
         assert!(inspect_ssrf("query.url", "https://docs.rs/hyper/latest/").is_none());
 
-        // B3: SSTI template variants (FreeMarker, Smarty, Handlebars, Velocity, ERB)
+        // B3: SSTI template variants (FreeMarker, Smarty, Handlebars, Velocity, ERB, chained EL arithmetic)
         for ssti in [
             r#"<#assign x="freemarker.template.utility.Execute"?new()>${x("id")}"#,
             r#"[#assign ex="freemarker.template.utility.ObjectConstructor"?new()]${ex("java.lang.ProcessBuilder","id").start()}"#,
@@ -1605,6 +1856,7 @@ mod tests {
             "{{constructor.constructor('return process')()}}",
             r#"#set($x="")$x.getClass().forName("java.lang.Runtime")"#,
             "<%= system('id') %>",
+            "${233*233*233}",
         ] {
             assert!(inspect_ssti("query.tpl", ssti).is_some(), "Missed SSTI: {ssti}");
         }
