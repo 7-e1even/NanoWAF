@@ -1549,10 +1549,10 @@ pub fn normalize_value(input: &str, decode_plus_as_space: bool) -> NormalizedVal
 
 /// Safely detect and decode Base64-encoded strings (both standalone parameter values up to 128KB
 /// and embedded tokens) that decode cleanly to printable UTF-8 text.
-/// Defeats 8KB+ Base64 padding bypasses and double-Base64 wrapping.
+/// Defeats 8KB+ Base64 padding bypasses, unpadded Base64Flat, URL path segments, and double-Base64 wrapping.
 pub fn extract_printable_base64(input: &str) -> Vec<String> {
     let mut results = Vec::new();
-    if input.len() < 12 || input.len() > MAX_B64_TOKEN_LEN + 256 {
+    if input.len() < 8 || input.len() > MAX_B64_TOKEN_LEN + 256 {
         return results;
     }
 
@@ -1580,7 +1580,7 @@ pub fn extract_printable_base64(input: &str) -> Vec<String> {
     {
         // Also handle `key=BASE64` where `=` is a key-value separator (not trailing base64 padding!)
         let candidate_raw = if let Some((lhs, rhs)) = raw_tok.split_once('=') {
-            if !lhs.is_empty() && rhs.len() >= 12 && !rhs.starts_with('=') {
+            if !lhs.is_empty() && rhs.len() >= 8 && !rhs.starts_with('=') {
                 rhs
             } else {
                 raw_tok
@@ -1588,56 +1588,69 @@ pub fn extract_printable_base64(input: &str) -> Vec<String> {
         } else {
             raw_tok
         };
-        let t = candidate_raw.trim().trim_start_matches('/');
-        if t.len() < 10 || t.len() > MAX_B64_TOKEN_LEN {
-            continue;
-        }
-        if !t
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
-        {
-            continue;
-        }
-        let has_upper = t.bytes().any(|b| b.is_ascii_uppercase());
-        let has_lower = t.bytes().any(|b| b.is_ascii_lowercase());
-        let has_digit_or_pad = t
-            .bytes()
-            .any(|b| b.is_ascii_digit() || matches!(b, b'=' | b'+' | b'/'));
-        if !(has_upper && has_lower) {
-            continue;
+        let t_full = candidate_raw.trim().trim_start_matches('/');
+        // Try full token first; if that fails and it looks like a URL path (`/prefix/BASE64`), also try the trailing path segment
+        let mut candidates: [&str; 2] = [t_full, ""];
+        let mut cand_count = 1usize;
+        if let Some((_, last_seg)) = t_full.rsplit_once('/') {
+            if last_seg.len() >= 8 {
+                candidates[1] = last_seg;
+                cand_count = 2;
+            }
         }
 
-        if let Some(first_plain) = decode_b64_to_printable_utf8(t) {
-            // For pure-alpha unpadded Base64 (e.g. Base64Flat without digits/padding), require real
-            // protocol/injection syntax characters in decoded output so camelCase identifiers never FP.
-            if !has_digit_or_pad
-                && !first_plain.bytes().any(|b| {
-                    matches!(
-                        b,
-                        b'<' | b'>' | b'(' | b')' | b'\'' | b'"' | b';' | b'$' | b'{' | b'}' | b'\r' | b'\n' | b'|' | b'&' | b'='
-                    )
-                })
+        for &t in &candidates[..cand_count] {
+            if t.len() < 8 || t.len() > MAX_B64_TOKEN_LEN {
+                continue;
+            }
+            if !t
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
             {
                 continue;
             }
-            // Check for double-Base64 wrapping (base64(base64(payload)))
-            let trimmed_first = first_plain.trim();
-            if trimmed_first.len() >= 12
-                && trimmed_first.len() <= MAX_B64_TOKEN_LEN
-                && !trimmed_first.contains(' ')
-                && trimmed_first.bytes().all(|b| {
-                    b.is_ascii_alphanumeric()
-                        || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
-                })
-            {
-                if let Some(second_plain) = decode_b64_to_printable_utf8(trimmed_first) {
-                    results.push(second_plain);
-                }
+            let has_upper = t.bytes().any(|b| b.is_ascii_uppercase());
+            let has_lower = t.bytes().any(|b| b.is_ascii_lowercase());
+            let has_digit_or_pad = t
+                .bytes()
+                .any(|b| b.is_ascii_digit() || matches!(b, b'=' | b'+' | b'/'));
+            if !(has_upper && has_lower) {
+                continue;
             }
-            results.push(first_plain);
-            if results.len() >= 8 {
+
+            if let Some(first_plain) = decode_b64_to_printable_utf8(t) {
+                // For pure-alpha or short (<12 chars) unpadded Base64 (e.g. Base64Flat), require real
+                // protocol/injection syntax characters in decoded output so English/camelCase words never FP.
+                if (!has_digit_or_pad || t.len() < 12)
+                    && !first_plain.bytes().any(|b| {
+                        matches!(
+                            b,
+                            b'<' | b'>' | b'(' | b')' | b'\'' | b'"' | b';' | b'$' | b'{' | b'}' | b'\r' | b'\n' | b'|' | b'&' | b'='
+                        )
+                    })
+                {
+                    continue;
+                }
+                // Check for double-Base64 wrapping (base64(base64(payload)))
+                let trimmed_first = first_plain.trim();
+                if trimmed_first.len() >= 12
+                    && trimmed_first.len() <= MAX_B64_TOKEN_LEN
+                    && !trimmed_first.contains(' ')
+                    && trimmed_first.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+                    })
+                {
+                    if let Some(second_plain) = decode_b64_to_printable_utf8(trimmed_first) {
+                        results.push(second_plain);
+                    }
+                }
+                results.push(first_plain);
                 break;
             }
+        }
+        if results.len() >= 8 {
+            break;
         }
     }
 
@@ -1829,13 +1842,17 @@ fn html_entity_decode(input: &str) -> String {
 
     while i < len {
         if bytes[i] == b'&' {
-            // Numeric entities: `&#...` (with or without trailing `;`)
+            // Numeric entities: `&#...` (with or without trailing `;`, arbitrary leading zeros per WHATWG HTML5 §13.2.5.72)
             if i + 2 < len && bytes[i + 1] == b'#' {
                 let is_hex = bytes[i + 2] == b'x' || bytes[i + 2] == b'X';
                 let digits_start = if is_hex { i + 3 } else { i + 2 };
-                let mut j = digits_start;
+                let mut nz_start = digits_start;
+                while nz_start < len && bytes[nz_start] == b'0' && (nz_start - digits_start) < 64 {
+                    nz_start += 1;
+                }
+                let mut j = nz_start;
                 while j < len
-                    && (j - digits_start) < 10
+                    && (j - nz_start) < 8
                     && if is_hex {
                         bytes[j].is_ascii_hexdigit()
                     } else {
@@ -1846,7 +1863,7 @@ fn html_entity_decode(input: &str) -> String {
                 }
                 if j > digits_start {
                     let has_semi = j < len && bytes[j] == b';';
-                    let num_str = &input[digits_start..j];
+                    let num_str = if j > nz_start { &input[nz_start..j] } else { "0" };
                     let cp = if is_hex {
                         u32::from_str_radix(num_str, 16).ok()
                     } else {
@@ -1866,15 +1883,15 @@ fn html_entity_decode(input: &str) -> String {
                             }
                         }
                     }
-                    // Handle semicolon-less 2-hex-digit HTML symbol immediately followed by hex-letter text (e.g. `&#x3ealert`)
-                    if resolved.is_none() && !has_semi && is_hex && (j - digits_start) >= 2 {
-                        if let Ok(code2) = u32::from_str_radix(&input[digits_start..digits_start + 2], 16) {
+                    // Handle semicolon-less 2-hex-digit HTML symbol/whitespace immediately followed by hex-letter text (e.g. `&#x3ealert`, `&#x09ascript`)
+                    if resolved.is_none() && !has_semi && is_hex && (j - nz_start) >= 2 {
+                        if let Ok(code2) = u32::from_str_radix(&input[nz_start..nz_start + 2], 16) {
                             if matches!(
                                 code2,
-                                0x22 | 0x27 | 0x28 | 0x29 | 0x2F | 0x3A | 0x3B | 0x3C | 0x3D | 0x3E
+                                0x09 | 0x0A | 0x0D | 0x22 | 0x27 | 0x28 | 0x29 | 0x2F | 0x3A | 0x3B | 0x3C | 0x3D | 0x3E
                             ) {
                                 if let Some(ch) = char::from_u32(code2) {
-                                    resolved = Some((ch, digits_start + 2));
+                                    resolved = Some((ch, nz_start + 2));
                                 }
                             }
                         }
@@ -2615,6 +2632,39 @@ fn has_crlf_header_injection_inner(s: &str, allow_telemetry_header_dump: bool) -
     false
 }
 
+/// Fast zero-allocation detector for unescaped `&` HTML entities (`&#`, `&lt;`, `&gt;`, `&amp;`, `&equals;`, ...)
+/// or VBScript/ASP string-concatenation (`"&"`, `%22&%22`) inside query/form strings that `split('&')` would break.
+#[inline]
+fn has_unsplit_amp_payload(s: &str) -> bool {
+    if !s.contains('&') {
+        return false;
+    }
+    s.contains("&#")
+        || contains_ascii_ignore_case(s, "&%23")
+        || contains_ascii_ignore_case(s, "&lt;")
+        || contains_ascii_ignore_case(s, "&lt%3b")
+        || contains_ascii_ignore_case(s, "&gt;")
+        || contains_ascii_ignore_case(s, "&gt%3b")
+        || contains_ascii_ignore_case(s, "&amp;")
+        || contains_ascii_ignore_case(s, "&amp%3b")
+        || contains_ascii_ignore_case(s, "&quot;")
+        || contains_ascii_ignore_case(s, "&quot%3b")
+        || contains_ascii_ignore_case(s, "&equals;")
+        || contains_ascii_ignore_case(s, "&equals%3b")
+        || contains_ascii_ignore_case(s, "&colon;")
+        || contains_ascii_ignore_case(s, "&colon%3b")
+        || contains_ascii_ignore_case(s, "&sol;")
+        || contains_ascii_ignore_case(s, "&sol%3b")
+        || contains_ascii_ignore_case(s, "&lpar;")
+        || contains_ascii_ignore_case(s, "&lpar%3b")
+        || contains_ascii_ignore_case(s, "&rpar;")
+        || contains_ascii_ignore_case(s, "&rpar%3b")
+        || s.contains("\"&\"")
+        || contains_ascii_ignore_case(s, "%22&%22")
+        || contains_ascii_ignore_case(s, "%22&")
+        || contains_ascii_ignore_case(s, "&%22")
+}
+
 /// Extract structured fields across ALL HTTP surfaces and run the Recursive Decode-Parse-Unwrap DAG
 /// using default protocol limits.
 pub fn extract_fields(req: &RequestContext) -> ExtractionResult {
@@ -2776,6 +2826,20 @@ fn extract_fields_inner(
                     }
                 }
             }
+        }
+
+        // Preserve unescaped `&` HTML entities (`&lt;`, `&#x41`, `&equals;`) or VBScript `"&"` concat
+        // that `query.split('&')` would otherwise shatter across separate parameter fragments.
+        if may_have_hpp && req.query.len() <= MAX_HPP_JOIN_BYTES && has_unsplit_amp_payload(&req.query) {
+            let raw_val = req.query.split_once('=').map(|(_, v)| v).unwrap_or(&req.query);
+            fields.push(ExtractedField {
+                location: "query.raw_unsplit".into(),
+                kind: FieldKind::QueryVal,
+                value: normalize_value(raw_val, true),
+                decode_depth: 0,
+                decode_chain: vec!["query", "raw_unsplit"],
+                parsed_into_children: false,
+            });
         }
     }
 
@@ -3221,6 +3285,17 @@ fn extract_fields_inner(
                         });
                     }
                 }
+            }
+            if body_str.len() <= MAX_HPP_JOIN_BYTES && has_unsplit_amp_payload(&body_str) {
+                let raw_val = body_str.split_once('=').map(|(_, v)| v).unwrap_or(&body_str);
+                fields.push(ExtractedField {
+                    location: "form.raw_unsplit".into(),
+                    kind: FieldKind::FormField,
+                    value: normalize_value(raw_val, true),
+                    decode_depth: 0,
+                    decode_chain: vec!["form", "raw_unsplit"],
+                    parsed_into_children: false,
+                });
             }
         } else if ct.contains("multipart/form-data")
             || (body_trimmed.starts_with("--")
@@ -4257,5 +4332,52 @@ mod tests {
         // Mutating trusted_proxies directly invalidates signature immediately
         cfg.server.trusted_proxies.clear();
         assert!(!idx.matches_config(&cfg));
+    }
+
+    #[test]
+    fn test_base64flat_whatwg_entities_and_unsplit_amp_preservation() {
+        // Short unpadded Base64Flat (`\r\nQUIT\r\n` -> 11 chars without `=`)
+        let short_b64 = extract_printable_base64("DQpRVUlUDQo");
+        assert!(
+            short_b64.iter().any(|s| s.contains("QUIT")),
+            "Short unpadded Base64Flat must decode"
+        );
+        // Short normal camelCase word must NOT decode as Base64
+        assert!(extract_printable_base64("helloWorld").is_empty());
+
+        // Base64 embedded in trailing URL path segment
+        let path_b64 = extract_printable_base64("/api/v1/PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg");
+        assert!(
+            path_b64.iter().any(|s| s.contains("<script>")),
+            "Trailing URL path Base64Flat must decode"
+        );
+
+        // WHATWG HTML5 numeric entities with >10 leading zeros
+        let norm_zeros = normalize_value("&#0000000000106;&#x000000000061;", false);
+        assert_eq!(norm_zeros.normalized, "ja");
+
+        // Unescaped `&` HTML entity preserved across query splitting
+        let req = RequestContext {
+            request_id: "t1".into(),
+            client_ip: "127.0.0.1".into(),
+            method: "GET".into(),
+            raw_uri: "/search?q=&lt;svg%2Fonload&equals;alert(1)&gt;".into(),
+            path: "/search".into(),
+            query: "q=&lt;svg%2Fonload&equals;alert(1)&gt;".into(),
+            version: "HTTP/1.1".into(),
+            headers: vec![],
+            header_map: HashMap::new(),
+            body: vec![],
+            route_name: "default".into(),
+            upstream: "http://127.0.0.1:3000".into(),
+            ja4: None,
+        };
+        let ext = extract_fields(&req);
+        assert!(
+            ext.fields
+                .iter()
+                .any(|f| f.location == "query.raw_unsplit" && f.value.normalized.contains("<svg/onload=alert(1)>")),
+            "Unescaped & HTML entity in query must be preserved cleanly"
+        );
     }
 }

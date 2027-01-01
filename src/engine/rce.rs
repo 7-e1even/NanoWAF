@@ -228,6 +228,23 @@ pub fn inspect_rce(location: &str, input: &str) -> Option<Finding> {
         }
     }
 
+    // 1.65 Classic ASP / VBScript string-concatenation obfuscated Execute / Eval (`"Ex"&"ecute"`, `"Ev"&"al"`, `On Error Resume Next`)
+    if lower.contains('&') && (lower.contains("execute") || lower.contains("eval") || lower.contains("\"&\"") || lower.contains("'&'") || lower.contains("resume next")) {
+        if let Some(vbs_hit) = detect_vbscript_obf_rce(&lower) {
+            return Some(Finding {
+                layer: Layer::L1WebSemantic,
+                category: "rce".into(),
+                rule_id: "L1-RCE-VBS-OBF".into(),
+                severity: Severity::Critical,
+                score: 90,
+                location: location.into(),
+                matched_sample: truncate(input, 120),
+                explanation: format!("Obfuscated ASP/VBScript code execution (`{vbs_hit}`) detected"),
+                token_trace: Some(format!("vbs_rce={vbs_hit}")),
+            });
+        }
+    }
+
     // 2. Command substitution `$(...)` or backticks `` `...` `` (command-name agnostic)
     if let Some((syntax, inner)) = extract_command_substitution(effective, is_binary_extract) {
         return Some(Finding {
@@ -1129,7 +1146,39 @@ fn match_shell_command<'a>(fragment: &'a str) -> Option<ShellCommandMatch<'a>> {
     if raw_token.contains("://") || raw_token.contains('=') {
         return None;
     }
-    let stripped_empty = raw_token
+    // Handle form-encoded `+`-space shell arguments inside JSON/Multipart/Base64 (e.g. `|getent+hosts+evil.com&`)
+    let (effective_token, plus_rest) = if let Some((head, tail)) = raw_token.split_once('+') {
+        if matches!(
+            head,
+            "getent"
+                | "nslookup"
+                | "dig"
+                | "curl"
+                | "wget"
+                | "bash"
+                | "sh"
+                | "python"
+                | "python3"
+                | "perl"
+                | "nc"
+                | "ncat"
+                | "cat"
+                | "whoami"
+                | "uname"
+                | "ping"
+                | "powershell"
+                | "cmd.exe"
+        ) && !tail.is_empty()
+            && (tail.contains('+') || tail.contains('/') || tail.contains('.') || tail.starts_with('-'))
+        {
+            (head, Some(tail))
+        } else {
+            (raw_token, None)
+        }
+    } else {
+        (raw_token, None)
+    };
+    let stripped_empty = effective_token
         .replace("``", "")
         .replace("$()", "")
         .replace("$@", "")
@@ -1167,7 +1216,11 @@ fn match_shell_command<'a>(fragment: &'a str) -> Option<ShellCommandMatch<'a>> {
         return None;
     };
 
-    let immediate_after = &fragment[raw_token.len()..];
+    let immediate_after = if let Some(tail) = plus_rest {
+        tail
+    } else {
+        &fragment[raw_token.len()..]
+    };
     let rest_same_line = immediate_after.trim_start_matches([' ', '\t']);
 
     if (immediate_after.starts_with('>') || immediate_after.starts_with('<'))
@@ -1181,11 +1234,12 @@ fn match_shell_command<'a>(fragment: &'a str) -> Option<ShellCommandMatch<'a>> {
     } else {
         classify_command(matched)
     };
-    let has_ws_before_arg = immediate_after
-        .chars()
-        .next()
-        .map(|c| c == ' ' || c == '\t')
-        .unwrap_or(false);
+    let has_ws_before_arg = plus_rest.is_some()
+        || immediate_after
+            .chars()
+            .next()
+            .map(|c| c == ' ' || c == '\t')
+            .unwrap_or(false);
 
     let needs_strict_check = !explicit_bin_path
         && matches!(
@@ -1239,6 +1293,60 @@ fn match_shell_command<'a>(fragment: &'a str) -> Option<ShellCommandMatch<'a>> {
         rest_same_line,
         explicit_bin_path,
     })
+}
+
+/// Detect ASP/VBScript code execution obfuscated with `&` string concatenation or error suppression
+/// (e.g. `"Ex"&"ecute(...)`, `"Ev"&"al(...)`, `On Error Resume Next` paired with `Execute`/`Eval`/`CreateObject`).
+fn detect_vbscript_obf_rce(lower: &str) -> Option<&'static str> {
+    let has_vbs_concat = lower.contains("\"&\"")
+        || lower.contains("\" & \"")
+        || lower.contains("\"&")
+        || lower.contains("&\"");
+    let has_on_error = lower.contains("on error resume next");
+    if !has_vbs_concat && !has_on_error {
+        return None;
+    }
+    let folded = lower
+        .replace("\" & \"", "")
+        .replace("\"&\"", "")
+        .replace("' & '", "")
+        .replace("'&'", "");
+    if folded.contains("createobject(")
+        && (folded.contains("wscript.shell")
+            || folded.contains("scripting.filesystemobject")
+            || folded.contains("shell.application"))
+    {
+        return Some("createobject");
+    }
+    if has_on_error && (folded.contains("execute(") || folded.contains("execute ") || folded.contains("eval(")) {
+        return Some("on_error+execute");
+    }
+    // Folded VBScript `&`-concatenation producing `execute(` / `eval(` / `executeglobal(` that wasn't literal before
+    if has_vbs_concat {
+        let had_literal = lower.contains("execute(") || lower.contains("executeglobal(") || lower.contains("eval(");
+        if !had_literal
+            && (folded.contains("execute(")
+                || folded.contains("executeglobal(")
+                || folded.contains("eval(")
+                || (folded.contains("execute") && folded.contains("eval") && folded.contains("request")))
+        {
+            return Some("concat_execute_eval");
+        }
+        // Also catch obfuscated `Ev`+`al` / `Ex`+`ecute` with `&` and VBScript `Execute`/`Response.Write`/`Request(`
+        let stripped_amp_quotes: String = lower
+            .chars()
+            .filter(|&c| !matches!(c, '"' | '&' | ' ' | '\t'))
+            .collect();
+        if stripped_amp_quotes.contains("execute(")
+            && (stripped_amp_quotes.contains("eval(")
+                || stripped_amp_quotes.contains("onerrorresumenext")
+                || stripped_amp_quotes.contains("request(")
+                || stripped_amp_quotes.contains("response.write"))
+        {
+            return Some("vbs_obf_execute");
+        }
+    }
+    None
 }
 
 /// Detect glob-obfuscated system binary paths like `/?in/id`, `/usr/?in/id`, `/*bin/whoami`, `/[b]in/sh`.
@@ -1318,6 +1426,8 @@ mod tests {
             "127.0.0.1;a=i;b=d;$a$b",
             "127.0.0.1;eval id",
             "127.0.0.1;exec /bin/sh",
+            "|getent+hosts+probe.example.test&",
+            "On Error Resume Next: \"Ex\"&\"ecute\"(\"cmd\")",
         ] {
             assert!(inspect_rce("query.q", atk).is_some(), "Missed RCE: {atk}");
         }

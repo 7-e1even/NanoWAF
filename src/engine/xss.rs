@@ -97,10 +97,39 @@ pub fn inspect_xss(location: &str, input: &str) -> Option<Finding> {
         if let Some(f) = scan_html5_tags(location, input, &lower) {
             return Some(f);
         }
+        // 2B. Sanitizer-strip mutation XSS (mXSS): detect dummy inline tags nested INSIDE an open
+        // HTML tag's attribute region (e.g. `<x a="1" o<x>nfocus=alert(1)>` -> `<x a="1" onfocus=alert(1)>`)
+        if lower.contains('>') && lower.contains('=') {
+            if let Some(collapsed) = collapse_nested_inline_tags(&lower) {
+                if let Some(f) = scan_html5_tags(location, input, &collapsed) {
+                    return Some(f);
+                }
+                if let Some(ev) = find_event_handler(&collapsed) {
+                    return Some(Finding {
+                        layer: Layer::L1WebSemantic,
+                        category: "xss".into(),
+                        rule_id: "L1-XSS-MXSS-NESTED-TAG".into(),
+                        severity: Severity::Critical,
+                        score: 90,
+                        location: location.into(),
+                        matched_sample: truncate(input, 100),
+                        explanation: format!(
+                            "Sanitizer-strip nested-tag mXSS concealing event handler `{ev}=` detected"
+                        ),
+                        token_trace: Some(format!("mxss_event={ev}=")),
+                    });
+                }
+            }
+        }
     }
 
-    // 3. HTML attribute breakout without `<` (e.g. `" autofocus onfocus="alert(1)`)
-    if (lower.contains('"') || lower.contains('\'') || lower.contains('`') || lower.contains("*/"))
+    // 3. HTML attribute / tag breakout without a full valid `<tag ...>` (e.g. `" autofocus onfocus="alert(1)`, `> onerror=alert(1)`)
+    if (lower.contains('"')
+        || lower.contains('\'')
+        || lower.contains('`')
+        || lower.contains("*/")
+        || lower.contains('>')
+        || lower.contains('<'))
         && find_event_handler(&lower).is_some()
     {
         if let Some(ev) = find_event_handler(&lower) {
@@ -578,13 +607,77 @@ fn find_scheme_and_tail_ignoring_ws(lower: &str, scheme: &str) -> Option<(usize,
     if let Some(p) = lower.find(scheme) {
         return Some((p, lower[p + scheme.len()..].to_string()));
     }
+    // Strip WHATWG URL C0 controls (0x00..=0x1F) including tab/CR/LF
     let compact: String = lower
         .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .filter(|&c| (c as u32) >= 0x20)
         .collect();
     compact
         .find(scheme)
         .map(|p| (p, compact[p + scheme.len()..].to_string()))
+}
+
+/// Collapse dummy short tags (`<x>`, `</x>`, `<b>`) nested directly inside an open HTML tag's attribute
+/// section (classic sanitizer-strip mutation XSS such as `<x ... o<x>nfocus=alert(1)>`).
+/// Returns `None` with zero work unless an inner `<[a-z]{1,4}>` actually appears before a tag's closing `>`.
+fn collapse_nested_inline_tags(lower: &str) -> Option<String> {
+    let bytes = lower.as_bytes();
+    let len = bytes.len();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut in_tag = false;
+    let mut changed = false;
+
+    while i < len {
+        let b = bytes[i];
+        if !in_tag {
+            if b == b'<' && i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'/') {
+                in_tag = true;
+            }
+            let ch = lower[i..].chars().next().unwrap();
+            if changed {
+                out.push(ch);
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'>' {
+            in_tag = false;
+            if changed {
+                out.push('>');
+            }
+            i += 1;
+            continue;
+        }
+        // Inside an unclosed `<tag ...>`: strip nested short dummy tag `<[a-z]{1,4}>` or `</[a-z]{1,4}>`
+        // (even if preceded by an unclosed quote like `<x " o<x>nfocus=...>`)
+        if b == b'<' {
+            let mut j = i + 1;
+            if j < len && bytes[j] == b'/' {
+                j += 1;
+            }
+            let name_start = j;
+            while j < len && bytes[j].is_ascii_alphabetic() && (j - name_start) <= 4 {
+                j += 1;
+            }
+            if j > name_start && (j - name_start) <= 4 && j < len && bytes[j] == b'>' {
+                if !changed {
+                    out.reserve(len);
+                    out.push_str(&lower[..i]);
+                    changed = true;
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = lower[i..].chars().next().unwrap();
+        if changed {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+
+    if changed { Some(out) } else { None }
 }
 
 /// Strip JS inline comments `/*...*/` and fold simple string concatenations `'a'+'b'` / `"a"+"b"`.
@@ -780,6 +873,9 @@ mod tests {
             "<a title=\"a>b\" onclick=alert(1)>x</a>",
             "<a href=\"#\" download=\"page.html\">Click</a>",
             "<body background=\"//example.test/?x\">",
+            "<x a=\"1\" o<x>nfocus=alert(1)>",
+            "> onerror=alert(1) <",
+            "java\x01script:alert(1)",
             "top['alert']('XSS');//",
             "window['ale'+'rt'](1)",
             "javascript:alert(1)",

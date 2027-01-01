@@ -27,6 +27,116 @@ score = 85
 label = "FFUF automated fuzzer"
 
 [[ua_signatures]]
+pattern = "fuzz faster u fool"
+score = 85
+label = "FFUF default User-Agent fuzzer"
+
+[[ua_signatures]]
+pattern = "openvas"
+score = 90
+label = "OpenVAS vulnerability scanner"
+
+[[ua_signatures]]
+pattern = ".nasl"
+score = 90
+label = "Nessus/OpenVAS NASL vulnerability script probe"
+
+[[ua_signatures]]
+pattern = "burpcollaborator.net"
+score = 90
+label = "Burp Collaborator OAST probe"
+
+[[ua_signatures]]
+pattern = "interact.sh"
+score = 90
+label = "ProjectDiscovery Interactsh OAST probe"
+
+[[ua_signatures]]
+pattern = "oastify.com"
+score = 90
+label = "OAST out-of-band security probe"
+
+[[ua_signatures]]
+pattern = "oast.pro"
+score = 90
+label = "OAST out-of-band security probe"
+
+[[ua_signatures]]
+pattern = "oast.live"
+score = 90
+label = "OAST out-of-band security probe"
+
+[[ua_signatures]]
+pattern = "oast.site"
+score = 90
+label = "OAST out-of-band security probe"
+
+[[ua_signatures]]
+pattern = "oast.online"
+score = 90
+label = "OAST out-of-band security probe"
+
+[[ua_signatures]]
+pattern = "oast.fun"
+score = 90
+label = "OAST out-of-band security probe"
+
+[[ua_signatures]]
+pattern = "oast.me"
+score = 90
+label = "OAST out-of-band security probe"
+
+[[ua_signatures]]
+pattern = "dnslog.cn"
+score = 90
+label = "DNSLog OAST probe"
+
+[[ua_signatures]]
+pattern = "ceye.io"
+score = 90
+label = "CEYE OAST probe"
+
+[[ua_signatures]]
+pattern = "w3af"
+score = 90
+label = "w3af web application scanner"
+
+[[ua_signatures]]
+pattern = "arachni"
+score = 90
+label = "Arachni vulnerability scanner"
+
+[[ua_signatures]]
+pattern = "skipfish"
+score = 85
+label = "Skipfish active web scanner"
+
+[[ua_signatures]]
+pattern = "havij"
+score = 95
+label = "Havij automated SQLi tool"
+
+[[ua_signatures]]
+pattern = "zmeu"
+score = 90
+label = "ZmEu automated vulnerability scanner"
+
+[[ua_signatures]]
+pattern = "appscan"
+score = 85
+label = "IBM AppScan vulnerability scanner"
+
+[[ua_signatures]]
+pattern = "netsparker"
+score = 90
+label = "Netsparker vulnerability scanner"
+
+[[ua_signatures]]
+pattern = "webinspect"
+score = 90
+label = "WebInspect vulnerability scanner"
+
+[[ua_signatures]]
 pattern = "gobuster"
 score = 85
 label = "Gobuster automated scanner"

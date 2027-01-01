@@ -2463,7 +2463,7 @@ impl Default for L1WebConfig {
             ssrf: true,
             graphql_max_depth: 10,
             graphql_max_aliases: 20,
-            graphql_block_introspection: false,
+            graphql_block_introspection: true,
         }
     }
 }

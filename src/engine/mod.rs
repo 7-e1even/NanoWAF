@@ -70,10 +70,12 @@ pub fn inspect_web_request(
         });
     }
 
+    let mut graphql_inspected = false;
     if let Some(json) = &extraction.json_body {
         if let Some(q) = json.get("query").and_then(|v| v.as_str()) {
             if q.contains('{') {
                 findings.extend(path_ssti_ssrf::inspect_graphql(q, cfg));
+                graphql_inspected = true;
             }
         } else if let Some(arr) = json.as_array() {
             if arr.len() > 10 && arr.iter().any(|v| v.get("query").is_some()) {
@@ -88,6 +90,25 @@ pub fn inspect_web_request(
                     explanation: format!("Excessive GraphQL batch size ({})", arr.len()),
                     token_trace: None,
                 });
+                graphql_inspected = true;
+            }
+        }
+    }
+    // Also inspect GraphQL over GET `?query=...` and raw `application/graphql` POST bodies
+    if !graphql_inspected {
+        for field in &extraction.fields {
+            let is_gql_surface = (field.kind == FieldKind::QueryVal
+                && field.location.eq_ignore_ascii_case("query.query"))
+                || (field.kind == FieldKind::RawBody && {
+                    let t = field.value.normalized.trim_start();
+                    t.starts_with('{')
+                        || t.starts_with("query")
+                        || t.starts_with("mutation")
+                        || t.starts_with("subscription")
+                });
+            if is_gql_surface && field.value.normalized.contains('{') {
+                findings.extend(path_ssti_ssrf::inspect_graphql(&field.value.normalized, cfg));
+                break;
             }
         }
     }
